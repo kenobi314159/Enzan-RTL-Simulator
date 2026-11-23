@@ -3339,6 +3339,24 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
     const auto unary = operands.size() == 1;
     const auto binary = operands.size() == 2;
 
+    // VHDL division and remainder by zero are errors; the shared EIR operations instead
+    // implement SystemVerilog's value for a zero divisor. Check before computing either result.
+    if (binary
+        && (kind == S_DIV || kind == S_DIV_PI || kind == S_DIV_PP || kind == S_REM
+            || kind == S_MOD)) {
+        const Value& divisor = operands[1];
+        const Value zero = constant(0, divisor.type, nullptr);
+        const std::uint32_t nonzero = compare(eir::Opcode::NotEqual, divisor, zero);
+        const std::uint32_t valid = newBlock("nonzero-divisor");
+        const std::uint32_t invalid = newBlock("zero-divisor");
+        emit(eir::Instruction::make(eir::Opcode::BranchIf, {}, eir::Operand::reg(nonzero),
+                                    eir::Operand::block(valid), eir::Operand::block(invalid)));
+        selectBlock(invalid);
+        failAtRun(expression, "division by zero");
+        jump(valid);
+        selectBlock(valid);
+    }
+
     const std::optional<eir::Type> resultStorage = scalarStorage(resultType);
     const auto arithmetic = [&](eir::Opcode opcode) -> std::optional<Value> {
         if (!binary || !resultStorage) return std::nullopt;

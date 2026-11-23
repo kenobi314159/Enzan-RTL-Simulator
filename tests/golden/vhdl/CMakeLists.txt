@@ -69,6 +69,14 @@ set_tests_properties(
 # waits for time and for conditions, and a clock that stops by reassigning itself.
 enzan_add_vhdl_golden_test(statements)
 
+# Division by zero must stop at the operation for integers, reals and physical values.
+if(ENZAN_VHDL_REFERENCE_SIMULATOR)
+  add_test(NAME golden.vhdl.division_errors.differential
+           COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/run-division-errors.sh" $<TARGET_FILE:enzan>
+                   "${ENZAN_VHDL_REFERENCE_SIMULATOR}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/division_errors.vhd")
+endif()
+
 # Arrays of bits and of arrays: aggregates, slices, elements by static and dynamic index, signal
 # assignments to parts, concatenation, and the operators on arrays.
 enzan_add_vhdl_golden_test(arrays)

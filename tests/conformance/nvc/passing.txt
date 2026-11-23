@@ -22,7 +22,9 @@ alias6
 alias7
 alias8
 alias9
+arith2
 arith3
+arith5
 array1
 array16
 array17

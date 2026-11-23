@@ -4351,6 +4351,38 @@ end architecture;
     EXPECT_EQ(simulation.messages().front(), "index 4 is outside the bounds 3 downto 0");
 }
 
+TEST_F(VhdlDesignTest, DivisionAndRemainderByZeroEndTheRun) {
+    for (const std::string_view statement :
+         {"i := i / z;", "i := i rem z;", "i := i mod z;", "t := t / z;", "i := t / zero_time;",
+          "r := r / zero_real;"}) {
+        std::unique_ptr<enzan::eir::Design> design = translate(std::format(R"(
+entity tb is end entity;
+architecture test of tb is
+begin
+  process
+    variable i : integer := 5;
+    variable z : integer := 0;
+    variable t : time := 5 ns;
+    variable zero_time : time := 0 ns;
+    variable r : real := 5.0;
+    variable zero_real : real := 0.0;
+  begin
+    {}
+    report "unreachable";
+    wait;
+  end process;
+end architecture;
+)",
+                                                                           statement));
+        ASSERT_NE(design, nullptr) << statement << transcript();
+        Simulation simulation(std::move(*design), "tb");
+        ASSERT_TRUE(simulation.ready()) << statement;
+        EXPECT_EQ(simulation.run(), RunStatus::Error) << statement;
+        ASSERT_FALSE(simulation.messages().empty()) << statement;
+        EXPECT_EQ(simulation.messages().front(), "division by zero") << statement;
+    }
+}
+
 TEST_F(VhdlDesignTest, WhatTheAdapterCannotTranslateIsReportedNotDropped) {
     const std::unique_ptr<enzan::eir::Design> design = translate(R"(
 entity uses_access is
