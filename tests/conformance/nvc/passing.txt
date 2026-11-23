@@ -38,6 +38,7 @@ assert1
 assert12
 assert13
 assert2
+assert3
 assert4
 assert5
 assert7
@@ -158,6 +159,7 @@ file7
 file9
 for1
 for2
+for3
 for4
 func1
 func11

@@ -10,8 +10,9 @@
 # the test's own file, its entity as the top, VHDL-1993 unless an option names another revision,
 # its stop= time; it passes when Enzan's exit says what `fail` says it should, and, for a `gold`
 # test, when each line of its gold file is found in what Enzan printed, in order. NVC writes a
-# message's time and delta in front of it, `1ns+2: message`, which Enzan does not, so the message
-# is matched without them. A test of something only NVC has, VHPI, its shell, PSL, coverage,
+# message's time and delta in front of it, `1ns+2: message`, sometimes after `Note:` or `Warning:`.
+# Enzan does not, so the message is matched without them, keeping the severity where present.
+# A test of something only NVC has, VHPI, its shell, PSL, coverage,
 # waveform dumps, Verilog or its relaxed rules, is in neither count; nor is one setting environment
 # variables, which Enzan's command line does not give a design. A generic a test sets, `gN=1`, is
 # set with -G.
@@ -134,7 +135,10 @@ run_test() {
                 break
             fi
             remaining="$after"
-        done < <(sed -E 's/^[0-9]+[a-z]*\+[0-9]+: //' "$REGRESS/gold/$name.txt")
+        done < <(sed -E \
+            -e 's/^Note: ([0-9]+[a-z]*\+[0-9]+: )/note: /' \
+            -e 's/^Warning: ([0-9]+[a-z]*\+[0-9]+: )/warning: /' \
+            -e 's/^[0-9]+[a-z]*\+[0-9]+: //' "$REGRESS/gold/$name.txt")
     fi
     printf '%s %s\n' "$([[ "$passed" == yes ]] && echo PASS || echo FAIL)" "$name"
 }
