@@ -215,6 +215,14 @@ enzan_add_vhdl_golden_test(aggregates)
 # Waits with a timeout and a sensitivity or a condition.
 enzan_add_vhdl_golden_test(timeouts)
 
+# Dynamic delays are checked before they are rounded to the run's time unit.
+if(ENZAN_VHDL_REFERENCE_SIMULATOR)
+  add_test(NAME golden.vhdl.delay_errors.differential
+           COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/run-delay-errors.sh" $<TARGET_FILE:enzan>
+                   "${ENZAN_VHDL_REFERENCE_SIMULATOR}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/delay_errors.vhd")
+endif()
+
 # 'active, which a transaction makes true without a change.
 enzan_add_vhdl_golden_test(active)
 

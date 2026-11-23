@@ -4383,6 +4383,32 @@ end architecture;
     }
 }
 
+TEST_F(VhdlDesignTest, NegativeRunTimeDelaysEndTheRun) {
+    for (const std::string_view statement : {"wait for d;", "s <= '1' after d;"}) {
+        std::unique_ptr<enzan::eir::Design> design = translate(std::format(R"(
+entity tb is end entity;
+architecture test of tb is
+  signal s : bit;
+begin
+  process
+    variable d : time := -1 ns;
+  begin
+    {}
+    report "unreachable";
+    wait;
+  end process;
+end architecture;
+)",
+                                                                           statement));
+        ASSERT_NE(design, nullptr) << statement << transcript();
+        Simulation simulation(std::move(*design), "tb");
+        ASSERT_TRUE(simulation.ready()) << statement;
+        EXPECT_EQ(simulation.run(), RunStatus::Error) << statement;
+        ASSERT_FALSE(simulation.messages().empty()) << statement;
+        EXPECT_EQ(simulation.messages().front(), "negative delay -1000000 fs") << statement;
+    }
+}
+
 TEST_F(VhdlDesignTest, WhatTheAdapterCannotTranslateIsReportedNotDropped) {
     const std::unique_ptr<enzan::eir::Design> design = translate(R"(
 entity uses_access is

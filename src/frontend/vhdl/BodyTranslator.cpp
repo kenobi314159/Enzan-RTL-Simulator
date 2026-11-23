@@ -2733,7 +2733,13 @@ std::optional<BodyTranslator::Value> BodyTranslator::delay(tree_t delay) {
     }
 
     std::optional<Value> value = expression(delay);
-    if (!value || scale == 1) return value;
+    if (!value) return std::nullopt;
+    checkWithin(*value,
+                Folder::Range{.left = 0,
+                              .right = std::numeric_limits<std::int64_t>::max(),
+                              .ascending = true},
+                delay, "negative delay %0d fs");
+    if (scale == 1) return value;
     const Value divisor = constant(scale, type, nullptr);
     const std::uint32_t whole = newRegister(type);
     emit(eir::Instruction::makeSigned(eir::Opcode::Divide, eir::Operand::reg(whole),
