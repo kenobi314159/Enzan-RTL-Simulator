@@ -12,10 +12,10 @@
 # test, when each line of its gold file is found in what Enzan printed, in order. NVC writes a
 # message's time and delta in front of it, `1ns+2: message`, sometimes after `Note:` or `Warning:`.
 # Enzan does not, so the message is matched without them, keeping the severity where present.
-# A test of something only NVC has, VHPI, its shell, PSL, coverage,
-# waveform dumps, Verilog or its relaxed rules, is in neither count; nor is one setting environment
-# variables, which Enzan's command line does not give a design. A generic a test sets, `gN=1`, is
-# set with -G.
+# A test of something only NVC has, including its diagnostic backtraces and warnings about sources,
+# VHPI, its shell, PSL, coverage, waveform dumps, Verilog or its relaxed rules, is in neither count;
+# nor is one setting environment variables, which Enzan's command line does not give a design. A
+# generic a test sets, `gN=1`, is set with -G.
 #
 # With `mixed`, only the tests of VHDL and Verilog together are run instead, each with the Verilog
 # file beside its VHDL, by an Enzan built with both frontends. Their pass list is
@@ -49,6 +49,10 @@ tests="$work/tests.txt"
 : >"$tests"
 while read -r name options || [[ -n "$name" ]]; do
     [[ -z "$name" || "$name" == \#* ]] && continue
+    # Native PSL needs no `psl` flag in NVC's test list, unlike PSL in comments.
+    [[ "$name" =~ ^psl[0-9]+$ ]] && continue
+    # These gold files test NVC's backtraces and warnings about undriven port sources.
+    [[ "$name" =~ ^debug[1-4]$ || "$name" == issue597 ]] && continue
     arguments="--std 1993"
     fail=no
     gold=no
