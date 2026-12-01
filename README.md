@@ -1,5 +1,7 @@
 # Enzan RTL Simulator
 
+![](docs/demo.gif)
+
 Enzan is an event-driven, mixed-language RTL simulator for SystemVerilog and VHDL, with an
 interactive graphical debugging environment: fast, event-driven, mixed-language simulation behind a
 usable GUI, with no commercial license required.
