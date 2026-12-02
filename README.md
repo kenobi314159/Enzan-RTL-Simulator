@@ -2,16 +2,20 @@
 
 ![](docs/demo.gif)
 
-Enzan is an event-driven, mixed-language RTL simulator for SystemVerilog and VHDL, with an
-interactive graphical debugging environment: fast, event-driven, mixed-language simulation behind a
-usable GUI, with no commercial license required.
+Enzan is an open-source, event-driven RTL simulator for SystemVerilog and VHDL, with an
+interactive graphical debugging environment. It simulates either language on its own or both in
+one design, without a commercial license.
+
+The GUI shows the design hierarchy and live waveforms as the simulation runs. Its wave window
+has cursors, signal groups and value searches, and signals can be forced or deposited to help
+investigate a problem. The GUI can also attach to a simulation running on another machine.
+
+Enzan supports cocotb testbenches, VCD and FST waveform output, and simulation models from AMD
+Xilinx and Altera installations. See [Language support](docs/language-support.md) for supported
+constructs and limitations.
 
 The name is Japanese and carries two readings: *distant peaks* (遠山), for the mountain-like horizon
 of a screen full of waveforms, and *calculation* (演算), for the work the simulator performs.
-
-Enzan simulates SystemVerilog and VHDL, each alone or both in one design, writes VCD and FST
-waveforms, and runs cocotb testbenches. The NEORV32 RISC-V processor runs its own VHDL testbench,
-and the same testbench rewritten in Verilog, with GHDL's results. Performance work is next.
 
 Enzan is developed largely by AI coding agents, working to a written specification of its design.
 Its results are checked against Icarus Verilog's and GHDL's as well as by its own tests.
