@@ -113,6 +113,9 @@ enzan_add_vhdl_golden_test(records)
 # Record element constraints on objects, arrays of records, and nested records.
 enzan_add_vhdl_golden_test(record_constraints)
 
+# Resolved record fields and generated ports with undriven fields.
+enzan_add_vhdl_golden_test(record_resolution)
+
 # Generate statements and blocks, flattened into the architecture they are in, and ports
 # associated with parts of signals or in parts.
 enzan_add_vhdl_golden_test(generate)

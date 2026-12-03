@@ -180,7 +180,8 @@ arrayLayout(const Folder::Range& index, type_t elementType, const Folder& folder
 /// elements' for an array of a resolved subtype, as `std_logic_vector` is, applied to each
 /// subelement it resolves (IEEE 1076 section 4.6), scalar or composite, a composite one laid out
 /// with what `folder` binds. Nothing for an unresolved type, and for one whose resolution is not
-/// held yet: a record's resolved element by element, or a composite whose layout does not fold.
+/// held yet: a record whose fields do not all use the same resolution, or a composite whose
+/// layout does not fold.
 [[nodiscard]] std::optional<eir::Resolution> resolutionOf(type_t type, const Folder& folder);
 
 /// True when `type` is resolved by a resolution `resolutionOf` does not hold, so that a signal of

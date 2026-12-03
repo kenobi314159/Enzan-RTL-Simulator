@@ -616,6 +616,68 @@ public:
                                          "is not static");
                 continue;
             }
+            // The predefined integer-vector extrema have no VHDL body for the adapter to
+            // translate. A resolution call has a fixed, nonzero driver count, so its body is a
+            // reduction over that many elements.
+            const bool maximum = wanted.function.starts_with("STD.STANDARD.MAXIMUM(");
+            const bool minimum = wanted.function.starts_with("STD.STANDARD.MINIMUM(");
+            if ((maximum || minimum) && tree_ports(declaration) == 1
+                && type_is_array(tree_type(tree_port(declaration, 0)))
+                && type_is_integer(type_elem(tree_type(tree_port(declaration, 0))))
+                && type_is_integer(type_result(tree_type(declaration)))
+                && subprogramBody(declaration) == nullptr) {
+                type_t parameter = tree_type(tree_port(declaration, 0));
+                const std::optional<Layout> array =
+                    arrayLayout(*bounds, type_elem(parameter), Folder());
+                const std::optional<eir::Type> scalar =
+                    scalarStorage(type_result(tree_type(declaration)));
+                if (!array || !scalar || wanted.drivers == 0) {
+                    unsupported(declaration, "a predefined resolution of these drivers");
+                    continue;
+                }
+                const std::uint32_t scalarBits = scalar->bitWidth();
+                tree_t unit = tree_container(declaration);
+                PackageScope& scope = packageScope(unit);
+                eir::Subprogram reduction;
+                reduction.name =
+                    std::format("$resolution${}${}", minimum ? "min" : "max", wanted.drivers);
+                reduction.location = locate(declaration);
+                reduction.registerTypes = {array->storage,
+                                           *scalar,
+                                           *scalar,
+                                           eir::Type::bits(32, false, false),
+                                           eir::Type::bits(1, false, false),
+                                           *scalar};
+                reduction.parameters.push_back({.name = "values", .registerIndex = 0});
+                reduction.resultType = *scalar;
+                reduction.resultRegister = 1;
+                eir::BasicBlock entry;
+                entry.label = "entry";
+                for (std::uint32_t index = 0; index < wanted.drivers; ++index) {
+                    const std::uint32_t offset = (wanted.drivers - 1 - index) * scalarBits;
+                    reduction.constants.push_back(eir::BitVector::fromUInt64(offset, 32));
+                    entry.instructions.push_back(
+                        eir::Instruction::make(eir::Opcode::LoadConstant, eir::Operand::reg(3),
+                                               eir::Operand::constant(index)));
+                    entry.instructions.push_back(eir::Instruction::make(
+                        eir::Opcode::PartSelect, eir::Operand::reg(index == 0 ? 1 : 2),
+                        eir::Operand::reg(0), eir::Operand::reg(3)));
+                    if (index == 0) continue;
+                    entry.instructions.push_back(eir::Instruction::makeSigned(
+                        eir::Opcode::LessThan, eir::Operand::reg(4),
+                        eir::Operand::reg(minimum ? 2 : 1), eir::Operand::reg(minimum ? 1 : 2)));
+                    entry.instructions.push_back(eir::Instruction::make(
+                        eir::Opcode::Conditional, eir::Operand::reg(5), eir::Operand::reg(4),
+                        eir::Operand::reg(2), eir::Operand::reg(1)));
+                    entry.instructions.push_back(eir::Instruction::make(
+                        eir::Opcode::Move, eir::Operand::reg(1), eir::Operand::reg(5)));
+                }
+                entry.instructions.push_back(eir::Instruction::make(eir::Opcode::Return));
+                reduction.blocks.push_back(std::move(entry));
+                answers.push_back({.definition = packageName(unit), .subprogram = reduction.name});
+                scope.addSubprogram(std::move(reduction));
+                continue;
+            }
             const Shape shape{.bounds = {bounds}, .values = {std::nullopt}};
             const std::optional<Callee> made = callee(declaration, shape, declaration, nullptr);
             if (!made) continue;
@@ -2129,10 +2191,11 @@ void ArchitectureTranslator::addPortSources(tree_t entity) {
         if (mode != PORT_OUT && mode != PORT_INOUT && mode != PORT_BUFFER) continue;
         const auto found = objects.find(port);
         if (found == objects.end() || sourcedByInstances.contains(found->second)) continue;
-        // A record's fields are not resolved yet, so a second source of a resolved one could
-        // only be refused.
-        if (hasResolvedField(tree_type(port))) continue;
         const std::uint32_t objectIndex = found->second;
+        // A record with unlike field resolutions is not held yet; adding another source of its
+        // resolved fields would only be refused.
+        if (hasResolvedField(tree_type(port)) && !result.objects[objectIndex].resolution.resolved())
+            continue;
         const std::uint32_t width = result.objects[objectIndex].type.bitWidth();
         if (result.objects[objectIndex].holdsNothing) continue;
 

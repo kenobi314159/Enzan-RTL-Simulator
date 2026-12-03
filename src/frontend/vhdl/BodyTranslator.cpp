@@ -3207,6 +3207,53 @@ std::optional<BodyTranslator::Value> BodyTranslator::call(tree_t expression) {
     tree_t declaration = tree_ref(expression);
     const auto kind = static_cast<subprogram_kind_t>(tree_subkind(declaration));
 
+    // The standard's integer-vector reductions can themselves be resolution functions. NVC's
+    // standard package wraps the predefined operation in a body whose inner call has no body.
+    if (tree_has_ident2(declaration) && tree_params(expression) == 1
+        && type_is_integer(tree_type(expression))
+        && type_is_array(tree_type(tree_value(tree_param(expression, 0))))
+        && (names(tree_ident2(declaration), "STD.STANDARD.MAXIMUM")
+            || names(tree_ident2(declaration), "STD.STANDARD.MINIMUM"))) {
+        const bool minimum = names(tree_ident2(declaration), "STD.STANDARD.MINIMUM");
+        const std::optional<Value> array = this->expression(tree_value(tree_param(expression, 0)));
+        const std::optional<eir::Type> storage = scalarStorage(tree_type(expression));
+        if (!array) return std::nullopt;
+        if (!storage || !array->layout.isArray()) {
+            fail(expression, "an integer-vector reduction without known bounds");
+            return std::nullopt;
+        }
+        const std::optional<Layout> element = elementLayout(array->layout, folder());
+        const std::optional<Folder::Range> bounds =
+            folder().rangeOf(type_base_recur(array->layout.elementType));
+        if (!element || !bounds || element->isComposite()) {
+            fail(expression, "an integer-vector reduction of these elements");
+            return std::nullopt;
+        }
+        Value result =
+            constant(minimum ? bounds->high() : bounds->low(), *storage, tree_type(expression));
+        for (std::int64_t position = 0; position < array->layout.index.length(); ++position) {
+            const std::int64_t index = array->layout.index.ascending
+                                           ? array->layout.index.left + position
+                                           : array->layout.index.left - position;
+            const Value offset = constant(array->layout.bitOffset(index),
+                                          eir::Type::bits(32, false, false), nullptr);
+            Value item{.reg = newRegister(element->storage),
+                       .type = element->storage,
+                       .vhdlType = array->layout.elementType};
+            emit(eir::Instruction::make(eir::Opcode::PartSelect, eir::Operand::reg(item.reg),
+                                        eir::Operand::reg(array->reg),
+                                        eir::Operand::reg(offset.reg)));
+            item = resize(item, storage->bitWidth());
+            const std::uint32_t better = minimum ? compare(eir::Opcode::LessThan, item, result)
+                                                 : compare(eir::Opcode::LessThan, result, item);
+            const std::uint32_t selected = newRegister(*storage);
+            emit(eir::Instruction::make(eir::Opcode::Conditional, eir::Operand::reg(selected),
+                                        eir::Operand::reg(better), eir::Operand::reg(item.reg),
+                                        eir::Operand::reg(result.reg)));
+            result.reg = selected;
+        }
+        return result;
+    }
     if (kind == S_ENDFILE) return endOfFile(expression);
     if (!hasVhdlBody(kind)) return predefined(expression, kind);
 

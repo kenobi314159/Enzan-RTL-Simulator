@@ -4796,4 +4796,74 @@ end;
     EXPECT_EQ(simulation.messages(), std::vector<std::string>{"PASS"});
 }
 
+TEST_F(VhdlDesignTest, UniformRecordResolutionUsesEachScalarField) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+entity tb is end;
+architecture test of tb is
+  type rec is record
+    one : std_logic;
+    two : std_logic_vector(1 downto 0);
+  end record;
+  signal r : rec;
+begin
+  r <= ('0', "0Z");
+  r <= ('1', "10");
+  process begin
+    wait for 1 ns;
+    assert r.one = 'X' and r.two = "X0" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    const ModuleDefinition* top = design->findModule("tb");
+    ASSERT_NE(top, nullptr);
+    const std::optional<std::uint32_t> object = top->findObject("r");
+    ASSERT_TRUE(object.has_value());
+    EXPECT_TRUE(top->objects.at(*object).resolution.resolved());
+    EXPECT_EQ(top->objects.at(*object).resolution.elementBits, 8U);
+    EXPECT_TRUE(enzan::eir::verify(*design, engine)) << transcript();
+}
+
+TEST_F(VhdlDesignTest, PredefinedIntegerExtremaAreResolutionFunctions) {
+    // GHDL 4.1 accepts the reductions, but rejects them as resolution functions as impure.
+    DesignOptions options;
+    options.units.sources = {sources.addBuffer("design.vhd", R"(
+entity top is end;
+architecture test of top is
+  alias max_driver is maximum [integer_vector return integer];
+  alias min_driver is minimum [integer_vector return integer];
+  signal hi : max_driver integer;
+  signal lo : min_driver integer;
+begin end;
+)")};
+    options.units.work = {.name = "work", .directory = {}};
+    options.units.searchDirectories = {libraries()};
+    options.top = "top";
+    std::unique_ptr<enzan::eir::Design> design =
+        enzan::frontend::vhdl::analyse(options, sources, engine);
+    ASSERT_NE(design, nullptr) << transcript();
+    const ModuleDefinition* top = design->findModule("top");
+    ASSERT_NE(top, nullptr);
+    const auto hi = top->findObject("hi");
+    const auto lo = top->findObject("lo");
+    ASSERT_TRUE(hi.has_value());
+    ASSERT_TRUE(lo.has_value());
+    const std::vector<enzan::frontend::vhdl::ResolutionRequest> requests{
+        {.function = top->objects.at(*hi).resolution.function, .drivers = 2},
+        {.function = top->objects.at(*lo).resolution.function, .drivers = 3}};
+    std::optional<enzan::frontend::vhdl::ResolvedFunctions> resolved =
+        enzan::frontend::vhdl::resolutions(options, sources, requests, engine);
+    ASSERT_TRUE(resolved.has_value()) << transcript();
+    ASSERT_EQ(resolved->answers.size(), 2U);
+    enzan::eir::Design translated;
+    for (ModuleDefinition& definition : resolved->definitions)
+        translated.addModule(std::move(definition));
+    EXPECT_TRUE(enzan::eir::verify(translated, engine)) << transcript();
+}
+
 } // namespace

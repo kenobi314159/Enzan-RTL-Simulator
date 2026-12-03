@@ -703,6 +703,27 @@ FoundResolution findResolution(type_t type, const Folder& folder) {
     }
     // An array of a resolved subtype, `array (...) of std_logic`.
     if (type_is_array(type)) return findResolution(type_elem(type), folder);
+    if (type_is_record(type)) {
+        // A record whose fields all have the same scalar resolution is one run of those
+        // subelements in its flat layout, just as an array of them is.
+        const std::optional<Layout> layout = layoutOf(type, folder);
+        if (!layout || layout->fields.empty()) return {};
+        type_t base = type_base_recur(type);
+        std::optional<eir::Resolution> common;
+        for (unsigned index = 0; index < type_fields(base); ++index) {
+            tree_t field = type_field(base, index);
+            tree_t constraint = type_constraint_for_field(type, field);
+            type_t fieldType = tree_type(constraint != nullptr ? constraint : field);
+            const FoundResolution found = findResolution(fieldType, folder);
+            if (found.resolved && !found.held) return {.resolved = true, .held = std::nullopt};
+            if (!found.held || found.held->elementBits == 0
+                || layout->fields[index].storage.bitWidth() % found.held->elementBits != 0)
+                return {};
+            if (common && *common != *found.held) return {};
+            common = found.held;
+        }
+        return {.resolved = common.has_value(), .held = common};
+    }
     return {};
 }
 
