@@ -69,6 +69,14 @@ set_tests_properties(
 # waits for time and for conditions, and a clock that stops by reassigning itself.
 enzan_add_vhdl_golden_test(statements)
 
+# Assignments and local initialisation must respect scalar subtype bounds.
+if(ENZAN_VHDL_REFERENCE_SIMULATOR)
+  add_test(NAME golden.vhdl.scalar_bounds.differential
+           COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/run-scalar-bounds.sh" $<TARGET_FILE:enzan>
+                   "${ENZAN_VHDL_REFERENCE_SIMULATOR}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/scalar_bounds.vhd")
+endif()
+
 # Division by zero must stop at the operation for integers, reals and physical values.
 if(ENZAN_VHDL_REFERENCE_SIMULATOR)
   add_test(NAME golden.vhdl.division_errors.differential

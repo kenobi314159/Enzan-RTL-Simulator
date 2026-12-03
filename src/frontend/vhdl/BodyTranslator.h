@@ -708,6 +708,9 @@ private:
     void checkWithin(const Value& position, const Folder::Range& bounds, tree_t where,
                      std::string message);
 
+    /// Checks a scalar value against the constraint of the subtype it is entering.
+    void checkScalar(const Value& value, type_t type, tree_t where);
+
     /// The range of `type`, a discrete type: its constraint's, or without one an enumeration's
     /// literals.
     [[nodiscard]] std::optional<Folder::Range> discreteRange(type_t type) const;

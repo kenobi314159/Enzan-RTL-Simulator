@@ -4409,6 +4409,40 @@ end architecture;
     }
 }
 
+TEST_F(VhdlDesignTest, ScalarAssignmentsCheckSubtypeBounds) {
+    for (const std::string_view statement : {"x := i;", "s <= i;", "x := f(i);"}) {
+        std::unique_ptr<enzan::eir::Design> design = translate(std::format(R"(
+entity tb is end entity;
+architecture test of tb is
+  subtype small is integer range 1 to 10;
+  signal s : small;
+  function f(value : integer) return integer is
+    variable local : small := value;
+  begin
+    return local;
+  end function;
+begin
+  process
+    variable x : small := 5;
+    variable i : integer := 11;
+  begin
+    {}
+    report "unreachable";
+    wait;
+  end process;
+end architecture;
+)",
+                                                                           statement));
+        ASSERT_NE(design, nullptr) << statement << transcript();
+        Simulation simulation(std::move(*design), "tb");
+        ASSERT_TRUE(simulation.ready()) << statement;
+        EXPECT_EQ(simulation.run(), RunStatus::Error) << statement;
+        ASSERT_FALSE(simulation.messages().empty()) << statement;
+        EXPECT_NE(simulation.messages().front().find("value 11 is outside"), std::string::npos)
+            << statement;
+    }
+}
+
 TEST_F(VhdlDesignTest, WhatTheAdapterCannotTranslateIsReportedNotDropped) {
     const std::unique_ptr<enzan::eir::Design> design = translate(R"(
 entity uses_access is
