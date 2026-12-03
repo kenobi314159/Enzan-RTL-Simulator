@@ -66,6 +66,9 @@ attr4
 attr8
 block1
 block2
+bounds11
+bounds16
+bounds7
 buffer1
 case1
 case10
@@ -496,6 +499,7 @@ wait21
 wait22
 wait23
 wait25
+wait26
 wait27
 wait29
 wait3

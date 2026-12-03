@@ -12,6 +12,8 @@
 # test, when each line of its gold file is found in what Enzan printed, in order. NVC writes a
 # message's time and delta in front of it, `1ns+2: message`, sometimes after `Note:` or `Warning:`.
 # Enzan does not, so the message is matched without them, keeping the severity where present.
+# Four negative tests compare the diagnostic's value, subtype, bounds and source, or its delay,
+# rather than NVC's wording and backtraces; diagnostic_match.py names exactly those tests.
 # A test of something only NVC has, including its diagnostic backtraces and warnings about sources,
 # VHPI, its shell, PSL, coverage, waveform dumps, Verilog or its relaxed rules, is in neither count;
 # nor is one setting environment variables, which Enzan's command line does not give a design. A
@@ -128,27 +130,33 @@ run_test() {
         [[ $status -eq 0 ]] || passed=no
     fi
     if [[ "$passed" == yes && "$gold" == yes ]]; then
-        # Each gold line, without NVC's time and delta, in Enzan's output, in order.
-        local remaining message
-        remaining="$(cat "$log")"
-        while IFS= read -r message; do
-            [[ -z "$message" ]] && continue
-            local after="${remaining#*"$message"}"
-            if [[ "$after" == "$remaining" ]]; then
-                passed=no
-                break
-            fi
-            remaining="$after"
-        done < <(sed -E \
-            -e 's/^Note: ([0-9]+[a-z]*\+[0-9]+: )/note: /' \
-            -e 's/^Warning: ([0-9]+[a-z]*\+[0-9]+: )/warning: /' \
-            -e 's/^[0-9]+[a-z]*\+[0-9]+: //' "$REGRESS/gold/$name.txt")
+        if [[ "$name" =~ ^(bounds7|bounds11|bounds16|wait26)$ ]]; then
+            python3 "$NVC_DIAGNOSTIC_MATCH" "$name" "$REGRESS/gold/$name.txt" "$log" \
+                || passed=no
+        else
+            # Each gold line, without NVC's time and delta, in Enzan's output, in order.
+            local remaining message
+            remaining="$(cat "$log")"
+            while IFS= read -r message; do
+                [[ -z "$message" ]] && continue
+                local after="${remaining#*"$message"}"
+                if [[ "$after" == "$remaining" ]]; then
+                    passed=no
+                    break
+                fi
+                remaining="$after"
+            done < <(sed -E \
+                -e 's/^Note: ([0-9]+[a-z]*\+[0-9]+: )/note: /' \
+                -e 's/^Warning: ([0-9]+[a-z]*\+[0-9]+: )/warning: /' \
+                -e 's/^[0-9]+[a-z]*\+[0-9]+: //' "$REGRESS/gold/$name.txt")
+        fi
     fi
     printf '%s %s\n' "$([[ "$passed" == yes ]] && echo PASS || echo FAIL)" "$name"
 }
 export -f run_test
 
 export ENZAN="$enzan" WORK="$work" REGRESS="$regress"
+export NVC_DIAGNOSTIC_MATCH="$here/diagnostic_match.py"
 tr '\n' '\0' <"$tests" | xargs -0 -P "$(nproc)" -I{} bash -c 'run_test "$1"' _ {} \
     | sort -k2 >"$work/results.txt"
 cat "$work/results.txt"
