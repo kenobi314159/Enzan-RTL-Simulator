@@ -4747,4 +4747,40 @@ end;
               "the elements of an aggregate choice have the wrong size");
 }
 
+TEST_F(VhdlDesignTest, PredefinedEdgesOfARecordFieldIgnoreOtherFields) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is end;
+architecture test of tb is
+  type pair is record a, b : bit; end record;
+  signal r : pair := ('0', '0');
+  signal edges : integer := 0;
+  function rising(signal s : bit) return boolean is
+  begin
+    return rising_edge(s);
+  end;
+begin
+  process(r) begin
+    if rising(r.a) then edges <= edges + 1; end if;
+  end process;
+  process begin
+    r.b <= '1';
+    wait for 1 ns;
+    assert edges = 0 severity failure;
+    r.a <= '1';
+    wait for 1 ns;
+    assert edges = 1 severity failure;
+    report "PASS";
+    wait;
+  end process;
+end;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    EXPECT_TRUE(enzan::eir::verify(*design, engine)) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Quiescent);
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"PASS"});
+}
+
 } // namespace

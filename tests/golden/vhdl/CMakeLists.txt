@@ -92,6 +92,9 @@ enzan_add_vhdl_golden_test(arrays)
 # Array-valued choices in aggregates, including directions and signal updates.
 enzan_add_vhdl_golden_test(aggregate_slices)
 
+# The predefined edge functions of bit and boolean signals.
+enzan_add_vhdl_golden_test(predefined_edges)
+
 # Subprograms, callable and inlined, of a package and of an architecture.
 enzan_add_vhdl_golden_test(subprograms)
 

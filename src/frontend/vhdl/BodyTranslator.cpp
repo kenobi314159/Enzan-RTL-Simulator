@@ -3322,6 +3322,44 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
     case S_SCALAR_NAND:
     case S_SCALAR_NOR: return shortCircuit(expression, kind);
     case S_CONCAT: return concatenation(expression);
+    case S_RISING_EDGE:
+    case S_FALLING_EDGE: {
+        if (tree_params(expression) != 1) break;
+        tree_t actual = tree_value(tree_param(expression, 0));
+        const std::optional<Place> signal = place(actual);
+        if (!signal) return std::nullopt;
+        if (signal->isVariable) {
+            fail(actual, "an edge function of something that is not a signal");
+            return std::nullopt;
+        }
+        const Value value = read(*signal, tree_type(actual));
+        const Value level = constant(kind == S_RISING_EDGE ? 1 : 0, value.type, nullptr);
+        const std::uint32_t atLevel = compare(eir::Opcode::Equal, value, level);
+        std::uint32_t event = newRegister(eir::Type::bits(1, false, false));
+        emit(eir::Instruction::make(eir::Opcode::ReadEvent, eir::Operand::reg(event),
+                                    eir::Operand::object(signal->objectIndex)));
+        if (!signal->whole) {
+            // A change elsewhere in the composite is not an event on this scalar element.
+            const eir::Type wholeType = owner.definition().objects.at(signal->objectIndex).type;
+            const std::uint32_t last = newRegister(wholeType);
+            emit(eir::Instruction::make(eir::Opcode::ReadLastValue, eir::Operand::reg(last),
+                                        eir::Operand::object(signal->objectIndex)));
+            const Value previous{
+                .reg = newRegister(value.type), .type = value.type, .vhdlType = value.vhdlType};
+            emit(eir::Instruction::make(eir::Opcode::PartSelect, eir::Operand::reg(previous.reg),
+                                        eir::Operand::reg(last),
+                                        eir::Operand::reg(offsetRegister(*signal))));
+            const std::uint32_t changed = compare(eir::Opcode::NotEqual, value, previous);
+            const std::uint32_t elementEvent = newRegister(eir::Type::bits(1, false, false));
+            emit(eir::Instruction::make(eir::Opcode::And, eir::Operand::reg(elementEvent),
+                                        eir::Operand::reg(event), eir::Operand::reg(changed)));
+            event = elementEvent;
+        }
+        const std::uint32_t edge = newRegister(eir::Type::bits(1, false, false));
+        emit(eir::Instruction::make(eir::Opcode::And, eir::Operand::reg(edge),
+                                    eir::Operand::reg(event), eir::Operand::reg(atLevel)));
+        return booleanOf(edge, resultType);
+    }
     case S_ARRAY_EQ:
     case S_ARRAY_NEQ:
     case S_ARRAY_LT:
