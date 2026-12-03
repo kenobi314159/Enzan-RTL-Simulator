@@ -2,6 +2,7 @@
 # ratchet.sh holds every run to this list: a test on it must pass, and a test that newly passes is
 # added in the same commit as the change that made it pass.
 agg1
+agg10
 agg11
 agg12
 agg13
@@ -11,6 +12,7 @@ agg3
 agg4
 agg5
 agg6
+agg7
 agg9
 alias1
 alias11
@@ -68,6 +70,7 @@ case2
 case3
 case4
 case6
+case7
 case8
 case9
 comp1
@@ -88,6 +91,7 @@ const4
 const5
 const6
 const7
+const8
 conv1
 conv12
 conv14
@@ -312,6 +316,7 @@ issue8
 issue816
 issue82
 issue826
+issue827
 issue83
 issue839
 issue844
@@ -429,6 +434,7 @@ textio2
 textio3
 toplevel1
 vecorder1
+vecorder2
 vests10
 vests11
 vests12

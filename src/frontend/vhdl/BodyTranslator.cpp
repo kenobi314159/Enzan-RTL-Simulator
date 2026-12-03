@@ -4244,6 +4244,56 @@ std::optional<BodyTranslator::Value> BodyTranslator::aggregate(tree_t expression
             }
             break;
         }
+        case A_SLICE: {
+            const std::optional<Folder::Range> range = folder().range(tree_range(association, 0));
+            if (!range) {
+                fail(association, "an array-valued choice whose range is not static");
+                return std::nullopt;
+            }
+            const Folder::Range span = *range;
+            std::optional<Layout> part;
+            if (span.length() > 0) {
+                const std::int64_t first =
+                    std::min(positionOf(span.low()), positionOf(span.high()));
+                const std::int64_t last = std::max(positionOf(span.low()), positionOf(span.high()));
+                if (first < 0 || last >= length) {
+                    fail(association, "a choice outside the bounds of the aggregate");
+                    return std::nullopt;
+                }
+                part = partLayout(layout, span);
+                if (!part) return std::nullopt;
+            }
+            const std::optional<Value> value = this->expression(valueTree, part ? &*part : nullptr);
+            if (!value) return std::nullopt;
+            if (!value->layout.isArray()) {
+                fail(association, "an array-valued choice without a known array layout");
+                return std::nullopt;
+            }
+            const bool matches =
+                value->layout.index.length() == span.length()
+                && (span.length() == 0 || value->layout.elementBits == layout.elementBits);
+            if (!matches) {
+                failAtRun(association,
+                          value->layout.index.length() != span.length()
+                              ? "the length of an aggregate choice does not match its value"
+                              : "the elements of an aggregate choice have the wrong size");
+            }
+            if (span.length() > 0) {
+                const std::int64_t first =
+                    std::min(positionOf(span.low()), positionOf(span.high()));
+                if (matches) {
+                    const std::int64_t atIndex = bounds.ascending ? span.high() : span.low();
+                    const Value at = constant(layout.bitOffset(atIndex),
+                                              eir::Type::bits(32, false, false), nullptr);
+                    emit(eir::Instruction::make(
+                        eir::Opcode::SplicePart, eir::Operand::reg(result.reg),
+                        eir::Operand::reg(value->reg), eir::Operand::reg(at.reg)));
+                }
+                for (std::int64_t offset = 0; offset < span.length(); ++offset)
+                    placed[static_cast<std::size_t>(first + offset)] = true;
+            }
+            break;
+        }
         case A_OTHERS: others = valueTree; break;
         default: fail(association, "this kind of aggregate element"); return std::nullopt;
         }

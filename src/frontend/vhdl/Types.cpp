@@ -163,8 +163,11 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
     // only one (IEEE 1076 section 9.3.3.3), whose range is the aggregate's: NVC leaves the type
     // unconstrained then, as in `(ITEMS - 1 downto 0 => PIPE)`.
     std::optional<Folder::Range> bounds = folder.rangeOf(tree_type(aggregate));
-    if (!bounds && tree_assocs(aggregate) == 1 && tree_subkind(tree_assoc(aggregate, 0)) == A_RANGE)
-        bounds = folder.range(tree_range(tree_assoc(aggregate, 0), 0));
+    if (!bounds && tree_assocs(aggregate) == 1) {
+        tree_t association = tree_assoc(aggregate, 0);
+        if (tree_subkind(association) == A_RANGE || tree_subkind(association) == A_SLICE)
+            bounds = folder.range(tree_range(association, 0));
+    }
     const auto positionOf = [&bounds](std::int64_t index) -> std::optional<std::size_t> {
         if (!bounds) return std::nullopt;
         const std::int64_t offset = bounds->ascending ? index - bounds->left : bounds->left - index;
@@ -217,6 +220,22 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
                 if (!position) return std::nullopt;
                 place(*position, one);
             }
+            break;
+        }
+        case A_SLICE: {
+            const std::optional<Folder::Range> range = folder.range(tree_range(association, 0));
+            if (!range) return std::nullopt;
+            std::optional<std::vector<eir::BitVector>> pieces =
+                elementsOf(value, element, range->length(), folder);
+            if (!pieces || static_cast<std::int64_t>(pieces->size()) != range->length())
+                return std::nullopt;
+            if (pieces->empty()) break;
+            const std::optional<std::size_t> low = positionOf(range->low());
+            const std::optional<std::size_t> high = positionOf(range->high());
+            if (!low || !high) return std::nullopt;
+            const std::size_t first = std::min(*low, *high);
+            std::vector<eir::BitVector>& values = *pieces;
+            for (std::size_t i = 0; i < values.size(); ++i) place(first + i, std::move(values[i]));
             break;
         }
         case A_OTHERS: others = value; break;

@@ -4301,6 +4301,32 @@ end architecture;
     }
 }
 
+TEST_F(VhdlDesignTest, AnArrayValuedAggregateChoiceChecksItsLengthWhenReached) {
+    // GHDL 4.1 accepts this mismatch; NVC checks the length of the array-valued choice.
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is end;
+architecture test of tb is
+  procedure check(v : in bit_vector) is
+    variable x : bit_vector(1 to 2);
+  begin
+    x := (1 to 2 => v);
+    report "after aggregate check";
+  end;
+begin
+  process begin
+    check("101");
+    wait;
+  end process;
+end;
+)");
+    ASSERT_NE(design, nullptr) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    EXPECT_EQ(simulation.messages().front(),
+              "the length of an aggregate choice does not match its value");
+}
+
 TEST_F(VhdlDesignTest, AnIndexThatCannotLeaveTheBoundsIsNotChecked) {
     // A loop's parameter takes only its range's values, and an enumeration only its literals'
     // positions, so an index of either within the bounds needs no check. An integer variable may
@@ -4615,6 +4641,35 @@ end architecture;
     EXPECT_EQ(design, nullptr);
     EXPECT_NE(first(DiagCode::VhdlProcessNeverWaits), nullptr) << transcript();
     EXPECT_EQ(first(DiagCode::VhdlWarning), nullptr) << "NVC's own warning of it says it twice";
+}
+
+TEST_F(VhdlDesignTest, AnArrayValuedAggregateChoiceChecksElementSizes) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is end;
+architecture test of tb is
+  type matrix is array (natural range <>) of bit_vector;
+  procedure check(v : in matrix) is
+    variable x : matrix(1 to 2)(0 to 1);
+  begin
+    x := (1 to 2 => v);
+    report "after aggregate check";
+  end;
+begin
+  process
+    variable y : matrix(1 to 2)(0 to 2) := (others => "101");
+  begin
+    check(y);
+    wait;
+  end process;
+end;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    EXPECT_EQ(simulation.messages().front(),
+              "the elements of an aggregate choice have the wrong size");
 }
 
 } // namespace
