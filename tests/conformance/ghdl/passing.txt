@@ -84,13 +84,17 @@ bug7186
 deb573721
 deb585750
 fst01
+issue1038
 issue107
 issue1129
 issue1137
 issue1196
+issue1201
 issue1224
 issue1269
 issue1274
+issue1287
+issue1300
 issue1346
 issue1360
 issue1370
@@ -102,6 +106,7 @@ issue1392
 issue140
 issue1405
 issue141
+issue1415
 issue143
 issue144
 issue1443
@@ -121,6 +126,7 @@ issue15
 issue1500
 issue1514
 issue152
+issue1523
 issue1527
 issue155
 issue156
@@ -243,12 +249,14 @@ issue2382
 issue2383
 issue2388
 issue2393
+issue2395
 issue24
 issue2407
 issue2410
 issue242
 issue2425
 issue243
+issue2430
 issue2437
 issue2440
 issue2441
@@ -288,6 +296,7 @@ issue2542
 issue2544
 issue2546
 issue2547
+issue2549
 issue2550
 issue2554
 issue2556
@@ -423,8 +432,10 @@ issue747
 issue756
 issue777
 issue779
+issue780
 issue786
 issue787
+issue788
 issue792
 issue794
 issue813

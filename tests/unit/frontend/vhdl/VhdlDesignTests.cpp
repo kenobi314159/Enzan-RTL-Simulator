@@ -1929,6 +1929,81 @@ end architecture;
     EXPECT_TRUE(enzan::eir::verify(*design, engine)) << transcript();
 }
 
+TEST_F(VhdlDesignTest, RecordFieldBoundsFollowEachInstanceAndItsTypeDescription) {
+    // GHDL 4.1 fails to elaborate a generic used in a record element constraint.
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity part is
+  generic (width : positive := 2);
+end;
+architecture rtl of part is
+  type rec is record
+    bits : bit_vector;
+    tag : bit;
+  end record;
+  signal r : rec(bits(width - 1 downto 0)) := ((others => '1'), '0');
+begin
+  process begin
+    assert r.bits'length = width severity failure;
+    assert r.bits = (r.bits'range => '1') severity failure;
+    wait;
+  end process;
+end;
+entity tb is end;
+architecture test of tb is
+begin
+  narrow : entity work.part generic map (2);
+  wide : entity work.part generic map (5);
+  process begin report "PASS"; wait; end process;
+end;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    const ModuleDefinition* top = design->findModule("tb");
+    ASSERT_NE(top, nullptr);
+    ASSERT_EQ(top->instances.size(), 2U);
+    for (std::size_t i = 0; i < top->instances.size(); ++i) {
+        const ModuleDefinition* instance = design->findModule(top->instances[i].definitionName);
+        ASSERT_NE(instance, nullptr);
+        const std::optional<std::uint32_t> object = instance->findObject("r");
+        ASSERT_TRUE(object.has_value());
+        const VhdlType& record = instance->vhdlTypes.at(instance->objects.at(*object).vhdlType);
+        ASSERT_EQ(record.fields.size(), 2U);
+        const VhdlType& bits = instance->vhdlTypes.at(record.fields[0].type);
+        ASSERT_EQ(bits.ranges.size(), 1U);
+        const std::int64_t left = i == 0 ? 1 : 4;
+        EXPECT_EQ(bits.ranges[0], (VhdlType::Range{.left = left, .right = 0, .ascending = false}));
+    }
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Quiescent);
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"PASS"});
+}
+
+TEST_F(VhdlDesignTest, ARecordFieldBoundOnlyAtRunTimeIsRefused) {
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is end;
+architecture test of tb is
+  type rec is record
+    bits : bit_vector;
+  end record;
+  signal count : positive := 3;
+begin
+  process
+    variable n : positive := count;
+    variable r : rec(bits(1 to n));
+  begin
+    report integer'image(r.bits'length);
+    wait;
+  end process;
+end;
+)",
+                                                                 "tb");
+    EXPECT_EQ(design, nullptr);
+    const Diagnostic* unsupported = first(DiagCode::VhdlUnsupported);
+    ASSERT_NE(unsupported, nullptr) << transcript();
+    EXPECT_TRUE(unsupported->message.starts_with("a variable of type")) << unsupported->message;
+}
+
 TEST_F(VhdlDesignTest, ObjectsShowAsWhatTheirBitsMean) {
     // std_logic's codes as four-state bits, a vector of them too; bit's as two-state ones; a real
     // as the number it is; and an array of reals, several doubles, as its bits, since no one

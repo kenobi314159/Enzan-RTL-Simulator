@@ -568,8 +568,10 @@ std::optional<Layout> layoutOf(type_t type, const Folder& folder) {
         Layout layout{.storage = {}, .recordType = base};
         std::uint64_t total = 0;
         for (unsigned index = 0; index < type_fields(base); ++index) {
-            std::optional<Layout> field =
-                componentLayout(tree_type(type_field(base, index)), folder);
+            tree_t declaration = type_field(base, index);
+            tree_t constraint = type_constraint_for_field(type, declaration);
+            type_t fieldType = tree_type(constraint != nullptr ? constraint : declaration);
+            std::optional<Layout> field = componentLayout(fieldType, folder);
             if (!field) return std::nullopt;
             total += field->storage.bitWidth();
             layout.fields.push_back(std::move(*field));
