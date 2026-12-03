@@ -28,6 +28,23 @@ architecture test of tb is
   begin
     return copy;
   end function;
+  procedure dynamic_bound(variable lo : inout integer; hi, value : integer) is
+    subtype local_range is integer range lo to hi;
+    subtype inherited is local_range;
+    variable x : inherited;
+  begin
+    assert x = lo severity failure;
+    lo := 100;
+    x := value;
+  end procedure;
+  procedure dynamic_down(variable hi : inout integer; lo, value : integer) is
+    subtype local_range is integer range hi downto lo;
+    variable x : local_range;
+  begin
+    assert x = hi severity failure;
+    hi := 0;
+    x := value;
+  end procedure;
 begin
   process
     variable x : small := 5;
@@ -40,6 +57,8 @@ begin
     variable cv : character := 'd';
     variable w : signed_small := 0;
     variable idx : integer := 1;
+    variable lo : integer := 1;
+    variable hi : integer := 10;
   begin
     report "before bounds check";
     case choice is
@@ -57,6 +76,11 @@ begin
       when 11 => rv := -10.5; r := rv;
       when 12 => c := good_table(idx); assert c = 'c' severity failure;
       when 13 => w := character'pos(cv); assert w = 100 severity failure;
+      when 15 => dynamic_bound(lo, hi, 11);
+      when 16 => dynamic_bound(lo, hi, 5);
+      when 17 => dynamic_down(hi, lo, 5);
+      when 18 => dynamic_down(hi, lo, 11);
+      when 19 => lo := 10; hi := 1; dynamic_bound(lo, hi, 5);
       when others =>
         i := 1; x := i;
         i := 10; x := i; s <= i;

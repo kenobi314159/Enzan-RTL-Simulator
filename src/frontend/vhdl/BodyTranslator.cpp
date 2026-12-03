@@ -23,6 +23,12 @@ namespace enzan::frontend::vhdl {
 
 namespace {
 
+/// The nearest explicit scalar constraint, which an unconstrained subtype inherits.
+type_t scalarConstraint(type_t type) {
+    while (type_kind(type) == T_SUBTYPE && !type_has_constraint(type)) type = type_base(type);
+    return type;
+}
+
 /// True when `name`, a subprogram's mangled name, is `prefix` or one of its overloads.
 bool names(ident_t name, std::string_view prefix) {
     const std::string_view text = istr(name);
@@ -716,6 +722,7 @@ bool BodyTranslator::declare(tree_t declaration) {
             return fail(declaration, std::string("a variable of type ") + type_pp(type));
         }
         const eir::Type storage = layout->storage;
+        if (!captureScalarBounds(type, declaration)) return false;
 
         // A variable starts at its initial value, or at its type's left bound (IEEE 1076 section
         // 14.4.2.5); a constant always has a value, static or not.
@@ -723,6 +730,9 @@ bool BodyTranslator::declare(tree_t declaration) {
         if (tree_has_value(declaration)) {
             initial = expression(tree_value(declaration), &*layout);
             if (!initial) return false;
+        } else if (const auto bounds = dynamicScalarBounds.find(scalarConstraint(type));
+                   bounds != dynamicScalarBounds.end()) {
+            initial = bounds->second.left;
         } else {
             const std::optional<eir::BitVector> bits = defaultBits(type, *layout, folder());
             if (!bits)
@@ -733,6 +743,8 @@ bool BodyTranslator::declare(tree_t declaration) {
             return fail(declaration, "an initial value of another length than the variable");
         if (!layout->isComposite() && tree_has_value(declaration))
             checkScalar(*initial, type, tree_value(declaration));
+        else if (!layout->isComposite() && dynamicScalarBounds.contains(scalarConstraint(type)))
+            checkScalar(*initial, type, declaration);
 
         Value variable{.reg = newRegister(storage), .type = storage, .vhdlType = type};
         variable.layout = *layout;
@@ -787,8 +799,8 @@ bool BodyTranslator::declare(tree_t declaration) {
     case T_FILE_DECL: return declareFile(declaration);
 
     // Declarations that make nothing at run time; a subprogram is translated when called.
+    case T_SUBTYPE_DECL: return captureScalarBounds(tree_type(declaration), declaration);
     case T_TYPE_DECL:
-    case T_SUBTYPE_DECL:
     case T_ATTR_DECL:
     case T_ATTR_SPEC:
     case T_USE:
@@ -2663,6 +2675,7 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
     for (const auto& [formal, parameter] : parameters) locals[formal] = parameter;
     for (const auto& [formal, signal] : signals) aliases[formal] = signal;
 
+    const auto savedScalarBounds = dynamicScalarBounds;
     folders.push_back(std::move(bindings));
     inlined.push_back(Inlined{.body = calleeBody,
                               .exitBlock = newBlock("return"),
@@ -2675,6 +2688,7 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
     const Inlined frame = inlined.back();
     inlined.pop_back();
     folders.pop_back();
+    dynamicScalarBounds = savedScalarBounds;
     if (frame.scratchMark) --scratchHeld;
     if (mark) --scratchHeld;
     if (!translated) return std::nullopt;
@@ -3747,8 +3761,80 @@ void BodyTranslator::checkWithin(const Value& position, const Folder::Range& bou
     selectBlock(within);
 }
 
+bool BodyTranslator::captureScalarBounds(type_t type, tree_t where) {
+    if (!type_is_scalar(type) || type_kind(type) != T_SUBTYPE || !type_has_constraint(type)
+        || folder().rangeOf(type) || dynamicScalarBounds.contains(type))
+        return true;
+
+    tree_t range = range_of(type, 0);
+    if (range == nullptr || tree_kind(range) != T_RANGE
+        || (tree_subkind(range) != RANGE_TO && tree_subkind(range) != RANGE_DOWNTO))
+        return fail(where, "a scalar subtype with these run-time bounds");
+
+    const auto copy = [this](const Value& value) {
+        Value snapshot = value;
+        snapshot.reg = newRegister(value.type);
+        emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(snapshot.reg),
+                                    eir::Operand::reg(value.reg)));
+        return snapshot;
+    };
+    const std::optional<Value> left = expression(tree_left(range));
+    if (!left) return false;
+    const Value savedLeft = copy(*left);
+    const std::optional<Value> right = expression(tree_right(range));
+    if (!right) return false;
+    dynamicScalarBounds.insert_or_assign(
+        type, DynamicScalarBounds{.left = savedLeft,
+                                  .right = copy(*right),
+                                  .ascending = tree_subkind(range) == RANGE_TO});
+    return true;
+}
+
 void BodyTranslator::checkScalar(const Value& value, type_t type, tree_t where) {
     if (!type_is_scalar(type)) return;
+    type_t constrained = scalarConstraint(type);
+    if (const auto dynamic = dynamicScalarBounds.find(constrained);
+        dynamic != dynamicScalarBounds.end()) {
+        const auto comparable = [this, type](const Value& input) {
+            if (!isSignedScalar(type)) return input;
+            Value result = resize(input, 64);
+            if (!result.type.isSigned()) {
+                result.type = eir::Type::bits(64, true, false);
+                const std::uint32_t reg = newRegister(result.type);
+                emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(reg),
+                                            eir::Operand::reg(result.reg)));
+                result.reg = reg;
+            }
+            return result;
+        };
+        const Value position = comparable(value);
+        const Value left = comparable(dynamic->second.left);
+        const Value right = comparable(dynamic->second.right);
+        const Value& low = dynamic->second.ascending ? left : right;
+        const Value& high = dynamic->second.ascending ? right : left;
+        const std::uint32_t aboveLow = compare(eir::Opcode::LessEqual, low, position);
+        const std::uint32_t belowHigh = compare(eir::Opcode::LessEqual, position, high);
+        const std::uint32_t inside = newRegister(eir::Type::bits(1, false, false));
+        emit(eir::Instruction::make(eir::Opcode::And, eir::Operand::reg(inside),
+                                    eir::Operand::reg(aboveLow), eir::Operand::reg(belowHigh)));
+        const std::uint32_t outside = newBlock("out-of-range");
+        const std::uint32_t within = newBlock("in-range");
+        emit(eir::Instruction::make(eir::Opcode::BranchIf, {}, eir::Operand::reg(inside),
+                                    eir::Operand::block(within), eir::Operand::block(outside)));
+        selectBlock(outside);
+        failAtRun(where,
+                  std::format("value {} is outside the range of {}",
+                              value.type.isReal() ? "%0g" : "%0d", type_pp(type)),
+                  &value);
+        jump(within);
+        selectBlock(within);
+        return;
+    }
+    if (type_kind(constrained) == T_SUBTYPE && type_has_constraint(constrained)
+        && !folder().rangeOf(type)) {
+        owner.unsupported(where, "a scalar subtype whose run-time bounds were not captured");
+        return;
+    }
     const std::optional<Folder::Range> bounds = discreteRange(type);
     if (!bounds) return;
     if (type_is_real(type)) {

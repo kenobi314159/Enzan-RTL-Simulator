@@ -708,6 +708,9 @@ private:
     void checkWithin(const Value& position, const Folder::Range& bounds, tree_t where,
                      std::string message);
 
+    /// Captures a scalar subtype's non-static bounds where its declaration is elaborated.
+    bool captureScalarBounds(type_t type, tree_t where);
+
     /// Checks a scalar value against the constraint of the subtype it is entering.
     void checkScalar(const Value& value, type_t type, tree_t where);
 
@@ -874,6 +877,15 @@ private:
     /// The register of each variable, constant and loop parameter declared in the process, and of
     /// each parameter of a subprogram.
     std::map<tree_t, Value> locals;
+
+    struct DynamicScalarBounds {
+        Value left;
+        Value right;
+        bool ascending = true;
+    };
+
+    /// Bounds captured at a subtype declaration, scoped to the inlined call that declares it.
+    std::map<type_t, DynamicScalarBounds> dynamicScalarBounds;
 
     /// What each alias and signal parameter of an inlined subprogram designates.
     std::map<tree_t, Place> aliases;

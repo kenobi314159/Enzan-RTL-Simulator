@@ -4443,6 +4443,42 @@ end architecture;
     }
 }
 
+TEST_F(VhdlDesignTest, DynamicScalarSubtypeKeepsItsElaboratedBounds) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is end entity;
+architecture test of tb is
+  procedure check(variable lo : inout integer; hi, value : integer) is
+    subtype small is integer range lo to hi;
+    subtype inherited is small;
+    variable x : inherited;
+  begin
+    assert x = lo severity failure;
+    lo := 100;
+    x := value;
+    report "accepted";
+  end procedure;
+begin
+  process
+    variable lo : integer := 1;
+    variable hi : integer := 10;
+  begin
+    check(lo, hi, 5);
+    lo := 1;
+    check(lo, hi, 11);
+    report "unreachable";
+    wait;
+  end process;
+end architecture;
+)");
+    ASSERT_NE(design, nullptr) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready());
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    ASSERT_EQ(simulation.messages().size(), 2U);
+    EXPECT_EQ(simulation.messages()[0], "accepted");
+    EXPECT_NE(simulation.messages()[1].find("value 11 is outside the range"), std::string::npos);
+}
+
 TEST_F(VhdlDesignTest, WhatTheAdapterCannotTranslateIsReportedNotDropped) {
     const std::unique_ptr<enzan::eir::Design> design = translate(R"(
 entity uses_access is
