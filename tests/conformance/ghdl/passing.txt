@@ -31,6 +31,7 @@ bug04
 bug041
 bug042
 bug046
+bug048
 bug054
 bug055
 bug064
@@ -487,6 +488,7 @@ ticket56
 ticket58
 ticket63
 ticket64
+ticket65
 ticket66
 ticket67
 ticket68

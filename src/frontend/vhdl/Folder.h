@@ -168,6 +168,9 @@ public:
     /// The range of `type`'s dimension `dimension`: a scalar type's own, or an array's index.
     [[nodiscard]] std::optional<Range> rangeOf(type_t type, unsigned dimension = 0) const;
 
+    /// The direction of a scalar subtype, even when its bounds are known only at run time.
+    [[nodiscard]] std::optional<bool> scalarAscending(type_t type) const;
+
     /// `type`'s left bound: the value an object of it starts with when it says nothing else
     /// (IEEE 1076 section 6.4.2.2).
     [[nodiscard]] std::optional<std::int64_t> left(type_t type) const;

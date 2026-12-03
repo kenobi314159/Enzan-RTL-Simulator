@@ -3143,7 +3143,9 @@ std::optional<BodyTranslator::Value> BodyTranslator::attribute(tree_t expression
     case ATTR_POS:
     case ATTR_VAL:
     case ATTR_SUCC:
-    case ATTR_PRED: {
+    case ATTR_PRED:
+    case ATTR_LEFTOF:
+    case ATTR_RIGHTOF: {
         if (!storage || tree_params(expression) != 1) break;
         const std::optional<Value> operand =
             this->expression(tree_value(tree_param(expression, 0)));
@@ -3159,13 +3161,22 @@ std::optional<BodyTranslator::Value> BodyTranslator::attribute(tree_t expression
         const eir::Type wide = eir::Type::bits(64, true, false);
         Value position = resize(*operand, 64);
         position.type = wide;
-        if (kind == ATTR_SUCC || kind == ATTR_PRED) {
+        bool increment = kind == ATTR_SUCC;
+        if (kind == ATTR_LEFTOF || kind == ATTR_RIGHTOF) {
+            const std::optional<bool> ascending =
+                folder().scalarAscending(tree_type(tree_name(expression)));
+            if (!ascending) {
+                fail(expression, "a scalar position attribute whose direction is not known here");
+                return std::nullopt;
+            }
+            increment = (kind == ATTR_RIGHTOF) == *ascending;
+        }
+        if (kind != ATTR_VAL) {
             const Value one = constant(1, wide, nullptr);
             const std::uint32_t reg = newRegister(wide);
-            emit(
-                eir::Instruction::make(kind == ATTR_SUCC ? eir::Opcode::Add : eir::Opcode::Subtract,
-                                       eir::Operand::reg(reg), eir::Operand::reg(position.reg),
-                                       eir::Operand::reg(one.reg)));
+            emit(eir::Instruction::make(increment ? eir::Opcode::Add : eir::Opcode::Subtract,
+                                        eir::Operand::reg(reg), eir::Operand::reg(position.reg),
+                                        eir::Operand::reg(one.reg)));
             position.reg = reg;
         }
         type_t within = tree_type(tree_name(expression));

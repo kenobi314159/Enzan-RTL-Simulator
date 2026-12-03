@@ -4338,6 +4338,18 @@ TEST_F(VhdlDesignTest, AnAttributeGivingNoValueOfItsTypeEndsTheRun) {
                .error = "'SUCC gives the position 3, outside the range 0 to 2 of T"},
           Case{.statement = "v := t'pred(t'val(i - 2));",
                .error = "'PRED gives the position -1, outside the range 0 to 2 of T"},
+          Case{.statement = "v := t'leftof(t'val(i - 2));",
+               .error = "'LEFTOF gives the position -1, outside the range 0 to 2 of T"},
+          Case{.statement = "v := t'leftof(first);",
+               .error = "'LEFTOF gives the position -1, outside the range 0 to 2 of T"},
+          Case{.statement = "v := t'rightof(t'val(i));",
+               .error = "'RIGHTOF gives the position 3, outside the range 0 to 2 of T"},
+          Case{.statement = "v := descending'leftof(t'val(i));",
+               .error = "'LEFTOF gives the position 3, outside the range 0 to 2 of T"},
+          Case{.statement = "v := descending'leftof(third);",
+               .error = "'LEFTOF gives the position 3, outside the range 0 to 2 of T"},
+          Case{.statement = "v := descending'rightof(t'val(i - 2));",
+               .error = "'RIGHTOF gives the position -1, outside the range 0 to 2 of T"},
           Case{.statement = "c := ab'val(i + 97);",
                .error = "'VAL gives the position 99, outside the range 97 to 98 of AB"},
           Case{.statement = "c := ab'succ(c);", .error = ""}}) {
@@ -4347,6 +4359,7 @@ end entity;
 
 architecture test of tb is
   type t is (first, second, third);
+  subtype descending is t range third downto first;
   subtype ab is character range 'a' to 'b';
 begin
   process

@@ -95,6 +95,9 @@ enzan_add_vhdl_golden_test(aggregate_slices)
 # The predefined edge functions of bit and boolean signals.
 enzan_add_vhdl_golden_test(predefined_edges)
 
+# Position attributes on ascending and descending scalar subtypes.
+enzan_add_vhdl_golden_test(position_attributes)
+
 # Subprograms, callable and inlined, of a package and of an architecture.
 enzan_add_vhdl_golden_test(subprograms)
 

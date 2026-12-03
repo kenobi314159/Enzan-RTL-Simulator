@@ -476,6 +476,8 @@ billowitch/compliant/tc2021.vhd
 billowitch/compliant/tc2022.vhd
 billowitch/compliant/tc203.vhd
 billowitch/compliant/tc204.vhd
+billowitch/compliant/tc205.vhd
+billowitch/compliant/tc206.vhd
 billowitch/compliant/tc2061.vhd
 billowitch/compliant/tc2062.vhd
 billowitch/compliant/tc2063.vhd
@@ -987,6 +989,8 @@ billowitch/compliant/tc3177.vhd
 billowitch/compliant/tc3178.vhd
 billowitch/compliant/tc3179.vhd
 billowitch/compliant/tc318.vhd
+billowitch/compliant/tc3180.vhd
+billowitch/compliant/tc3181.vhd
 billowitch/compliant/tc3182.vhd
 billowitch/compliant/tc3183.vhd
 billowitch/compliant/tc3184.vhd
@@ -1455,8 +1459,10 @@ clifton-labs/compliant/functional/attributes/type/right/simple-integer-test.vhdl
 clifton-labs/compliant/functional/attributes/type/simple-integer-test-ascending.vhdl
 clifton-labs/compliant/functional/attributes/type/simple-integer-test-high.vhdl
 clifton-labs/compliant/functional/attributes/type/simple-integer-test-image.vhdl
+clifton-labs/compliant/functional/attributes/type/simple-integer-test-leftof.vhdl
 clifton-labs/compliant/functional/attributes/type/simple-integer-test-low.vhdl
 clifton-labs/compliant/functional/attributes/type/simple-integer-test-pred.vhdl
+clifton-labs/compliant/functional/attributes/type/simple-integer-test-rightof.vhdl
 clifton-labs/compliant/functional/attributes/type/simple-integer-test-succ.vhdl
 clifton-labs/compliant/functional/attributes/type/simple-integer-test-val.vhdl
 clifton-labs/compliant/functional/components/integer-default-binding.vhdl
