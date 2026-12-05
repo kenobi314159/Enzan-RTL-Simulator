@@ -143,6 +143,11 @@ ModuleDefinition richModule(BufferId buffer) {
                .encoding = Encoding::VhdlLogic,
                .resolution = {.function = "IEEE.STD_LOGIC_1164.RESOLVED(Y)U", .elementBits = 8},
                .enumIndex = 0});
+    definition.objects[0].resolutionRanges.push_back({.lowBit = 0,
+                                                      .width = 1,
+                                                      .resolution = {.function = "WORK.PKG.RESOLVE",
+                                                                     .elementBits = 1,
+                                                                     .loneDriverIdentity = true}});
 
     definition.ports.push_back(Port{.name = "clk",
                                     .direction = PortDirection::Input,
@@ -314,12 +319,32 @@ TEST_F(SerializationTest, ObjectsRoundTrip) {
     EXPECT_EQ(definition.objects[1].resolution.function, "IEEE.STD_LOGIC_1164.RESOLVED(Y)U");
     EXPECT_EQ(definition.objects[1].resolution.elementBits, 8U);
     EXPECT_FALSE(definition.objects[0].resolution.resolved());
+    ASSERT_EQ(definition.objects[0].resolutionRanges.size(), 1U);
+    EXPECT_EQ(definition.objects[0].resolutionRanges[0].lowBit, 0U);
+    EXPECT_EQ(definition.objects[0].resolutionRanges[0].width, 1U);
+    EXPECT_EQ(definition.objects[0].resolutionRanges[0].resolution.function, "WORK.PKG.RESOLVE");
+    EXPECT_EQ(definition.objects[0].resolutionRanges[0].resolution.elementBits, 1U);
+    EXPECT_TRUE(definition.objects[0].resolutionRanges[0].resolution.loneDriverIdentity);
     ASSERT_TRUE(definition.objects[1].initialValue.has_value());
     // Read through `value_or` rather than dereferenced: the assertion above already returns
     // from the test on an empty optional, but clang-tidy follows an `if` and not a GoogleTest
     // assertion, and a stand-in that can never be compared equal says the same thing.
     EXPECT_EQ(definition.objects[1].initialValue.value_or(literal("1'bx")), literal("8'hA5"));
     EXPECT_EQ(definition.objects[1].location, SourceLocation(buffer, 17));
+}
+
+TEST_F(SerializationTest, CompositePlaceholdersRoundTrip) {
+    ModuleDefinition module;
+    module.name = "composite";
+    Object object{.name = "value", .type = Type::bits(8, false, false)};
+    object.resolutionRanges = {
+        {.lowBit = 0, .width = 4, .resolution = {.function = "WORK.RESOLVE", .elementBits = 4}},
+        {.lowBit = 4, .width = 4, .placeholder = true}};
+    module.addObject(std::move(object));
+    const std::vector<ModuleDefinition> decoded = roundTrip({module});
+    ASSERT_EQ(decoded.size(), 1U);
+    ASSERT_EQ(decoded[0].objects.size(), 1U);
+    EXPECT_EQ(decoded[0].objects[0].resolutionRanges, module.objects[0].resolutionRanges);
 }
 
 TEST_F(SerializationTest, PortsAndInstancesRoundTrip) {

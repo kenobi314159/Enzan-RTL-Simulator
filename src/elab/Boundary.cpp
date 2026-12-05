@@ -451,6 +451,7 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
             shownObject.initialValue =
                 converted(startOf(parent.objects[from]), *leaves, true, outerType);
             shownObject.resolution = {};
+            shownObject.resolutionRanges.clear();
             const std::uint32_t shownIndex = add(std::move(shownObject));
             addProcess(converter(Conversion{.name = base + "$out",
                                             .location = instance.location,
@@ -484,6 +485,7 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
     const auto effective = [&](std::string name) {
         eir::Object object = standIn(inner, std::move(name), instance.location);
         object.resolution = {};
+        object.resolutionRanges.clear();
         if (!vhdlInside) object.kind = eir::ObjectKind::Variable;
         object.initialValue = converted(startOf(outer), *leaves, !vhdlInside, innerType);
         return add(std::move(object));

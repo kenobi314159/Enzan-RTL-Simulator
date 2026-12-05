@@ -420,9 +420,6 @@ private:
     /// True when `port` is of an unconstrained array type, whose bounds its actual gives it.
     static bool unconstrained(tree_t port);
 
-    /// True when `type` is a record with a field of a resolved subtype, at any depth.
-    static bool hasResolvedField(type_t type);
-
     /// Makes each port of mode out, inout or buffer a source of its actual where nothing in the
     /// architecture drives it, as every such port is (IEEE 1076 section 14.7.3.2): its bits
     /// that no process drives, and no instance's port, are driven at its default for ever.
@@ -2089,6 +2086,16 @@ bool ArchitectureTranslator::addObject(tree_t declaration) {
     object.encoding = encodingOf(type);
     object.resolution =
         null ? eir::Resolution{} : resolutionOf(type, folding).value_or(eir::Resolution{});
+    if (!null && !object.resolution.resolved()) {
+        std::optional<std::vector<eir::ResolutionRange>> ranges =
+            resolutionRangesOf(type, *layout, folding);
+        if (!ranges) {
+            unsupported(declaration,
+                        std::format("the resolution of a signal of type {}", type_pp(type)));
+            return false;
+        }
+        object.resolutionRanges = std::move(*ranges);
+    }
     objects.emplace(declaration, result.addObject(std::move(object)));
     return true;
 }
@@ -2192,10 +2199,6 @@ void ArchitectureTranslator::addPortSources(tree_t entity) {
         const auto found = objects.find(port);
         if (found == objects.end() || sourcedByInstances.contains(found->second)) continue;
         const std::uint32_t objectIndex = found->second;
-        // A record with unlike field resolutions is not held yet; adding another source of its
-        // resolved fields would only be refused.
-        if (hasResolvedField(tree_type(port)) && !result.objects[objectIndex].resolution.resolved())
-            continue;
         const std::uint32_t width = result.objects[objectIndex].type.bitWidth();
         if (result.objects[objectIndex].holdsNothing) continue;
 
@@ -2790,18 +2793,6 @@ std::optional<unsigned> ArchitectureTranslator::entityPortFor(tree_t entity, tre
     return std::nullopt;
 }
 
-bool ArchitectureTranslator::hasResolvedField(type_t type) {
-    if (!type_is_record(type)) return false;
-    type_t base = type_base_recur(type);
-    for (unsigned index = 0; index < type_fields(base); ++index) {
-        type_t field = tree_type(type_field(base, index));
-        if (resolutionOf(field, Folder()) || resolutionNotHeld(field, Folder())
-            || hasResolvedField(field))
-            return true;
-    }
-    return false;
-}
-
 bool ArchitectureTranslator::unconstrained(tree_t port) {
     type_t type = tree_type(port);
     return type_is_array(type) && dimension_of(type) == 1 && type_is_unconstrained(type);
@@ -2903,6 +2894,19 @@ ArchitectureTranslator::connectThrough(std::string objectName, tree_t port, tree
     through.enumIndex = layout->isComposite() ? eir::Object::NoEnum : enumFor(tree_type(port));
     through.vhdlType = vhdlTypeFor(tree_type(port), *layout);
     through.encoding = encodingOf(tree_type(port));
+    if (!input && !inout) {
+        through.resolution =
+            resolutionOf(tree_type(port), childGenerics).value_or(eir::Resolution{});
+        if (!through.resolution.resolved()) {
+            std::optional<std::vector<eir::ResolutionRange>> ranges =
+                resolutionRangesOf(tree_type(port), *layout, childGenerics);
+            if (!ranges) {
+                unsupported(port, "the resolution of this port");
+                return std::nullopt;
+            }
+            through.resolutionRanges = std::move(*ranges);
+        }
+    }
 
     // An inout port's drivers drive an object of their own, its driving value, which goes out to
     // its actuals as one of their sources, while it reads its effective value, its actuals
@@ -2913,6 +2917,15 @@ ArchitectureTranslator::connectThrough(std::string objectName, tree_t port, tree
         driving.name += "$driving";
         driving.resolution =
             resolutionOf(tree_type(port), childGenerics).value_or(eir::Resolution{});
+        if (!driving.resolution.resolved()) {
+            std::optional<std::vector<eir::ResolutionRange>> ranges =
+                resolutionRangesOf(tree_type(port), *layout, childGenerics);
+            if (!ranges) {
+                unsupported(port, "the resolution of this port");
+                return std::nullopt;
+            }
+            driving.resolutionRanges = std::move(*ranges);
+        }
         drivenIndex = result.addObject(std::move(driving));
     }
     const std::uint32_t throughIndex = result.addObject(std::move(through));

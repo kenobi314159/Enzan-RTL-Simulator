@@ -45,6 +45,7 @@ public:
         }
 
         checkVhdlTypes(definition);
+        checkResolutions(definition);
 
         for (const Instance& instance : definition.instances) checkInstance(definition, instance);
 
@@ -66,6 +67,31 @@ public:
     }
 
 private:
+    /// Resolution ranges are disjoint, ordered and contain whole resolved subelements.
+    void checkResolutions(const ModuleDefinition& definition) {
+        for (const Object& object : definition.objects) {
+            if (object.resolution.resolved() && !object.resolutionRanges.empty())
+                report(definition, std::format("object '{}' has both whole and partial resolution",
+                                               object.name));
+            std::uint64_t previousEnd = 0;
+            for (const ResolutionRange& range : object.resolutionRanges) {
+                const std::uint64_t end = static_cast<std::uint64_t>(range.lowBit) + range.width;
+                const bool badResolution =
+                    range.placeholder
+                        ? range.resolution.resolved() || range.resolution.elementBits != 0
+                              || range.resolution.loneDriverIdentity
+                        : !range.resolution.resolved() || range.resolution.elementBits == 0
+                              || range.width % range.resolution.elementBits != 0;
+                if (badResolution || range.width == 0 || range.lowBit < previousEnd
+                    || end > object.type.bitWidth()) {
+                    report(definition,
+                           std::format("object '{}' has an invalid resolution range", object.name));
+                }
+                previousEnd = end;
+            }
+        }
+    }
+
     /// The VHDL type table only says what objects are, but whatever reads it follows its
     /// indices, so each must name an entry of the table it is into.
     void checkVhdlTypes(const ModuleDefinition& definition) {

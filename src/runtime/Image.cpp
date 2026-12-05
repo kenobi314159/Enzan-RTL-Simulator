@@ -338,7 +338,7 @@ void Image::initializeState(Arena& arena) const {
     for (const elab::Driver& driver : elaborated->drivers()) {
         const elab::Slot& slot = elaborated->slots()[driver.slot];
         const eir::BitRef value = arena.at(driver.wordOffset, driver.width);
-        if (!slot.resolution.resolved()) {
+        if (!slot.resolution.resolved() && slot.resolutionRanges.empty()) {
             value.fill(eir::Logic::Unknown);
             continue;
         }

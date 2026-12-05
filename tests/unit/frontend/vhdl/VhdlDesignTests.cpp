@@ -4829,6 +4829,44 @@ end;
     EXPECT_TRUE(enzan::eir::verify(*design, engine)) << transcript();
 }
 
+TEST_F(VhdlDesignTest, MixedRecordFieldsCarryTheirOwnResolutionRanges) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+entity tb is end;
+architecture test of tb is
+  function max_driver(v : integer_vector) return integer is
+    variable result : integer := integer'low;
+  begin
+    for i in v'range loop result := maximum(result, v(i)); end loop;
+    return result;
+  end;
+  type rec is record
+    flag : std_logic;
+    tag : bit;
+    number : max_driver integer;
+  end record;
+  signal r : rec;
+begin end;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    const ModuleDefinition* top = design->findModule("tb");
+    ASSERT_NE(top, nullptr);
+    const auto object = top->findObject("r");
+    ASSERT_TRUE(object.has_value());
+    const auto& ranges = top->objects.at(*object).resolutionRanges;
+    ASSERT_EQ(ranges.size(), 2U);
+    EXPECT_EQ(ranges[0].lowBit, 0U);
+    EXPECT_EQ(ranges[0].width, 32U);
+    EXPECT_NE(ranges[0].resolution.function.find("MAX_DRIVER"), std::string::npos)
+        << ranges[0].resolution.function;
+    EXPECT_EQ(ranges[1].lowBit, 40U);
+    EXPECT_EQ(ranges[1].width, 8U);
+    EXPECT_EQ(ranges[1].resolution.function, "IEEE.STD_LOGIC_1164.RESOLVED(Y)U");
+    EXPECT_TRUE(enzan::eir::verify(*design, engine)) << transcript();
+}
+
 TEST_F(VhdlDesignTest, PredefinedIntegerExtremaAreResolutionFunctions) {
     // GHDL 4.1 accepts the reductions, but rejects them as resolution functions as impure.
     DesignOptions options;

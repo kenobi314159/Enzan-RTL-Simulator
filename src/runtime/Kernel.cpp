@@ -897,7 +897,9 @@ void Kernel::resolveInitialValues() {
     const elab::ElaboratedDesign& elaborated = designImage->elaboratedDesign();
     for (const elab::Segment& segment : elaborated.segments()) {
         const elab::Slot& slot = elaborated.slots()[segment.slot];
-        if (!slot.resolution.resolved() || segment.driverCount == 0) continue;
+        if ((!slot.resolution.resolved() && slot.resolutionRanges.empty())
+            || segment.driverCount == 0)
+            continue;
         const elab::Driver& first =
             elaborated.drivers()[elaborated.segmentDrivers()[segment.firstDriver]];
         const eir::BitRef acc(segmentScratch.data(), segment.width);

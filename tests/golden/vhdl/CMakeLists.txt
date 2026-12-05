@@ -115,6 +115,7 @@ enzan_add_vhdl_golden_test(record_constraints)
 
 # Resolved record fields and generated ports with undriven fields.
 enzan_add_vhdl_golden_test(record_resolution)
+enzan_add_vhdl_golden_test(record_resolution_mixed)
 
 # Generate statements and blocks, flattened into the architecture they are in, and ports
 # associated with parts of signals or in parts.

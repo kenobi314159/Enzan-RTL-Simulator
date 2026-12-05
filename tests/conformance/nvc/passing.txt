@@ -278,6 +278,7 @@ issue351
 issue354
 issue367
 issue369
+issue370
 issue371
 issue376
 issue405

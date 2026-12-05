@@ -228,6 +228,21 @@ struct Resolution {
     friend bool operator==(const Resolution&, const Resolution&) = default;
 };
 
+/// A range of an object's flat storage whose subelements use one resolution function, or whose
+/// bits are placeholders for values with no subelements.
+struct ResolutionRange {
+    std::uint32_t lowBit = 0;
+    std::uint32_t width = 0;
+    Resolution resolution;
+
+    /// Placeholder bits do not denote values and do not conflict when several drivers cover them.
+    bool placeholder = false;
+
+    [[nodiscard]] std::uint32_t endBit() const noexcept { return lowBit + width; }
+
+    friend bool operator==(const ResolutionRange&, const ResolutionRange&) = default;
+};
+
 /// A declared signal or variable inside a module.
 struct Object {
     std::string name;
@@ -257,6 +272,10 @@ struct Object {
 
     /// For a VHDL resolved signal, the function its drivers resolve with; empty otherwise.
     Resolution resolution;
+
+    /// Resolution and placeholders of disjoint ranges of a composite object, in increasing bit
+    /// order; bits not named here are unresolved. Empty when `resolution` covers the whole object.
+    std::vector<ResolutionRange> resolutionRanges;
 
     /// The enumeration this object's type is, as an index into its definition's table, or
     /// `NoEnum`. It changes nothing about how the object behaves; it is what lets a display
