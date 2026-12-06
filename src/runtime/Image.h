@@ -209,6 +209,9 @@ public:
     /// construction so that `restart` can reset state without rebuilding the image.
     void initializeState(Arena& arena) const;
 
+    /// Seed mixed-language stand-ins from their connected, initialized signals.
+    void initializeBoundaries(Arena& arena) const;
+
     /// Returns the signal index for a hierarchical path, or `NoSignal`.
     [[nodiscard]] std::uint32_t findSignal(std::string_view path) const;
 

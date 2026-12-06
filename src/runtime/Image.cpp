@@ -6,6 +6,7 @@
 #include "eir/BitOps.h"
 #include "eir/Module.h"
 #include "eir/Process.h"
+#include "elab/Boundary.h"
 
 #include <algorithm>
 #include <format>
@@ -348,6 +349,54 @@ void Image::initializeState(Arena& arena) const {
             start != nullptr ? start->ref() : arena.at(slot.wordOffset, slot.type.bitWidth());
         eir::bitops::partSelectAt(value, from, driver.lowBit);
     }
+}
+
+void Image::initializeBoundaries(Arena& arena) const {
+    struct Seed {
+        const eir::BoundaryInitialization* initialization;
+        eir::Type sourceType;
+        eir::Type targetType;
+        std::uint32_t source;
+        std::uint32_t target;
+    };
+
+    std::vector<Seed> seeds;
+    std::vector<std::size_t> seedOf(elaborated->slots().size(), SIZE_MAX);
+    for (const elab::Instance& instance : elaborated->instances()) {
+        const eir::ModuleDefinition& definition = design->module(instance.definitionIndex);
+        for (const eir::BoundaryInitialization& initialization :
+             definition.boundaryInitializations) {
+            const std::uint32_t source = instance.objectSlots[initialization.source];
+            const std::uint32_t target = instance.objectSlots[initialization.target];
+            seedOf[target] = seeds.size();
+            seeds.push_back({.initialization = &initialization,
+                             .sourceType = definition.objects[initialization.source].type,
+                             .targetType = definition.objects[initialization.target].type,
+                             .source = source,
+                             .target = target});
+        }
+    }
+
+    // A boundary may read another boundary's stand-in. Follow these dependencies before copying
+    // a value, so an acyclic chain does not depend on the order instances were elaborated. A
+    // cycle has no earlier source; break it at an already initialized slot.
+    std::vector<std::uint8_t> state(seeds.size(), 0);
+    const auto initialize = [&](const auto& self, std::size_t index) -> void {
+        if (state[index] != 0) return;
+        state[index] = 1;
+        const Seed& seed = seeds[index];
+        const std::size_t dependency = seedOf[seed.source];
+        if (dependency != SIZE_MAX) self(self, dependency);
+        const elab::Slot& from = elaborated->slots()[seed.source];
+        const elab::Slot& into = elaborated->slots()[seed.target];
+        const eir::BitVector value = elab::initialBoundaryValue(
+            *seed.initialization, arena.at(from.wordOffset, seed.sourceType.bitWidth()),
+            seed.targetType);
+        eir::bitops::extend(arena.at(into.wordOffset, seed.targetType.bitWidth()), value.ref(),
+                            seed.targetType.isSigned());
+        state[index] = 2;
+    };
+    for (std::size_t index = 0; index < seeds.size(); ++index) initialize(initialize, index);
 }
 
 std::uint32_t Image::findSignal(std::string_view path) const {

@@ -28,17 +28,7 @@ using eir::Instruction;
 using eir::Opcode;
 using eir::Operand;
 
-/// A run of a VHDL value's bits that mean one thing: its lowest bit, its width and what it holds.
-struct Leaf {
-    std::uint32_t offset = 0;
-    std::uint32_t width = 0;
-    Encoding encoding = Encoding::Bits;
-
-    /// How many bits it is on the SystemVerilog side.
-    [[nodiscard]] std::uint32_t shownWidth() const noexcept {
-        return eir::presentedWidth(encoding, width);
-    }
-};
+using Leaf = eir::BoundaryInitialization::Leaf;
 
 /// Appends the leaves of a value of `typeIndex` whose lowest bit is `base`; false, with `refusal`
 /// saying why, when one has no SystemVerilog counterpart.
@@ -133,13 +123,13 @@ eir::BitVector startOf(const eir::Object& object) {
 }
 
 /// `value`, of one side's representation, as `convert` converts it into `target`'s, the other's.
-eir::BitVector converted(const eir::BitVector& value, const std::vector<Leaf>& leaves, bool toShown,
+eir::BitVector converted(eir::ConstBitRef value, const std::vector<Leaf>& leaves, bool toShown,
                          eir::Type target) {
     eir::BitVector result = eir::BitVector::filled(target.bitWidth(), eir::Logic::Zero);
     std::uint32_t shown = 0;
     for (const Leaf& leaf : std::views::reverse(leaves)) {
         eir::BitVector part(toShown ? leaf.width : leaf.shownWidth());
-        eir::bitops::partSelectAt(part.mutableRef(), value.ref(), toShown ? leaf.offset : shown);
+        eir::bitops::partSelectAt(part.mutableRef(), value, toShown ? leaf.offset : shown);
         eir::BitVector into(toShown ? leaf.shownWidth() : leaf.width);
         if (leaf.encoding == Encoding::Bits || leaf.encoding == Encoding::Real) {
             into = part;
@@ -449,10 +439,12 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
             eir::Object shownObject = standIn(outer, base + "$shown", instance.location);
             shownObject.kind = eir::ObjectKind::Variable;
             shownObject.initialValue =
-                converted(startOf(parent.objects[from]), *leaves, true, outerType);
+                converted(startOf(parent.objects[from]).ref(), *leaves, true, outerType);
             shownObject.resolution = {};
             shownObject.resolutionRanges.clear();
             const std::uint32_t shownIndex = add(std::move(shownObject));
+            parent.boundaryInitializations.push_back(
+                {.source = from, .target = shownIndex, .toShown = true, .leaves = *leaves});
             addProcess(converter(Conversion{.name = base + "$out",
                                             .location = instance.location,
                                             .from = from,
@@ -487,8 +479,11 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
         object.resolution = {};
         object.resolutionRanges.clear();
         if (!vhdlInside) object.kind = eir::ObjectKind::Variable;
-        object.initialValue = converted(startOf(outer), *leaves, !vhdlInside, innerType);
-        return add(std::move(object));
+        object.initialValue = converted(startOf(outer).ref(), *leaves, !vhdlInside, innerType);
+        const std::uint32_t index = add(std::move(object));
+        parent.boundaryInitializations.push_back(
+            {.source = outerRead, .target = index, .toShown = !vhdlInside, .leaves = *leaves});
+        return index;
     };
 
     switch (port.direction) {
@@ -520,6 +515,11 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
 }
 
 } // namespace
+
+eir::BitVector initialBoundaryValue(const eir::BoundaryInitialization& initialization,
+                                    eir::ConstBitRef source, eir::Type target) {
+    return converted(source, initialization.leaves, initialization.toShown, target);
+}
 
 bool bridgeLanguages(eir::Design& design, DiagnosticEngine& diagnostics) {
     // Only a definition instantiating one of the other language is copied and changed: most of a

@@ -493,6 +493,42 @@ TEST_F(BoundaryTest, AScalarRealCrossesWithoutBitEncoding) {
     }));
 }
 
+TEST_F(BoundaryTest, NestedInputsStartFromEachInstancesConnectedValue) {
+    Design design;
+    ModuleDefinition receiver;
+    receiver.name = "receiver";
+    receiver.addObject(Object{.name = "i", .type = Type::bits(1, false, true)});
+    receiver.ports.push_back(
+        Port{.name = "i", .direction = PortDirection::Input, .objectIndex = 0});
+    design.addModule(std::move(receiver));
+
+    ModuleDefinition wrapper = vhdlDefinition("wrapper");
+    wrapper.addObject(logicSignal("i", 1));
+    wrapper.ports.push_back(Port{.name = "i", .direction = PortDirection::Input, .objectIndex = 0});
+    wrapper.instances.push_back(
+        Instance{.name = "receiver", .definitionName = "receiver", .connections = {connect(0, 0)}});
+    design.addModule(std::move(wrapper));
+
+    ModuleDefinition top;
+    top.name = "top";
+    top.addObject(Object{.name = "one",
+                         .type = Type::bits(1, false, true),
+                         .initialValue = BitVector::fromUInt64(1, 1)});
+    top.addObject(Object{.name = "zero",
+                         .type = Type::bits(1, false, true),
+                         .initialValue = BitVector::fromUInt64(0, 1)});
+    top.instances.push_back(
+        Instance{.name = "a", .definitionName = "wrapper", .connections = {connect(0, 0)}});
+    top.instances.push_back(
+        Instance{.name = "b", .definitionName = "wrapper", .connections = {connect(0, 1)}});
+    design.addModule(std::move(top));
+
+    const std::unique_ptr<Simulation> simulation = simulate(std::move(design), "top");
+    ASSERT_TRUE(simulation->ready());
+    EXPECT_EQ(simulation->value("/top/a/receiver/i"), "1");
+    EXPECT_EQ(simulation->value("/top/b/receiver/i"), "0");
+}
+
 TEST_F(BoundaryTest, ARealDoesNotCrossIntoBits) {
     Design design;
     ModuleDefinition child = vhdlDefinition("vreal");

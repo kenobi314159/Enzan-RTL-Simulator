@@ -262,6 +262,7 @@ std::ostream& Kernel::transcriptStream() const {
 void Kernel::initialize() {
     designImage->initializeState(stateArena);
     resolveInitialValues();
+    designImage->initializeBoundaries(stateArena);
 
     // Everything a previous run left behind goes with it, because a restart is this method
     // called a second time and a design put back to time zero must behave exactly

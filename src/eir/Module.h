@@ -459,6 +459,25 @@ struct Instance {
 /// and a library stores. It describes the module as written, with parameters
 /// already resolved but with **no** hierarchy flattening: flattening is an
 /// elaboration-time optimisation and never a frontend's job.
+/// A conversion introduced during mixed-language elaboration. These are transient: analysis
+/// libraries store the unbridged definitions, and the boundary rebuilds them at elaboration.
+struct BoundaryInitialization {
+    struct Leaf {
+        std::uint32_t offset = 0;
+        std::uint32_t width = 0;
+        Encoding encoding = Encoding::Bits;
+
+        [[nodiscard]] std::uint32_t shownWidth() const noexcept {
+            return presentedWidth(encoding, width);
+        }
+    };
+
+    std::uint32_t source = 0;
+    std::uint32_t target = 0;
+    bool toShown = false;
+    std::vector<Leaf> leaves;
+};
+
 struct ModuleDefinition {
     /// The name this definition is instantiated by.
     ///
@@ -500,6 +519,9 @@ struct ModuleDefinition {
     std::vector<Port> ports;
     std::vector<Instance> instances;
     std::vector<Process> processes;
+
+    /// Boundary stand-ins seeded from their connected values before processes start.
+    std::vector<BoundaryInitialization> boundaryInitializations;
 
     /// The subprograms this definition declares, which calls name by definition and name
     /// (`CallSite`). A package's are its own, so one definition serves every caller.

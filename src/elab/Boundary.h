@@ -2,6 +2,9 @@
 
 #pragma once
 
+#include "eir/BitVector.h"
+#include "eir/Type.h"
+
 #include <cstdint>
 #include <optional>
 
@@ -13,9 +16,14 @@ namespace enzan::eir {
 class Design;
 struct ModuleDefinition;
 struct Object;
+struct BoundaryInitialization;
 } // namespace enzan::eir
 
 namespace enzan::elab {
+
+/// Convert an elaborated boundary's source for its initial stand-in value.
+eir::BitVector initialBoundaryValue(const eir::BoundaryInitialization& initialization,
+                                    eir::ConstBitRef source, eir::Type target);
 
 /// Connects each port whose two sides are of different languages through processes that convert
 /// between them (DESIGN_GUIDE.md section 3.5), in the definition instantiating it.
