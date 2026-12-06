@@ -21,9 +21,11 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <format>
 #include <initializer_list>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -459,7 +461,12 @@ TEST_F(BoundaryTest, AScalarRealCrossesWithoutBitEncoding) {
     Design design;
     ModuleDefinition child = vhdlDefinition("vreal");
     child.vhdlTypes.push_back(
-        VhdlType{.kind = VhdlType::Kind::Floating, .name = "REAL", .width = 64});
+        VhdlType{.kind = VhdlType::Kind::Floating,
+                 .name = "REAL",
+                 .width = 64,
+                 .realRange = VhdlType::Range{
+                     .left = std::bit_cast<std::int64_t>(-std::numeric_limits<double>::max()),
+                     .right = std::bit_cast<std::int64_t>(std::numeric_limits<double>::max())}});
     child.addObject(Object{
         .name = "r", .type = Type::real(), .encoding = enzan::eir::Encoding::Real, .vhdlType = 3});
     child.ports.push_back(Port{.name = "r", .direction = PortDirection::Input, .objectIndex = 0});
@@ -504,9 +511,23 @@ TEST_F(BoundaryTest, NestedInputsStartFromEachInstancesConnectedValue) {
 
     ModuleDefinition wrapper = vhdlDefinition("wrapper");
     wrapper.addObject(logicSignal("i", 1));
+    wrapper.addObject(logicSignal("link", 1));
     wrapper.ports.push_back(Port{.name = "i", .direction = PortDirection::Input, .objectIndex = 0});
+    ProcessBuilder connection(ProcessKind::Always, "connection");
+    connection.block("entry");
+    const std::uint32_t loop = connection.nextBlock();
+    connection.emit(Instruction::make(Opcode::Jump, {}, Operand::block(loop)));
+    connection.block("copy");
+    const std::uint32_t value = connection.reg(Type::bits(8, false, false));
+    connection.readObject(value, 0);
+    connection.drive(1, value, load(connection, Type::bits(64, true, false), "64'sd0"));
+    connection.waitEvents({enzan::eir::SensitivityEntry{.objectIndex = 0}}, loop);
+    enzan::eir::Process process = connection.finish();
+    process.drivesSignals = true;
+    process.connectsPort = true;
+    wrapper.processes.push_back(std::move(process));
     wrapper.instances.push_back(
-        Instance{.name = "receiver", .definitionName = "receiver", .connections = {connect(0, 0)}});
+        Instance{.name = "receiver", .definitionName = "receiver", .connections = {connect(0, 1)}});
     design.addModule(std::move(wrapper));
 
     ModuleDefinition top;
@@ -527,6 +548,195 @@ TEST_F(BoundaryTest, NestedInputsStartFromEachInstancesConnectedValue) {
     ASSERT_TRUE(simulation->ready());
     EXPECT_EQ(simulation->value("/top/a/receiver/i"), "1");
     EXPECT_EQ(simulation->value("/top/b/receiver/i"), "0");
+    EXPECT_FALSE(
+        simulation->simulationKernel().changedThisCycle(simulation->signal("/top/a/receiver/i")));
+    simulation->run();
+    EXPECT_FALSE(
+        simulation->simulationKernel().changedThisCycle(simulation->signal("/top/a/receiver/i")));
+}
+
+/// A real input with a constrained VHDL subtype, left unread by the design.
+Design limitedRealInput(double initial, std::optional<double> later = std::nullopt,
+                        bool descending = false) {
+    Design design;
+    ModuleDefinition child = vhdlDefinition("limited");
+    child.vhdlTypes.push_back(VhdlType{
+        .kind = VhdlType::Kind::Floating,
+        .name = "LIMITED",
+        .width = 64,
+        .realRange = VhdlType::Range{.left = std::bit_cast<std::int64_t>(descending ? 2.0 : -2.0),
+                                     .right = std::bit_cast<std::int64_t>(descending ? -2.0 : 2.0),
+                                     .ascending = !descending}});
+    child.addObject(
+        Object{.name = "r",
+               .type = Type::real(),
+               .initialValue = BitVector::fromUInt64(std::bit_cast<std::uint64_t>(0.0), 64),
+               .encoding = enzan::eir::Encoding::Real,
+               .vhdlType = 3});
+    child.ports.push_back(Port{.name = "r", .direction = PortDirection::Input, .objectIndex = 0});
+    design.addModule(std::move(child));
+
+    ModuleDefinition top;
+    top.name = "top";
+    top.addObject(
+        Object{.name = "x",
+               .type = Type::real(),
+               .initialValue = BitVector::fromUInt64(std::bit_cast<std::uint64_t>(initial), 64),
+               .encoding = enzan::eir::Encoding::Real});
+    top.instances.push_back(
+        Instance{.name = "u", .definitionName = "limited", .connections = {connect(0, 0)}});
+    if (later) {
+        ProcessBuilder driver(ProcessKind::Initial, "driver");
+        driver.block("entry");
+        const std::uint32_t value = load(
+            driver, Type::real(), std::format("64'h{:016x}", std::bit_cast<std::uint64_t>(*later)));
+        driver.store(0, value);
+        driver.emit(Instruction::make(Opcode::Return));
+        top.processes.push_back(driver.finish());
+    }
+    design.addModule(std::move(top));
+    return design;
+}
+
+TEST_F(BoundaryTest, InitialRealInputMustFitTheVhdlSubtype) {
+    for (double value : {-2.0, 0.0, 2.0}) {
+        const std::unique_ptr<Simulation> simulation = simulate(limitedRealInput(value), "top");
+        ASSERT_TRUE(simulation->ready());
+        EXPECT_NE(simulation->run(), enzan::runtime::RunStatus::Error) << value;
+    }
+    for (double value :
+         {-3.0, 3.0, -std::numeric_limits<double>::infinity(),
+          std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        const std::unique_ptr<Simulation> simulation = simulate(limitedRealInput(value), "top");
+        ASSERT_TRUE(simulation->ready());
+        EXPECT_EQ(simulation->run(), enzan::runtime::RunStatus::Error) << value;
+        EXPECT_TRUE(simulation->reportedCode(DiagCode::AssertionFailure));
+        EXPECT_EQ(simulation->value("/top/u/r", Radix::Hexadecimal), "0000000000000000");
+    }
+}
+
+TEST_F(BoundaryTest, InitialRealBoundsAreCheckedAfterPortAssociationsSettle) {
+    Design design = limitedRealInput(0.0);
+
+    ModuleDefinition middle;
+    middle.name = "middle";
+    middle.addObject(Object{.name = "r",
+                            .type = Type::real(),
+                            .initialValue = BitVector::fromUInt64(0, 64),
+                            .encoding = enzan::eir::Encoding::Real});
+    middle.ports.push_back(Port{.name = "r", .direction = PortDirection::Input, .objectIndex = 0});
+    middle.instances.push_back(
+        Instance{.name = "sink", .definitionName = "limited", .connections = {connect(0, 0)}});
+    design.addModule(std::move(middle));
+
+    ModuleDefinition wrapper = vhdlDefinition("wrapper");
+    wrapper.vhdlTypes.push_back(
+        VhdlType{.kind = VhdlType::Kind::Floating,
+                 .name = "REAL",
+                 .width = 64,
+                 .realRange = VhdlType::Range{
+                     .left = std::bit_cast<std::int64_t>(-std::numeric_limits<double>::max()),
+                     .right = std::bit_cast<std::int64_t>(std::numeric_limits<double>::max())}});
+    for (const char* name : {"i", "link"}) {
+        wrapper.addObject(
+            Object{.name = name,
+                   .type = Type::real(),
+                   .initialValue = BitVector::fromUInt64(std::bit_cast<std::uint64_t>(-3.0), 64),
+                   .encoding = enzan::eir::Encoding::Real,
+                   .vhdlType = 3});
+    }
+    wrapper.ports.push_back(Port{.name = "i", .direction = PortDirection::Input, .objectIndex = 0});
+    ProcessBuilder connection(ProcessKind::Always, "connection");
+    connection.block("entry");
+    const std::uint32_t loop = connection.nextBlock();
+    connection.emit(Instruction::make(Opcode::Jump, {}, Operand::block(loop)));
+    connection.block("copy");
+    const std::uint32_t value = connection.reg(Type::real());
+    connection.readObject(value, 0);
+    connection.drive(1, value, load(connection, Type::bits(64, true, false), "64'sd0"));
+    connection.waitEvents({enzan::eir::SensitivityEntry{.objectIndex = 0}}, loop);
+    enzan::eir::Process process = connection.finish();
+    process.drivesSignals = true;
+    process.connectsPort = true;
+    wrapper.processes.push_back(std::move(process));
+    wrapper.instances.push_back(
+        Instance{.name = "mid", .definitionName = "middle", .connections = {connect(0, 1)}});
+    design.addModule(std::move(wrapper));
+
+    ModuleDefinition top;
+    top.name = "top";
+    top.addObject(Object{.name = "x",
+                         .type = Type::real(),
+                         .initialValue = BitVector::fromUInt64(0, 64),
+                         .encoding = enzan::eir::Encoding::Real});
+    top.instances.push_back(
+        Instance{.name = "u", .definitionName = "wrapper", .connections = {connect(0, 0)}});
+    design.addModule(std::move(top));
+
+    const std::unique_ptr<Simulation> simulation = simulate(std::move(design), "top");
+    ASSERT_TRUE(simulation->ready());
+    EXPECT_NE(simulation->run(), enzan::runtime::RunStatus::Error);
+    EXPECT_EQ(simulation->value("/top/u/mid/sink/r", Radix::Hexadecimal), "0000000000000000");
+}
+
+TEST_F(BoundaryTest, AChangedRealInputMustFitEvenWhenNoVhdlProcessReadsIt) {
+    const std::unique_ptr<Simulation> simulation = simulate(limitedRealInput(0.0, 3.0), "top");
+    ASSERT_TRUE(simulation->ready());
+    EXPECT_EQ(simulation->run(), enzan::runtime::RunStatus::Error);
+    EXPECT_TRUE(simulation->reportedCode(DiagCode::AssertionFailure));
+    EXPECT_EQ(simulation->value("/top/u/r", Radix::Hexadecimal), "0000000000000000");
+}
+
+TEST_F(BoundaryTest, DescendingRealBoundsApplyToInitialAndChangedValues) {
+    const std::unique_ptr<Simulation> valid = simulate(limitedRealInput(-2.0, 2.0, true), "top");
+    ASSERT_TRUE(valid->ready());
+    EXPECT_NE(valid->run(), enzan::runtime::RunStatus::Error);
+    EXPECT_EQ(valid->value("/top/u/r", Radix::Hexadecimal), "4000000000000000");
+
+    const std::unique_ptr<Simulation> invalid = simulate(limitedRealInput(0.0, -3.0, true), "top");
+    ASSERT_TRUE(invalid->ready());
+    EXPECT_EQ(invalid->run(), enzan::runtime::RunStatus::Error);
+    EXPECT_EQ(invalid->value("/top/u/r", Radix::Hexadecimal), "0000000000000000");
+}
+
+TEST_F(BoundaryTest, ASystemVerilogOutputMustFitTheVhdlSignalItDrives) {
+    Design design;
+    ModuleDefinition child;
+    child.name = "producer";
+    child.addObject(
+        Object{.name = "r",
+               .type = Type::real(),
+               .initialValue = BitVector::fromUInt64(std::bit_cast<std::uint64_t>(0.0), 64),
+               .encoding = enzan::eir::Encoding::Real});
+    child.ports.push_back(Port{.name = "r", .direction = PortDirection::Output, .objectIndex = 0});
+    ProcessBuilder driver(ProcessKind::Initial, "driver");
+    driver.block("entry");
+    driver.store(0, load(driver, Type::real(), "64'h4008000000000000")); // 3.0
+    driver.emit(Instruction::make(Opcode::Return));
+    child.processes.push_back(driver.finish());
+    design.addModule(std::move(child));
+
+    ModuleDefinition top = vhdlDefinition("top");
+    top.vhdlTypes.push_back(
+        VhdlType{.kind = VhdlType::Kind::Floating,
+                 .name = "LIMITED",
+                 .width = 64,
+                 .realRange = VhdlType::Range{.left = std::bit_cast<std::int64_t>(-2.0),
+                                              .right = std::bit_cast<std::int64_t>(2.0)}});
+    top.addObject(Object{.name = "r",
+                         .type = Type::real(),
+                         .initialValue = BitVector::fromUInt64(0, 64),
+                         .encoding = enzan::eir::Encoding::Real,
+                         .vhdlType = 3});
+    top.instances.push_back(
+        Instance{.name = "u", .definitionName = "producer", .connections = {connect(0, 0)}});
+    design.addModule(std::move(top));
+
+    const std::unique_ptr<Simulation> simulation = simulate(std::move(design), "top");
+    ASSERT_TRUE(simulation->ready());
+    EXPECT_EQ(simulation->run(), enzan::runtime::RunStatus::Error);
+    EXPECT_TRUE(simulation->reportedCode(DiagCode::AssertionFailure));
+    EXPECT_EQ(simulation->value("/top/r", Radix::Hexadecimal), "0000000000000000");
 }
 
 TEST_F(BoundaryTest, ARealDoesNotCrossIntoBits) {

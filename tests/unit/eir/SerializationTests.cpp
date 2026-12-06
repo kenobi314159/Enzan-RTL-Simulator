@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <bit>
 #include <string>
 #include <vector>
 
@@ -521,6 +522,21 @@ TEST_F(SerializationTest, EnumerationsVhdlTypesAndParametersRoundTrip) {
     EXPECT_EQ(definition.parameters[1].value, literal("32'd16"));
     EXPECT_TRUE(definition.parameters[1].isLocal);
     EXPECT_TRUE(definition.parameters[1].fromGenvar);
+}
+
+TEST_F(SerializationTest, FloatingSubtypeBoundsRoundTrip) {
+    ModuleDefinition definition;
+    definition.name = "real_bounds";
+    definition.vhdlTypes.push_back(
+        VhdlType{.kind = VhdlType::Kind::Floating,
+                 .name = "LIMITED",
+                 .width = 64,
+                 .realRange = VhdlType::Range{.left = std::bit_cast<std::int64_t>(-2.5),
+                                              .right = std::bit_cast<std::int64_t>(3.25),
+                                              .ascending = true}});
+    const std::vector<ModuleDefinition> decoded = roundTrip({definition});
+    ASSERT_EQ(decoded.size(), 1U);
+    EXPECT_EQ(decoded.front().vhdlTypes, definition.vhdlTypes);
 }
 
 TEST_F(SerializationTest, SeveralModulesRoundTripInOrder) {

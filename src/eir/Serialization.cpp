@@ -450,6 +450,12 @@ void writeModule(Writer& out, NameTable& names, const ModuleDefinition& definiti
             out.u64(static_cast<std::uint64_t>(range.right));
             out.boolean(range.ascending);
         }
+        out.boolean(type.realRange.has_value());
+        if (type.realRange) {
+            out.u64(static_cast<std::uint64_t>(type.realRange->left));
+            out.u64(static_cast<std::uint64_t>(type.realRange->right));
+            out.boolean(type.realRange->ascending);
+        }
         out.u32(type.enumIndex);
         out.u32(type.element);
         out.u32(static_cast<std::uint32_t>(type.fields.size()));
@@ -805,6 +811,13 @@ ModuleDefinition readModule(Reader& in, BufferResolver& buffers) {
             range.left = static_cast<std::int64_t>(in.u64());
             range.right = static_cast<std::int64_t>(in.u64());
             range.ascending = in.boolean();
+        }
+        if (in.boolean()) {
+            VhdlType::Range range;
+            range.left = static_cast<std::int64_t>(in.u64());
+            range.right = static_cast<std::int64_t>(in.u64());
+            range.ascending = in.boolean();
+            type.realRange = range;
         }
         type.enumIndex = in.u32();
         type.element = in.u32();

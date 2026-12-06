@@ -303,7 +303,9 @@ disagree with commercial tools on real designs, this section is what gets update
   made of, so neither frontend converts anything. The delta is observable and will surprise people,
   so it MUST be documented for users. Each boundary's initial effective value comes from its
   connected, initialized signal in that particular instance, not the default in its declaration;
-  this initialization creates no event.
+  this initialization creates no event. A real value entering VHDL is checked against the
+  destination's subtype before it is assigned, including at initialization; values outside that
+  range, including infinities and NaNs, are reported at the boundary.
 - Values convert as 3.6 maps them: `std_ulogic` to four-state bits and back, `bit` and `boolean` to
   two-state bits, vectors of these left element to most significant bit, integers to `int` or
   `longint` by their range, arrays to unpacked arrays and records to packed structs field by field

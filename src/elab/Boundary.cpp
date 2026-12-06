@@ -11,6 +11,7 @@
 #include "eir/Process.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <format>
 #include <optional>
@@ -263,6 +264,8 @@ struct Conversion {
     /// Which values of the bits converted are driven weakly, eir::WeakZero and eir::WeakOne, into
     /// VHDL.
     std::uint8_t weak = 0;
+
+    std::optional<eir::VhdlType::Range> realRange;
 };
 
 /// A process that converts `conversion.from` into `conversion.to` whenever it changes, and once at
@@ -286,6 +289,28 @@ eir::Process converter(const Conversion& conversion, const std::vector<Leaf>& le
                                 Operand::object(conversion.from)));
     const std::uint32_t converted =
         convert(body, read, leaves, conversion.toShown, conversion.toType, conversion.weak);
+    if (conversion.realRange) {
+        const auto& range = *conversion.realRange;
+        const std::int64_t low = range.ascending ? range.left : range.right;
+        const std::int64_t high = range.ascending ? range.right : range.left;
+        const std::uint32_t lowReg = body.constant(
+            eir::BitVector::fromUInt64(static_cast<std::uint64_t>(low), 64), eir::Type::real());
+        const std::uint32_t highReg = body.constant(
+            eir::BitVector::fromUInt64(static_cast<std::uint64_t>(high), 64), eir::Type::real());
+        const eir::Type bit = eir::Type::bits(1, false, false);
+        const std::uint32_t above = body.reg(bit);
+        const std::uint32_t below = body.reg(bit);
+        const std::uint32_t inside = body.reg(bit);
+        body.emit(Instruction::make(Opcode::LessEqual, Operand::reg(above), Operand::reg(lowReg),
+                                    Operand::reg(converted)));
+        body.emit(Instruction::make(Opcode::LessEqual, Operand::reg(below), Operand::reg(converted),
+                                    Operand::reg(highReg)));
+        body.emit(Instruction::make(Opcode::And, Operand::reg(inside), Operand::reg(above),
+                                    Operand::reg(below)));
+        body.emit(Instruction::make(Opcode::BranchIf, {}, Operand::reg(inside), Operand::block(2),
+                                    Operand::block(3)));
+        body.block("in-range");
+    }
     if (drives) {
         const std::uint32_t now =
             body.constant(eir::BitVector::fromUInt64(0, 64), eir::Type::bits(64, true, false));
@@ -294,6 +319,29 @@ eir::Process converter(const Conversion& conversion, const std::vector<Leaf>& le
     } else {
         body.emit(Instruction::make(Opcode::StoreNonBlocking, {}, Operand::object(conversion.to),
                                     Operand::reg(converted)));
+    }
+
+    if (conversion.realRange) {
+        body.emit(Instruction::make(Opcode::Jump, {}, Operand::block(4)));
+        body.block("out-of-range");
+        eir::SysTaskCall report;
+        report.kind = eir::SysTaskKind::Report;
+        report.location = conversion.location;
+        const eir::Type severityType = eir::Type::bits(8, false, false);
+        const std::uint32_t severity =
+            body.constant(eir::BitVector::fromUInt64(eir::SeverityFailure, 8), severityType);
+        report.arguments.push_back({.value = Operand::reg(severity), .type = severityType});
+        report.arguments.push_back({.value = Operand::reg(converted), .type = eir::Type::real()});
+        const auto& range = *conversion.realRange;
+        report.formatIndex = 0;
+        process.strings.push_back(
+            std::format("value %0g crossing {} is outside the VHDL range {} {} {}", conversion.name,
+                        std::bit_cast<double>(range.left), range.ascending ? "to" : "downto",
+                        std::bit_cast<double>(range.right)));
+        process.sysCalls.push_back(std::move(report));
+        body.emit(Instruction::make(Opcode::SysTask, {}, Operand::sysCall(0)));
+        body.emit(Instruction::make(Opcode::Jump, {}, Operand::block(4)));
+        body.block("wait");
     }
 
     process.eventLists.push_back({eir::SensitivityEntry{.objectIndex = conversion.from}});
@@ -375,6 +423,10 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
     const bool vhdlInside = child.language == eir::Language::Vhdl;
     const eir::Object& vhdlObject = vhdlInside ? inner : outer;
     const eir::Object& svObject = vhdlInside ? outer : inner;
+    const eir::ModuleDefinition& vhdlDefinition = vhdlInside ? child : parent;
+    const bool entersVhdl = vhdlInside ? port.direction != eir::PortDirection::Output
+                                       : port.direction != eir::PortDirection::Input;
+    std::optional<eir::VhdlType::Range> realRange;
 
     // What converts is what the VHDL side's type is made of, and the shapes have to agree.
     std::string refusal;
@@ -394,6 +446,13 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
             refusal = "its VHDL side holds an aggregate containing a real";
         } else if (hasReal && (!svObject.type.isReal() || svObject.encoding != Encoding::Real)) {
             refusal = "its VHDL side is a real and its SystemVerilog side is not";
+        } else if (hasReal && entersVhdl) {
+            if (vhdlObject.vhdlType >= vhdlDefinition.vhdlTypes.size()
+                || !vhdlDefinition.vhdlTypes[vhdlObject.vhdlType].realRange) {
+                refusal = "the bounds of its VHDL real subtype are not known";
+            } else {
+                realRange = vhdlDefinition.vhdlTypes[vhdlObject.vhdlType].realRange;
+            }
         } else if (!hasReal && (svObject.type.isReal() || svObject.encoding == Encoding::Real)) {
             refusal = "its SystemVerilog side is a real and its VHDL side is not";
         } else if (coded != vhdlObject.type.bitWidth()) {
@@ -426,7 +485,8 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
                                         .fromType = outerType,
                                         .to = into,
                                         .toType = innerType,
-                                        .toShown = !vhdlInside},
+                                        .toShown = !vhdlInside,
+                                        .realRange = vhdlInside ? realRange : std::nullopt},
                              *leaves, vhdlInside));
     };
 
@@ -466,7 +526,8 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
                                         .to = outerDrive,
                                         .toType = outerType,
                                         .toShown = false,
-                                        .weak = weakValues(child, port.objectIndex)},
+                                        .weak = weakValues(child, port.objectIndex),
+                                        .realRange = realRange},
                              *leaves, true));
     };
 
@@ -479,10 +540,19 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
         object.resolution = {};
         object.resolutionRanges.clear();
         if (!vhdlInside) object.kind = eir::ObjectKind::Variable;
-        object.initialValue = converted(startOf(outer).ref(), *leaves, !vhdlInside, innerType);
+        // A SystemVerilog real might not belong to the VHDL subtype. Keep the port's own
+        // valid default until per-instance initialization checks the actual value.
+        if (!vhdlInside || !realRange)
+            object.initialValue = converted(startOf(outer).ref(), *leaves, !vhdlInside, innerType);
         const std::uint32_t index = add(std::move(object));
         parent.boundaryInitializations.push_back(
-            {.source = outerRead, .target = index, .toShown = !vhdlInside, .leaves = *leaves});
+            {.source = outerRead,
+             .target = index,
+             .toShown = !vhdlInside,
+             .leaves = *leaves,
+             .realRange = vhdlInside ? realRange : std::nullopt,
+             .location = instance.location,
+             .name = base});
         return index;
     };
 

@@ -2013,8 +2013,10 @@ std::uint32_t ArchitectureTranslator::vhdlTypeFor(type_t type, const Layout& lay
         default: return eir::VhdlType::None;
         }
         described.encoding = encodingOf(type);
-        if (described.kind != eir::VhdlType::Kind::Floating) {
-            if (const std::optional<Folder::Range> range = folding.rangeOf(type))
+        if (const std::optional<Folder::Range> range = folding.rangeOf(type)) {
+            if (described.kind == eir::VhdlType::Kind::Floating)
+                described.realRange = rangeOf(*range);
+            else
                 described.ranges.push_back(rangeOf(*range));
         }
     }

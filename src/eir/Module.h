@@ -149,9 +149,8 @@ struct EnumDefinition {
     [[nodiscard]] std::string_view nameOf(const BitVector& value) const;
 };
 
-/// A VHDL type as the design declares it, for what reads a VHDL object from outside the
-/// simulation: VHPI's types, bounds and subelements. Like an enumeration's table, it changes
-/// nothing about how the object behaves; its bits are laid out as the VHDL adapter lays them out,
+/// A VHDL type as the design declares it: VHPI's types and subelements, and the bounds a
+/// mixed-language boundary checks. Its bits are laid out as the VHDL adapter lays them out,
 /// an array's left element and a record's first field highest.
 struct VhdlType {
     enum class Kind : std::uint8_t { Enumeration, Integer, Physical, Floating, Array, Record };
@@ -192,6 +191,10 @@ struct VhdlType {
 
     /// A scalar's range, or each dimension of an array, the first first.
     std::vector<Range> ranges;
+
+    /// A floating subtype's bounds, as IEEE double bit patterns in the Range's integers.
+    /// Absent when the bounds could not be determined during analysis.
+    std::optional<Range> realRange;
 
     /// An enumeration's literals, an index into its definition's table of enumerations.
     std::uint32_t enumIndex = None;
@@ -476,6 +479,11 @@ struct BoundaryInitialization {
     std::uint32_t target = 0;
     bool toShown = false;
     std::vector<Leaf> leaves;
+
+    /// Bounds checked before a SystemVerilog real becomes a VHDL value.
+    std::optional<VhdlType::Range> realRange;
+    SourceLocation location;
+    std::string name;
 };
 
 struct ModuleDefinition {

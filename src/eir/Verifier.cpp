@@ -92,8 +92,7 @@ private:
         }
     }
 
-    /// The VHDL type table only says what objects are, but whatever reads it follows its
-    /// indices, so each must name an entry of the table it is into.
+    /// Validate the indices and subtype bounds read from the VHDL type table.
     void checkVhdlTypes(const ModuleDefinition& definition) {
         const std::size_t count = definition.vhdlTypes.size();
         for (const Object& object : definition.objects) {
@@ -112,6 +111,10 @@ private:
         }
         for (std::size_t index = 0; index < count; ++index) {
             const VhdlType& type = definition.vhdlTypes[index];
+            if (type.realRange && type.kind != VhdlType::Kind::Floating)
+                report(definition, std::format("VHDL type {} ('{}') has floating-point bounds "
+                                               "but is not floating-point",
+                                               index, type.name));
             const bool badElement = type.kind == VhdlType::Kind::Array
                                         ? type.element >= count || type.element == index
                                         : type.element != VhdlType::None;

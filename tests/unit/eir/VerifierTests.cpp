@@ -184,6 +184,18 @@ TEST_F(VerifierTest, RejectsAVhdlTypeIndexOutsideTheTable) {
     EXPECT_TRUE(reported("names an element, a field or an enumeration"));
 }
 
+TEST_F(VerifierTest, RejectsFloatingBoundsOnANonfloatingVhdlType) {
+    ModuleDefinition definition = validModule();
+    definition.vhdlTypes.push_back(VhdlType{.kind = VhdlType::Kind::Integer,
+                                            .name = "INTEGER",
+                                            .width = 32,
+                                            .realRange = VhdlType::Range{}});
+    Design design;
+    design.addModule(std::move(definition));
+    EXPECT_FALSE(enzan::eir::verify(design, engine));
+    EXPECT_TRUE(reported("has floating-point bounds"));
+}
+
 // ---------------------------------------------------------------------------
 // The process purity invariant
 // ---------------------------------------------------------------------------
