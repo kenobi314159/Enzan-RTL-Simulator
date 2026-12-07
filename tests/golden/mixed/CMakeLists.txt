@@ -104,6 +104,12 @@ enzan_add_mixed_sv_golden_test(nesting)
 # A scalar IEEE-754 double crossing into VHDL, through a SystemVerilog component, and back.
 enzan_add_mixed_sv_golden_test(real_ports)
 
+# A real crossing into VHDL must fit its destination subtype even when it is never read.
+add_test(NAME golden.mixed.real_range
+         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run-real-range.sh" $<TARGET_FILE:enzan>
+                 "${CMAKE_CURRENT_SOURCE_DIR}")
+set_tests_properties(golden.mixed.real_range PROPERTIES TIMEOUT 60)
+
 # cocotb driving a design of both languages, through the toplevel's language's interface and the
 # other's, once with each language's toplevel, when a Python has cocotb.
 if(ENZAN_HAVE_COCOTB)

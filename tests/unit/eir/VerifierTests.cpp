@@ -184,6 +184,18 @@ TEST_F(VerifierTest, RejectsAVhdlTypeIndexOutsideTheTable) {
     EXPECT_TRUE(reported("names an element, a field or an enumeration"));
 }
 
+TEST_F(VerifierTest, RejectsFloatingBoundsOnANonfloatingVhdlType) {
+    ModuleDefinition definition = validModule();
+    definition.vhdlTypes.push_back(VhdlType{.kind = VhdlType::Kind::Integer,
+                                            .name = "INTEGER",
+                                            .width = 32,
+                                            .realRange = VhdlType::Range{}});
+    Design design;
+    design.addModule(std::move(definition));
+    EXPECT_FALSE(enzan::eir::verify(design, engine));
+    EXPECT_TRUE(reported("has floating-point bounds"));
+}
+
 // ---------------------------------------------------------------------------
 // The process purity invariant
 // ---------------------------------------------------------------------------
@@ -943,6 +955,22 @@ TEST_F(VerifierTest, LeavesACallIntoAnUnknownDefinitionToElaboration) {
     definition.processes[0].calls[0].definition = "elsewhere::";
 
     EXPECT_TRUE(check(definition));
+}
+
+TEST_F(VerifierTest, ChecksResolutionRanges) {
+    ModuleDefinition definition = makeValidModule();
+    definition.objects[0].resolutionRanges = {
+        {.lowBit = 0, .width = 4, .resolution = {.function = "resolve", .elementBits = 2}},
+        {.lowBit = 4, .width = 4, .resolution = {.function = "other", .elementBits = 4}}};
+    EXPECT_TRUE(check(definition));
+    definition.objects[0].resolutionRanges[1].lowBit = 3;
+    EXPECT_FALSE(check(definition));
+    EXPECT_TRUE(reported("invalid resolution range"));
+    definition.objects[0].resolutionRanges[1].lowBit = 4;
+    definition.objects[0].resolutionRanges[1].width = 3;
+    EXPECT_FALSE(check(definition));
+    definition.objects[0].resolutionRanges[1].width = 8;
+    EXPECT_FALSE(check(definition));
 }
 
 } // namespace

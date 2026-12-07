@@ -211,6 +211,7 @@ private:
         slot.enumIndex = internEnum(definition, object.enumIndex);
         slot.encoding = object.encoding;
         slot.resolution = object.resolution;
+        slot.resolutionRanges = object.resolutionRanges;
         result->arenaSize += object.type.storageWords();
 
         result->slotList.push_back(std::move(slot));
@@ -858,22 +859,45 @@ private:
         return buildDrivers(resolved);
     }
 
+    /// The function applying to a bit of a slot, or null for an unresolved bit.
+    [[nodiscard]] static const eir::Resolution* resolutionAt(const Slot& slot, std::uint32_t bit) {
+        if (slot.resolution.resolved()) return &slot.resolution;
+        auto found =
+            std::ranges::upper_bound(slot.resolutionRanges, bit, {}, &eir::ResolutionRange::lowBit);
+        if (found == slot.resolutionRanges.begin()) return nullptr;
+        --found;
+        return bit < found->endBit() ? &found->resolution : nullptr;
+    }
+
+    /// True when every bit in the overlap is resolved.
+    [[nodiscard]] static bool resolvedThroughout(const Slot& slot, std::uint32_t low,
+                                                 std::uint32_t end) {
+        if (slot.resolution.resolved()) return true;
+        for (const eir::ResolutionRange& range : slot.resolutionRanges) {
+            if (range.endBit() <= low) continue;
+            if (range.lowBit > low) return false;
+            low = std::min(end, range.endBit());
+            if (low == end) return true;
+        }
+        return false;
+    }
+
     /// Reports the first conflicting overlap among `ranges`, which are ordered by low bit,
     /// and returns false if there was one.
     bool checkSlotDrivers(std::uint32_t slotIndex, const std::vector<DriverRange>& ranges) {
         const Slot& slot = result->slotList[slotIndex];
-        const bool singleDriver =
-            (slot.kind == eir::ObjectKind::Variable && !slot.resolution.resolved())
-            || slot.netKind == eir::NetKind::UWire;
-
         // A VHDL resolution function is given each driver's whole value of what it resolves, so a
         // process driving part of a composite one would give it a value no process assigned.
-        if (const std::uint32_t element = slot.resolution.elementBits;
-            slot.resolution.resolved() && element > 0) {
-            for (const DriverRange& range : ranges) {
-                if (!range.continuous
-                    || (range.lowBit % element == 0 && range.width % element == 0))
-                    continue;
+        const auto checkAligned = [&](std::uint32_t low, std::uint32_t end,
+                                      const eir::Resolution& resolution) {
+            const std::uint32_t element = resolution.elementBits;
+            if (!resolution.resolved() || element == 0) return true;
+            return std::ranges::all_of(ranges, [&](const DriverRange& range) {
+                const std::uint32_t start = std::max(low, range.lowBit);
+                const std::uint32_t finish = std::min(end, range.endBit());
+                if (!range.continuous || start >= finish
+                    || ((start - low) % element == 0 && (finish - start) % element == 0))
+                    return true;
                 diagnostics.report(
                     DiagCode::NotYetImplemented,
                     processOf(result->processList[range.process]).location,
@@ -882,8 +906,11 @@ private:
                                 describeBits(range.lowBit, range.endBit(), slot.type.bitWidth()),
                                 slot.path, element, describeProcess(range.process)));
                 return false;
-            }
-        }
+            });
+        };
+        if (!checkAligned(0, slot.type.bitWidth(), slot.resolution)) return false;
+        for (const eir::ResolutionRange& range : slot.resolutionRanges)
+            if (!checkAligned(range.lowBit, range.endBit(), range.resolution)) return false;
 
         for (std::size_t later = 1; later < ranges.size(); ++later) {
             for (std::size_t earlier = 0; earlier < later; ++earlier) {
@@ -891,7 +918,11 @@ private:
                 const DriverRange& second = ranges[later];
                 if (first.endBit() <= second.lowBit) continue;
                 if (!first.continuous && !second.continuous) continue;
-                if (first.continuous && second.continuous && !singleDriver) continue;
+                const std::uint32_t overlapEnd = std::min(first.endBit(), second.endBit());
+                if (first.continuous && second.continuous && slot.netKind != eir::NetKind::UWire
+                    && (slot.kind == eir::ObjectKind::Net
+                        || resolvedThroughout(slot, second.lowBit, overlapEnd)))
+                    continue;
 
                 const std::string bits = describeBits(
                     second.lowBit, std::min(first.endBit(), second.endBit()), slot.type.bitWidth());
@@ -940,7 +971,17 @@ private:
         // to return it is bypassed where no bit has two drivers.
         if (slot.resolution.resolved() && !slot.resolution.loneDriverIdentity)
             return std::ranges::any_of(ranges, &DriverRange::continuous);
-        if (slot.kind != eir::ObjectKind::Net && !slot.resolution.resolved()) return false;
+        for (const eir::ResolutionRange& resolved : slot.resolutionRanges) {
+            if (resolved.placeholder || resolved.resolution.loneDriverIdentity) continue;
+            if (std::ranges::any_of(ranges, [&resolved](const DriverRange& range) {
+                    return range.continuous && range.lowBit < resolved.endBit()
+                           && resolved.lowBit < range.endBit();
+                }))
+                return true;
+        }
+        if (slot.kind != eir::ObjectKind::Net && !slot.resolution.resolved()
+            && slot.resolutionRanges.empty())
+            return false;
 
         std::uint32_t reached = 0;
         bool anyDriver = false;
@@ -1110,11 +1151,17 @@ private:
             boundaries.push_back(result->driverList[driverIndex].lowBit);
             boundaries.push_back(result->driverList[driverIndex].endBit());
         }
+        const Slot& slot = result->slotList[slotIndex];
+        for (const eir::ResolutionRange& range : slot.resolutionRanges) {
+            boundaries.push_back(range.lowBit);
+            boundaries.push_back(range.endBit());
+        }
         std::ranges::sort(boundaries);
         boundaries.erase(std::ranges::unique(boundaries).begin(), boundaries.end());
 
         const auto firstSegment = static_cast<std::uint32_t>(result->segmentList.size());
         std::vector<std::uint32_t> previousSet;
+        const eir::Resolution* previousResolution = nullptr;
         for (std::size_t index = 0; index + 1 < boundaries.size(); ++index) {
             const std::uint32_t low = boundaries[index];
             const std::uint32_t end = boundaries[index + 1];
@@ -1126,30 +1173,35 @@ private:
             }
             if (covering.empty()) {
                 previousSet.clear();
+                previousResolution = nullptr;
                 continue;
             }
 
-            if (covering == previousSet) {
+            const eir::Resolution* resolution = resolutionAt(slot, low);
+            if (covering == previousSet && resolution == previousResolution) {
                 result->segmentList.back().width += end - low;
                 continue;
             }
 
-            result->segmentList.push_back(
-                Segment{.slot = slotIndex,
-                        .lowBit = low,
-                        .width = end - low,
-                        .firstDriver = static_cast<std::uint32_t>(result->segmentDriverList.size()),
-                        .driverCount = static_cast<std::uint32_t>(covering.size()),
-                        .netKind = result->slotList[slotIndex].netKind,
-                        .resolution = resolutionFor(result->slotList[slotIndex].resolution,
-                                                    static_cast<std::uint32_t>(covering.size())),
-                        .weak = std::ranges::any_of(covering, [this](std::uint32_t driverIndex) {
-                            return result->driverList[driverIndex].strength.anyWeak();
-                        })});
+            result->segmentList.push_back(Segment{
+                .slot = slotIndex,
+                .lowBit = low,
+                .width = end - low,
+                .firstDriver = static_cast<std::uint32_t>(result->segmentDriverList.size()),
+                .driverCount = static_cast<std::uint32_t>(covering.size()),
+                .netKind = result->slotList[slotIndex].netKind,
+                .resolution =
+                    resolution != nullptr
+                        ? resolutionFor(*resolution, static_cast<std::uint32_t>(covering.size()))
+                        : Segment::NoResolution,
+                .weak = std::ranges::any_of(covering, [this](std::uint32_t driverIndex) {
+                    return result->driverList[driverIndex].strength.anyWeak();
+                })});
             if (!checkStrengths(result->segmentList.back(), covering)) return false;
             result->segmentDriverList.insert(result->segmentDriverList.end(), covering.begin(),
                                              covering.end());
             previousSet = std::move(covering);
+            previousResolution = resolution;
         }
 
         for (const std::uint32_t driverIndex : drivers) {

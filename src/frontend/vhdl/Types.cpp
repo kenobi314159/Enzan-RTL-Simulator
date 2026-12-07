@@ -8,6 +8,7 @@
 #include <cctype>
 #include <cstddef>
 #include <limits>
+#include <map>
 #include <memory>
 #include <string_view>
 #include <utility>
@@ -163,8 +164,11 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
     // only one (IEEE 1076 section 9.3.3.3), whose range is the aggregate's: NVC leaves the type
     // unconstrained then, as in `(ITEMS - 1 downto 0 => PIPE)`.
     std::optional<Folder::Range> bounds = folder.rangeOf(tree_type(aggregate));
-    if (!bounds && tree_assocs(aggregate) == 1 && tree_subkind(tree_assoc(aggregate, 0)) == A_RANGE)
-        bounds = folder.range(tree_range(tree_assoc(aggregate, 0), 0));
+    if (!bounds && tree_assocs(aggregate) == 1) {
+        tree_t association = tree_assoc(aggregate, 0);
+        if (tree_subkind(association) == A_RANGE || tree_subkind(association) == A_SLICE)
+            bounds = folder.range(tree_range(association, 0));
+    }
     const auto positionOf = [&bounds](std::int64_t index) -> std::optional<std::size_t> {
         if (!bounds) return std::nullopt;
         const std::int64_t offset = bounds->ascending ? index - bounds->left : bounds->left - index;
@@ -217,6 +221,22 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
                 if (!position) return std::nullopt;
                 place(*position, one);
             }
+            break;
+        }
+        case A_SLICE: {
+            const std::optional<Folder::Range> range = folder.range(tree_range(association, 0));
+            if (!range) return std::nullopt;
+            std::optional<std::vector<eir::BitVector>> pieces =
+                elementsOf(value, element, range->length(), folder);
+            if (!pieces || static_cast<std::int64_t>(pieces->size()) != range->length())
+                return std::nullopt;
+            if (pieces->empty()) break;
+            const std::optional<std::size_t> low = positionOf(range->low());
+            const std::optional<std::size_t> high = positionOf(range->high());
+            if (!low || !high) return std::nullopt;
+            const std::size_t first = std::min(*low, *high);
+            std::vector<eir::BitVector>& values = *pieces;
+            for (std::size_t i = 0; i < values.size(); ++i) place(first + i, std::move(values[i]));
             break;
         }
         case A_OTHERS: others = value; break;
@@ -549,8 +569,10 @@ std::optional<Layout> layoutOf(type_t type, const Folder& folder) {
         Layout layout{.storage = {}, .recordType = base};
         std::uint64_t total = 0;
         for (unsigned index = 0; index < type_fields(base); ++index) {
-            std::optional<Layout> field =
-                componentLayout(tree_type(type_field(base, index)), folder);
+            tree_t declaration = type_field(base, index);
+            tree_t constraint = type_constraint_for_field(type, declaration);
+            type_t fieldType = tree_type(constraint != nullptr ? constraint : declaration);
+            std::optional<Layout> field = componentLayout(fieldType, folder);
             if (!field) return std::nullopt;
             total += field->storage.bitWidth();
             layout.fields.push_back(std::move(*field));
@@ -682,6 +704,27 @@ FoundResolution findResolution(type_t type, const Folder& folder) {
     }
     // An array of a resolved subtype, `array (...) of std_logic`.
     if (type_is_array(type)) return findResolution(type_elem(type), folder);
+    if (type_is_record(type)) {
+        // A record whose fields all have the same scalar resolution is one run of those
+        // subelements in its flat layout, just as an array of them is.
+        const std::optional<Layout> layout = layoutOf(type, folder);
+        if (!layout || layout->fields.empty()) return {};
+        type_t base = type_base_recur(type);
+        std::optional<eir::Resolution> common;
+        for (unsigned index = 0; index < type_fields(base); ++index) {
+            tree_t field = type_field(base, index);
+            tree_t constraint = type_constraint_for_field(type, field);
+            type_t fieldType = tree_type(constraint != nullptr ? constraint : field);
+            const FoundResolution found = findResolution(fieldType, folder);
+            if (found.resolved && !found.held) return {.resolved = true, .held = std::nullopt};
+            if (!found.held || found.held->elementBits == 0
+                || layout->fields[index].storage.bitWidth() % found.held->elementBits != 0)
+                return {};
+            if (common && *common != *found.held) return {};
+            common = found.held;
+        }
+        return {.resolved = common.has_value(), .held = common};
+    }
     return {};
 }
 
@@ -689,6 +732,91 @@ FoundResolution findResolution(type_t type, const Folder& folder) {
 
 std::optional<eir::Resolution> resolutionOf(type_t type, const Folder& folder) {
     return findResolution(type, folder).held;
+}
+
+std::optional<std::vector<eir::ResolutionRange>>
+resolutionRangesOf(type_t type, const Layout& layout, const Folder& folder) {
+    std::vector<eir::ResolutionRange> ranges;
+    std::map<type_t, FoundResolution> foundByType;
+    std::map<type_t, bool> containsByType;
+    const auto resolutionForType = [&](type_t current) -> const FoundResolution& {
+        if (const auto found = foundByType.find(current); found != foundByType.end())
+            return found->second;
+        return foundByType.emplace(current, findResolution(current, folder)).first->second;
+    };
+    const auto containsResolution = [&](const auto& self, type_t current) -> bool {
+        if (const auto found = containsByType.find(current); found != containsByType.end())
+            return found->second;
+        bool contains = resolutionForType(current).resolved;
+        if (!contains && type_is_array(current)) contains = self(self, type_elem(current));
+        if (!contains && type_is_record(current)) {
+            type_t base = type_base_recur(current);
+            for (unsigned index = 0; index < type_fields(base); ++index) {
+                tree_t field = type_field(base, index);
+                tree_t constraint = type_constraint_for_field(current, field);
+                if (self(self, tree_type(constraint != nullptr ? constraint : field))) {
+                    contains = true;
+                    break;
+                }
+            }
+        }
+        containsByType.emplace(current, contains);
+        return contains;
+    };
+    const auto gather = [&](const auto& self, type_t current, const Layout& part,
+                            std::uint32_t offset) -> bool {
+        if (holdsNothing(part)) {
+            ranges.push_back(
+                {.lowBit = offset, .width = part.storage.bitWidth(), .placeholder = true});
+            return true;
+        }
+        if (!containsResolution(containsResolution, current)) return true;
+        const FoundResolution& found = resolutionForType(current);
+        if (found.resolved && !found.held) return false;
+        if (found.held) {
+            if (found.held->elementBits == 0
+                || part.storage.bitWidth() % found.held->elementBits != 0)
+                return false;
+            ranges.push_back(
+                {.lowBit = offset, .width = part.storage.bitWidth(), .resolution = *found.held});
+            return true;
+        }
+        if (part.isRecord()) {
+            type_t base = type_base_recur(current);
+            for (std::size_t index = 0; index < part.fields.size(); ++index) {
+                tree_t field = type_field(base, static_cast<unsigned>(index));
+                tree_t constraint = type_constraint_for_field(current, field);
+                type_t fieldType = tree_type(constraint != nullptr ? constraint : field);
+                if (!self(self, fieldType, part.fields[index], offset + part.fieldOffsets[index]))
+                    return false;
+            }
+        } else if (part.isArray()) {
+            const std::optional<Layout> element = elementLayout(part, folder);
+            if (!element) return false;
+            type_t elementType = part.inner.empty() ? type_elem(current) : current;
+            for (std::int64_t index = 0; index < part.index.length(); ++index) {
+                const std::int64_t position =
+                    part.index.ascending ? part.index.left + index : part.index.left - index;
+                if (!self(self, elementType, *element,
+                          offset + static_cast<std::uint32_t>(part.bitOffset(position))))
+                    return false;
+            }
+        }
+        return true;
+    };
+    if (!gather(gather, type, layout, 0)) return std::nullopt;
+    std::ranges::sort(ranges, {}, &eir::ResolutionRange::lowBit);
+    std::vector<eir::ResolutionRange> merged;
+    for (const eir::ResolutionRange& range : ranges) {
+        if (!merged.empty() && merged.back().endBit() == range.lowBit
+            && merged.back().resolution == range.resolution
+            && merged.back().placeholder == range.placeholder) {
+            merged.back().width += range.width;
+        } else {
+            merged.push_back(range);
+        }
+    }
+    return merged;
 }
 
 bool resolutionNotHeld(type_t type, const Folder& folder) {

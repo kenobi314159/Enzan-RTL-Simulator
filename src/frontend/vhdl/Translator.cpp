@@ -420,9 +420,6 @@ private:
     /// True when `port` is of an unconstrained array type, whose bounds its actual gives it.
     static bool unconstrained(tree_t port);
 
-    /// True when `type` is a record with a field of a resolved subtype, at any depth.
-    static bool hasResolvedField(type_t type);
-
     /// Makes each port of mode out, inout or buffer a source of its actual where nothing in the
     /// architecture drives it, as every such port is (IEEE 1076 section 14.7.3.2): its bits
     /// that no process drives, and no instance's port, are driven at its default for ever.
@@ -614,6 +611,68 @@ public:
             if (!bounds) {
                 unsupported(declaration, "a resolution function whose parameter's index range "
                                          "is not static");
+                continue;
+            }
+            // The predefined integer-vector extrema have no VHDL body for the adapter to
+            // translate. A resolution call has a fixed, nonzero driver count, so its body is a
+            // reduction over that many elements.
+            const bool maximum = wanted.function.starts_with("STD.STANDARD.MAXIMUM(");
+            const bool minimum = wanted.function.starts_with("STD.STANDARD.MINIMUM(");
+            if ((maximum || minimum) && tree_ports(declaration) == 1
+                && type_is_array(tree_type(tree_port(declaration, 0)))
+                && type_is_integer(type_elem(tree_type(tree_port(declaration, 0))))
+                && type_is_integer(type_result(tree_type(declaration)))
+                && subprogramBody(declaration) == nullptr) {
+                type_t parameter = tree_type(tree_port(declaration, 0));
+                const std::optional<Layout> array =
+                    arrayLayout(*bounds, type_elem(parameter), Folder());
+                const std::optional<eir::Type> scalar =
+                    scalarStorage(type_result(tree_type(declaration)));
+                if (!array || !scalar || wanted.drivers == 0) {
+                    unsupported(declaration, "a predefined resolution of these drivers");
+                    continue;
+                }
+                const std::uint32_t scalarBits = scalar->bitWidth();
+                tree_t unit = tree_container(declaration);
+                PackageScope& scope = packageScope(unit);
+                eir::Subprogram reduction;
+                reduction.name =
+                    std::format("$resolution${}${}", minimum ? "min" : "max", wanted.drivers);
+                reduction.location = locate(declaration);
+                reduction.registerTypes = {array->storage,
+                                           *scalar,
+                                           *scalar,
+                                           eir::Type::bits(32, false, false),
+                                           eir::Type::bits(1, false, false),
+                                           *scalar};
+                reduction.parameters.push_back({.name = "values", .registerIndex = 0});
+                reduction.resultType = *scalar;
+                reduction.resultRegister = 1;
+                eir::BasicBlock entry;
+                entry.label = "entry";
+                for (std::uint32_t index = 0; index < wanted.drivers; ++index) {
+                    const std::uint32_t offset = (wanted.drivers - 1 - index) * scalarBits;
+                    reduction.constants.push_back(eir::BitVector::fromUInt64(offset, 32));
+                    entry.instructions.push_back(
+                        eir::Instruction::make(eir::Opcode::LoadConstant, eir::Operand::reg(3),
+                                               eir::Operand::constant(index)));
+                    entry.instructions.push_back(eir::Instruction::make(
+                        eir::Opcode::PartSelect, eir::Operand::reg(index == 0 ? 1 : 2),
+                        eir::Operand::reg(0), eir::Operand::reg(3)));
+                    if (index == 0) continue;
+                    entry.instructions.push_back(eir::Instruction::makeSigned(
+                        eir::Opcode::LessThan, eir::Operand::reg(4),
+                        eir::Operand::reg(minimum ? 2 : 1), eir::Operand::reg(minimum ? 1 : 2)));
+                    entry.instructions.push_back(eir::Instruction::make(
+                        eir::Opcode::Conditional, eir::Operand::reg(5), eir::Operand::reg(4),
+                        eir::Operand::reg(2), eir::Operand::reg(1)));
+                    entry.instructions.push_back(eir::Instruction::make(
+                        eir::Opcode::Move, eir::Operand::reg(1), eir::Operand::reg(5)));
+                }
+                entry.instructions.push_back(eir::Instruction::make(eir::Opcode::Return));
+                reduction.blocks.push_back(std::move(entry));
+                answers.push_back({.definition = packageName(unit), .subprogram = reduction.name});
+                scope.addSubprogram(std::move(reduction));
                 continue;
             }
             const Shape shape{.bounds = {bounds}, .values = {std::nullopt}};
@@ -1954,8 +2013,10 @@ std::uint32_t ArchitectureTranslator::vhdlTypeFor(type_t type, const Layout& lay
         default: return eir::VhdlType::None;
         }
         described.encoding = encodingOf(type);
-        if (described.kind != eir::VhdlType::Kind::Floating) {
-            if (const std::optional<Folder::Range> range = folding.rangeOf(type))
+        if (const std::optional<Folder::Range> range = folding.rangeOf(type)) {
+            if (described.kind == eir::VhdlType::Kind::Floating)
+                described.realRange = rangeOf(*range);
+            else
                 described.ranges.push_back(rangeOf(*range));
         }
     }
@@ -2027,6 +2088,16 @@ bool ArchitectureTranslator::addObject(tree_t declaration) {
     object.encoding = encodingOf(type);
     object.resolution =
         null ? eir::Resolution{} : resolutionOf(type, folding).value_or(eir::Resolution{});
+    if (!null && !object.resolution.resolved()) {
+        std::optional<std::vector<eir::ResolutionRange>> ranges =
+            resolutionRangesOf(type, *layout, folding);
+        if (!ranges) {
+            unsupported(declaration,
+                        std::format("the resolution of a signal of type {}", type_pp(type)));
+            return false;
+        }
+        object.resolutionRanges = std::move(*ranges);
+    }
     objects.emplace(declaration, result.addObject(std::move(object)));
     return true;
 }
@@ -2129,9 +2200,6 @@ void ArchitectureTranslator::addPortSources(tree_t entity) {
         if (mode != PORT_OUT && mode != PORT_INOUT && mode != PORT_BUFFER) continue;
         const auto found = objects.find(port);
         if (found == objects.end() || sourcedByInstances.contains(found->second)) continue;
-        // A record's fields are not resolved yet, so a second source of a resolved one could
-        // only be refused.
-        if (hasResolvedField(tree_type(port))) continue;
         const std::uint32_t objectIndex = found->second;
         const std::uint32_t width = result.objects[objectIndex].type.bitWidth();
         if (result.objects[objectIndex].holdsNothing) continue;
@@ -2727,18 +2795,6 @@ std::optional<unsigned> ArchitectureTranslator::entityPortFor(tree_t entity, tre
     return std::nullopt;
 }
 
-bool ArchitectureTranslator::hasResolvedField(type_t type) {
-    if (!type_is_record(type)) return false;
-    type_t base = type_base_recur(type);
-    for (unsigned index = 0; index < type_fields(base); ++index) {
-        type_t field = tree_type(type_field(base, index));
-        if (resolutionOf(field, Folder()) || resolutionNotHeld(field, Folder())
-            || hasResolvedField(field))
-            return true;
-    }
-    return false;
-}
-
 bool ArchitectureTranslator::unconstrained(tree_t port) {
     type_t type = tree_type(port);
     return type_is_array(type) && dimension_of(type) == 1 && type_is_unconstrained(type);
@@ -2840,6 +2896,19 @@ ArchitectureTranslator::connectThrough(std::string objectName, tree_t port, tree
     through.enumIndex = layout->isComposite() ? eir::Object::NoEnum : enumFor(tree_type(port));
     through.vhdlType = vhdlTypeFor(tree_type(port), *layout);
     through.encoding = encodingOf(tree_type(port));
+    if (!input && !inout) {
+        through.resolution =
+            resolutionOf(tree_type(port), childGenerics).value_or(eir::Resolution{});
+        if (!through.resolution.resolved()) {
+            std::optional<std::vector<eir::ResolutionRange>> ranges =
+                resolutionRangesOf(tree_type(port), *layout, childGenerics);
+            if (!ranges) {
+                unsupported(port, "the resolution of this port");
+                return std::nullopt;
+            }
+            through.resolutionRanges = std::move(*ranges);
+        }
+    }
 
     // An inout port's drivers drive an object of their own, its driving value, which goes out to
     // its actuals as one of their sources, while it reads its effective value, its actuals
@@ -2850,6 +2919,15 @@ ArchitectureTranslator::connectThrough(std::string objectName, tree_t port, tree
         driving.name += "$driving";
         driving.resolution =
             resolutionOf(tree_type(port), childGenerics).value_or(eir::Resolution{});
+        if (!driving.resolution.resolved()) {
+            std::optional<std::vector<eir::ResolutionRange>> ranges =
+                resolutionRangesOf(tree_type(port), *layout, childGenerics);
+            if (!ranges) {
+                unsupported(port, "the resolution of this port");
+                return std::nullopt;
+            }
+            driving.resolutionRanges = std::move(*ranges);
+        }
         drivenIndex = result.addObject(std::move(driving));
     }
     const std::uint32_t throughIndex = result.addObject(std::move(through));

@@ -452,6 +452,29 @@ std::optional<std::int64_t> Folder::attribute(tree_t expression) const {
         return kind == ATTR_SUCC ? *value + 1 : *value - 1;
     }
 
+    case ATTR_LEFTOF:
+    case ATTR_RIGHTOF: {
+        if (!tree_has_type(prefix)) return std::nullopt;
+        type_t type = tree_type(prefix);
+        const std::optional<bool> ascending = scalarAscending(type);
+        const std::optional<std::int64_t> value = parameter();
+        if (!ascending || !value) return std::nullopt;
+        const bool increment = (kind == ATTR_RIGHTOF) == *ascending;
+        std::int64_t result = 0;
+        if (__builtin_add_overflow(*value, increment ? std::int64_t{1} : std::int64_t{-1}, &result))
+            return std::nullopt;
+        type_t base = type_base_recur(type);
+        if (const std::optional<Range> bounds = rangeOf(base)) {
+            if (result < bounds->low() || result > bounds->high()) return std::nullopt;
+        } else if (type_is_enum(base)) {
+            if (result < 0 || std::cmp_greater_equal(result, type_enum_literals(base)))
+                return std::nullopt;
+        } else {
+            return std::nullopt;
+        }
+        return result;
+    }
+
     default: return std::nullopt;
     }
 }
@@ -631,6 +654,21 @@ std::optional<Folder::Range> Folder::rangeOf(type_t type, unsigned dimension) co
     if (!type_is_scalar(type) || dimension != 0) return std::nullopt;
     if (dimension_of(type) == 0) return std::nullopt;
     return range(range_of(type, 0));
+}
+
+std::optional<bool> Folder::scalarAscending(type_t type) const {
+    if (type == nullptr || !type_is_scalar(type)) return std::nullopt;
+    if (const std::optional<Range> bounds = rangeOf(type)) return bounds->ascending;
+    while (type_kind(type) == T_SUBTYPE && !type_has_constraint(type)) type = type_base(type);
+    if (dimension_of(type) != 0) {
+        tree_t bounds = range_of(type, 0);
+        if (bounds != nullptr && tree_kind(bounds) == T_RANGE) {
+            if (tree_subkind(bounds) == RANGE_TO) return true;
+            if (tree_subkind(bounds) == RANGE_DOWNTO) return false;
+        }
+    }
+    if (type_kind(type) == T_ENUM) return true;
+    return std::nullopt;
 }
 
 std::optional<std::int64_t> Folder::left(type_t type) const {

@@ -7,6 +7,7 @@
 #include "frontend/vhdl/Types.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -21,6 +22,12 @@
 namespace enzan::frontend::vhdl {
 
 namespace {
+
+/// The nearest explicit scalar constraint, which an unconstrained subtype inherits.
+type_t scalarConstraint(type_t type) {
+    while (type_kind(type) == T_SUBTYPE && !type_has_constraint(type)) type = type_base(type);
+    return type;
+}
 
 /// True when `name`, a subprogram's mangled name, is `prefix` or one of its overloads.
 bool names(ident_t name, std::string_view prefix) {
@@ -715,6 +722,7 @@ bool BodyTranslator::declare(tree_t declaration) {
             return fail(declaration, std::string("a variable of type ") + type_pp(type));
         }
         const eir::Type storage = layout->storage;
+        if (!captureScalarBounds(type, declaration)) return false;
 
         // A variable starts at its initial value, or at its type's left bound (IEEE 1076 section
         // 14.4.2.5); a constant always has a value, static or not.
@@ -722,6 +730,9 @@ bool BodyTranslator::declare(tree_t declaration) {
         if (tree_has_value(declaration)) {
             initial = expression(tree_value(declaration), &*layout);
             if (!initial) return false;
+        } else if (const auto bounds = dynamicScalarBounds.find(scalarConstraint(type));
+                   bounds != dynamicScalarBounds.end()) {
+            initial = bounds->second.left;
         } else {
             const std::optional<eir::BitVector> bits = defaultBits(type, *layout, folder());
             if (!bits)
@@ -730,6 +741,10 @@ bool BodyTranslator::declare(tree_t declaration) {
         }
         if (initial->type.bitWidth() != storage.bitWidth() && layout->isComposite())
             return fail(declaration, "an initial value of another length than the variable");
+        if (!layout->isComposite() && tree_has_value(declaration))
+            checkScalar(*initial, type, tree_value(declaration));
+        else if (!layout->isComposite() && dynamicScalarBounds.contains(scalarConstraint(type)))
+            checkScalar(*initial, type, declaration);
 
         Value variable{.reg = newRegister(storage), .type = storage, .vhdlType = type};
         variable.layout = *layout;
@@ -784,8 +799,8 @@ bool BodyTranslator::declare(tree_t declaration) {
     case T_FILE_DECL: return declareFile(declaration);
 
     // Declarations that make nothing at run time; a subprogram is translated when called.
+    case T_SUBTYPE_DECL: return captureScalarBounds(tree_type(declaration), declaration);
     case T_TYPE_DECL:
-    case T_SUBTYPE_DECL:
     case T_ATTR_DECL:
     case T_ATTR_SPEC:
     case T_USE:
@@ -928,6 +943,8 @@ bool BodyTranslator::signalAssignment(tree_t statement) {
         const std::optional<Value> value =
             expression(tree_value(waveform), expected ? &*expected : nullptr);
         if (!value) return false;
+        if (!aggregate && !single.layout.isComposite())
+            checkScalar(*value, tree_type(name), tree_value(waveform));
         if ((aggregate || single.layout.isComposite()) && value->type.bitWidth() != width) {
             std::string_view what = "the part";
             if (aggregate) {
@@ -1134,6 +1151,7 @@ bool BodyTranslator::variableAssignment(tree_t statement) {
 
     const std::optional<Value> value = expression(tree_value(statement), &target->layout);
     if (!value) return false;
+    if (!target->layout.isComposite()) checkScalar(*value, tree_type(name), tree_value(statement));
     const std::uint32_t width = target->layout.storage.bitWidth();
     if (target->layout.isComposite() && value->type.bitWidth() != width) {
         failLength(name, value->type.bitWidth(), width, &target->layout, "the variable");
@@ -2313,6 +2331,9 @@ bool BodyTranslator::returnStatement(tree_t statement) {
             const std::optional<Value> value =
                 expression(tree_value(statement), context ? &*context : nullptr);
             if (!value) return false;
+            if (tree_kind(inlined.back().body) == T_FUNC_BODY)
+                checkScalar(*value, type_result(tree_type(inlined.back().body)),
+                            tree_value(statement));
             Value result = *value;
             if (const std::optional<Value>& made = inlined.back().result) {
                 result = *made;
@@ -2334,6 +2355,7 @@ bool BodyTranslator::returnStatement(tree_t statement) {
         const std::optional<Value> value =
             expression(tree_value(statement), resultLayout ? &*resultLayout : nullptr);
         if (!value) return false;
+        checkScalar(*value, type_result(tree_type(source)), tree_value(statement));
         if (!resultLayout) {
             resultLayout =
                 value->layout.isComposite() ? value->layout : Layout{.storage = value->type};
@@ -2471,6 +2493,8 @@ std::optional<BodyTranslator::Value> BodyTranslator::callSubprogram(tree_t call,
         std::optional<Value> value =
             expression((*actuals)[index], constrained ? &*constrained : nullptr);
         if (!value) return std::nullopt;
+        if (constrained && !constrained->isComposite())
+            checkScalar(*value, formalType, (*actuals)[index]);
         if (type_is_array(formalType) && !constrained && !value->layout.isArray()) {
             fail((*actuals)[index], "an actual whose bounds are not known here");
             return std::nullopt;
@@ -2609,6 +2633,8 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
             initial = read(*target, tree_type(actual));
         }
         if (!initial) return std::nullopt;
+        if (mode != eir::ParameterMode::Out && constrained && !constrained->isComposite())
+            checkScalar(*initial, formalType, actual);
         // As for a call of a body of its own: an actual of another length is no value of the
         // parameter's subtype, and bound to it would be read past its end.
         if (constrained && constrained->isComposite()
@@ -2649,6 +2675,7 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
     for (const auto& [formal, parameter] : parameters) locals[formal] = parameter;
     for (const auto& [formal, signal] : signals) aliases[formal] = signal;
 
+    const auto savedScalarBounds = dynamicScalarBounds;
     folders.push_back(std::move(bindings));
     inlined.push_back(Inlined{.body = calleeBody,
                               .exitBlock = newBlock("return"),
@@ -2661,6 +2688,7 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
     const Inlined frame = inlined.back();
     inlined.pop_back();
     folders.pop_back();
+    dynamicScalarBounds = savedScalarBounds;
     if (frame.scratchMark) --scratchHeld;
     if (mark) --scratchHeld;
     if (!translated) return std::nullopt;
@@ -2733,7 +2761,13 @@ std::optional<BodyTranslator::Value> BodyTranslator::delay(tree_t delay) {
     }
 
     std::optional<Value> value = expression(delay);
-    if (!value || scale == 1) return value;
+    if (!value) return std::nullopt;
+    checkWithin(*value,
+                Folder::Range{.left = 0,
+                              .right = std::numeric_limits<std::int64_t>::max(),
+                              .ascending = true},
+                delay, "negative delay %0d fs");
+    if (scale == 1) return value;
     const Value divisor = constant(scale, type, nullptr);
     const std::uint32_t whole = newRegister(type);
     emit(eir::Instruction::makeSigned(eir::Opcode::Divide, eir::Operand::reg(whole),
@@ -2997,6 +3031,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::conversion(tree_t expressio
     if (type_eq(type_base_recur(target), type_base_recur(tree_type(operand)))) {
         std::optional<Value> value = this->expression(operand);
         if (!value) return std::nullopt;
+        checkScalar(*value, target, expression);
         value->vhdlType = target;
         return value;
     }
@@ -3014,6 +3049,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::conversion(tree_t expressio
         }
         if (fromReal && toReal) {
             Value same = *value;
+            checkScalar(same, target, expression);
             same.vhdlType = target;
             return same;
         }
@@ -3027,8 +3063,9 @@ std::optional<BodyTranslator::Value> BodyTranslator::conversion(tree_t expressio
             eir::Opcode::Convert, eir::Operand::reg(converted), eir::Operand::reg(value->reg));
         convert.isSigned = value->type.isSigned();
         emit(convert);
-        Value result = resize(Value{.reg = converted, .type = through, .vhdlType = nullptr},
-                              storage->bitWidth());
+        Value result{.reg = converted, .type = through, .vhdlType = nullptr};
+        checkScalar(result, target, expression);
+        result = resize(result, storage->bitWidth());
         result.vhdlType = target;
         return result;
     }
@@ -3041,6 +3078,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::conversion(tree_t expressio
     }
     const std::optional<Value> value = this->expression(operand);
     if (!value) return std::nullopt;
+    checkScalar(*value, target, expression);
     Value converted = resize(*value, storage->bitWidth());
     converted.vhdlType = target;
     return converted;
@@ -3105,7 +3143,9 @@ std::optional<BodyTranslator::Value> BodyTranslator::attribute(tree_t expression
     case ATTR_POS:
     case ATTR_VAL:
     case ATTR_SUCC:
-    case ATTR_PRED: {
+    case ATTR_PRED:
+    case ATTR_LEFTOF:
+    case ATTR_RIGHTOF: {
         if (!storage || tree_params(expression) != 1) break;
         const std::optional<Value> operand =
             this->expression(tree_value(tree_param(expression, 0)));
@@ -3121,13 +3161,22 @@ std::optional<BodyTranslator::Value> BodyTranslator::attribute(tree_t expression
         const eir::Type wide = eir::Type::bits(64, true, false);
         Value position = resize(*operand, 64);
         position.type = wide;
-        if (kind == ATTR_SUCC || kind == ATTR_PRED) {
+        bool increment = kind == ATTR_SUCC;
+        if (kind == ATTR_LEFTOF || kind == ATTR_RIGHTOF) {
+            const std::optional<bool> ascending =
+                folder().scalarAscending(tree_type(tree_name(expression)));
+            if (!ascending) {
+                fail(expression, "a scalar position attribute whose direction is not known here");
+                return std::nullopt;
+            }
+            increment = (kind == ATTR_RIGHTOF) == *ascending;
+        }
+        if (kind != ATTR_VAL) {
             const Value one = constant(1, wide, nullptr);
             const std::uint32_t reg = newRegister(wide);
-            emit(
-                eir::Instruction::make(kind == ATTR_SUCC ? eir::Opcode::Add : eir::Opcode::Subtract,
-                                       eir::Operand::reg(reg), eir::Operand::reg(position.reg),
-                                       eir::Operand::reg(one.reg)));
+            emit(eir::Instruction::make(increment ? eir::Opcode::Add : eir::Opcode::Subtract,
+                                        eir::Operand::reg(reg), eir::Operand::reg(position.reg),
+                                        eir::Operand::reg(one.reg)));
             position.reg = reg;
         }
         type_t within = tree_type(tree_name(expression));
@@ -3158,6 +3207,53 @@ std::optional<BodyTranslator::Value> BodyTranslator::call(tree_t expression) {
     tree_t declaration = tree_ref(expression);
     const auto kind = static_cast<subprogram_kind_t>(tree_subkind(declaration));
 
+    // The standard's integer-vector reductions can themselves be resolution functions. NVC's
+    // standard package wraps the predefined operation in a body whose inner call has no body.
+    if (tree_has_ident2(declaration) && tree_params(expression) == 1
+        && type_is_integer(tree_type(expression))
+        && type_is_array(tree_type(tree_value(tree_param(expression, 0))))
+        && (names(tree_ident2(declaration), "STD.STANDARD.MAXIMUM")
+            || names(tree_ident2(declaration), "STD.STANDARD.MINIMUM"))) {
+        const bool minimum = names(tree_ident2(declaration), "STD.STANDARD.MINIMUM");
+        const std::optional<Value> array = this->expression(tree_value(tree_param(expression, 0)));
+        const std::optional<eir::Type> storage = scalarStorage(tree_type(expression));
+        if (!array) return std::nullopt;
+        if (!storage || !array->layout.isArray()) {
+            fail(expression, "an integer-vector reduction without known bounds");
+            return std::nullopt;
+        }
+        const std::optional<Layout> element = elementLayout(array->layout, folder());
+        const std::optional<Folder::Range> bounds =
+            folder().rangeOf(type_base_recur(array->layout.elementType));
+        if (!element || !bounds || element->isComposite()) {
+            fail(expression, "an integer-vector reduction of these elements");
+            return std::nullopt;
+        }
+        Value result =
+            constant(minimum ? bounds->high() : bounds->low(), *storage, tree_type(expression));
+        for (std::int64_t position = 0; position < array->layout.index.length(); ++position) {
+            const std::int64_t index = array->layout.index.ascending
+                                           ? array->layout.index.left + position
+                                           : array->layout.index.left - position;
+            const Value offset = constant(array->layout.bitOffset(index),
+                                          eir::Type::bits(32, false, false), nullptr);
+            Value item{.reg = newRegister(element->storage),
+                       .type = element->storage,
+                       .vhdlType = array->layout.elementType};
+            emit(eir::Instruction::make(eir::Opcode::PartSelect, eir::Operand::reg(item.reg),
+                                        eir::Operand::reg(array->reg),
+                                        eir::Operand::reg(offset.reg)));
+            item = resize(item, storage->bitWidth());
+            const std::uint32_t better = minimum ? compare(eir::Opcode::LessThan, item, result)
+                                                 : compare(eir::Opcode::LessThan, result, item);
+            const std::uint32_t selected = newRegister(*storage);
+            emit(eir::Instruction::make(eir::Opcode::Conditional, eir::Operand::reg(selected),
+                                        eir::Operand::reg(better), eir::Operand::reg(item.reg),
+                                        eir::Operand::reg(result.reg)));
+            result.reg = selected;
+        }
+        return result;
+    }
     if (kind == S_ENDFILE) return endOfFile(expression);
     if (!hasVhdlBody(kind)) return predefined(expression, kind);
 
@@ -3284,6 +3380,44 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
     case S_SCALAR_NAND:
     case S_SCALAR_NOR: return shortCircuit(expression, kind);
     case S_CONCAT: return concatenation(expression);
+    case S_RISING_EDGE:
+    case S_FALLING_EDGE: {
+        if (tree_params(expression) != 1) break;
+        tree_t actual = tree_value(tree_param(expression, 0));
+        const std::optional<Place> signal = place(actual);
+        if (!signal) return std::nullopt;
+        if (signal->isVariable) {
+            fail(actual, "an edge function of something that is not a signal");
+            return std::nullopt;
+        }
+        const Value value = read(*signal, tree_type(actual));
+        const Value level = constant(kind == S_RISING_EDGE ? 1 : 0, value.type, nullptr);
+        const std::uint32_t atLevel = compare(eir::Opcode::Equal, value, level);
+        std::uint32_t event = newRegister(eir::Type::bits(1, false, false));
+        emit(eir::Instruction::make(eir::Opcode::ReadEvent, eir::Operand::reg(event),
+                                    eir::Operand::object(signal->objectIndex)));
+        if (!signal->whole) {
+            // A change elsewhere in the composite is not an event on this scalar element.
+            const eir::Type wholeType = owner.definition().objects.at(signal->objectIndex).type;
+            const std::uint32_t last = newRegister(wholeType);
+            emit(eir::Instruction::make(eir::Opcode::ReadLastValue, eir::Operand::reg(last),
+                                        eir::Operand::object(signal->objectIndex)));
+            const Value previous{
+                .reg = newRegister(value.type), .type = value.type, .vhdlType = value.vhdlType};
+            emit(eir::Instruction::make(eir::Opcode::PartSelect, eir::Operand::reg(previous.reg),
+                                        eir::Operand::reg(last),
+                                        eir::Operand::reg(offsetRegister(*signal))));
+            const std::uint32_t changed = compare(eir::Opcode::NotEqual, value, previous);
+            const std::uint32_t elementEvent = newRegister(eir::Type::bits(1, false, false));
+            emit(eir::Instruction::make(eir::Opcode::And, eir::Operand::reg(elementEvent),
+                                        eir::Operand::reg(event), eir::Operand::reg(changed)));
+            event = elementEvent;
+        }
+        const std::uint32_t edge = newRegister(eir::Type::bits(1, false, false));
+        emit(eir::Instruction::make(eir::Opcode::And, eir::Operand::reg(edge),
+                                    eir::Operand::reg(event), eir::Operand::reg(atLevel)));
+        return booleanOf(edge, resultType);
+    }
     case S_ARRAY_EQ:
     case S_ARRAY_NEQ:
     case S_ARRAY_LT:
@@ -3338,6 +3472,24 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
     }
     const auto unary = operands.size() == 1;
     const auto binary = operands.size() == 2;
+
+    // VHDL division and remainder by zero are errors; the shared EIR operations instead
+    // implement SystemVerilog's value for a zero divisor. Check before computing either result.
+    if (binary
+        && (kind == S_DIV || kind == S_DIV_PI || kind == S_DIV_PP || kind == S_REM
+            || kind == S_MOD)) {
+        const Value& divisor = operands[1];
+        const Value zero = constant(0, divisor.type, nullptr);
+        const std::uint32_t nonzero = compare(eir::Opcode::NotEqual, divisor, zero);
+        const std::uint32_t valid = newBlock("nonzero-divisor");
+        const std::uint32_t invalid = newBlock("zero-divisor");
+        emit(eir::Instruction::make(eir::Opcode::BranchIf, {}, eir::Operand::reg(nonzero),
+                                    eir::Operand::block(valid), eir::Operand::block(invalid)));
+        selectBlock(invalid);
+        failAtRun(expression, "division by zero");
+        jump(valid);
+        selectBlock(valid);
+    }
 
     const std::optional<eir::Type> resultStorage = scalarStorage(resultType);
     const auto arithmetic = [&](eir::Opcode opcode) -> std::optional<Value> {
@@ -3705,6 +3857,164 @@ void BodyTranslator::checkWithin(const Value& position, const Folder::Range& bou
     selectBlock(within);
 }
 
+bool BodyTranslator::captureScalarBounds(type_t type, tree_t where) {
+    if (!type_is_scalar(type) || type_kind(type) != T_SUBTYPE || !type_has_constraint(type)
+        || folder().rangeOf(type) || dynamicScalarBounds.contains(type))
+        return true;
+
+    tree_t range = range_of(type, 0);
+    if (range == nullptr || tree_kind(range) != T_RANGE
+        || (tree_subkind(range) != RANGE_TO && tree_subkind(range) != RANGE_DOWNTO))
+        return fail(where, "a scalar subtype with these run-time bounds");
+
+    const auto copy = [this](const Value& value) {
+        Value snapshot = value;
+        snapshot.reg = newRegister(value.type);
+        emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(snapshot.reg),
+                                    eir::Operand::reg(value.reg)));
+        return snapshot;
+    };
+    const std::optional<Value> left = expression(tree_left(range));
+    if (!left) return false;
+    const Value savedLeft = copy(*left);
+    const std::optional<Value> right = expression(tree_right(range));
+    if (!right) return false;
+    dynamicScalarBounds.insert_or_assign(
+        type, DynamicScalarBounds{.left = savedLeft,
+                                  .right = copy(*right),
+                                  .ascending = tree_subkind(range) == RANGE_TO});
+    return true;
+}
+
+void BodyTranslator::checkScalar(const Value& value, type_t type, tree_t where) {
+    if (!type_is_scalar(type)) return;
+    type_t constrained = scalarConstraint(type);
+    if (const auto dynamic = dynamicScalarBounds.find(constrained);
+        dynamic != dynamicScalarBounds.end()) {
+        const auto comparable = [this, type](const Value& input) {
+            if (!isSignedScalar(type)) return input;
+            Value result = resize(input, 64);
+            if (!result.type.isSigned()) {
+                result.type = eir::Type::bits(64, true, false);
+                const std::uint32_t reg = newRegister(result.type);
+                emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(reg),
+                                            eir::Operand::reg(result.reg)));
+                result.reg = reg;
+            }
+            return result;
+        };
+        const Value position = comparable(value);
+        const Value left = comparable(dynamic->second.left);
+        const Value right = comparable(dynamic->second.right);
+        const Value& low = dynamic->second.ascending ? left : right;
+        const Value& high = dynamic->second.ascending ? right : left;
+        const std::uint32_t aboveLow = compare(eir::Opcode::LessEqual, low, position);
+        const std::uint32_t belowHigh = compare(eir::Opcode::LessEqual, position, high);
+        const std::uint32_t inside = newRegister(eir::Type::bits(1, false, false));
+        emit(eir::Instruction::make(eir::Opcode::And, eir::Operand::reg(inside),
+                                    eir::Operand::reg(aboveLow), eir::Operand::reg(belowHigh)));
+        const std::uint32_t outside = newBlock("out-of-range");
+        const std::uint32_t within = newBlock("in-range");
+        emit(eir::Instruction::make(eir::Opcode::BranchIf, {}, eir::Operand::reg(inside),
+                                    eir::Operand::block(within), eir::Operand::block(outside)));
+        selectBlock(outside);
+        failAtRun(where,
+                  std::format("value {} is outside the range of {}",
+                              value.type.isReal() ? "%0g" : "%0d", type_pp(type)),
+                  &value);
+        jump(within);
+        selectBlock(within);
+        return;
+    }
+    if (type_kind(constrained) == T_SUBTYPE && type_has_constraint(constrained)
+        && !folder().rangeOf(type)) {
+        owner.unsupported(where, "a scalar subtype whose run-time bounds were not captured");
+        return;
+    }
+    const std::optional<Folder::Range> bounds = discreteRange(type);
+    if (!bounds) return;
+    if (type_is_real(type)) {
+        checkWithin(value, *bounds, where,
+                    std::format("value %0g is outside the range {} {} {} of {}",
+                                std::bit_cast<double>(bounds->left),
+                                bounds->ascending ? "to" : "downto",
+                                std::bit_cast<double>(bounds->right), type_pp(type)));
+        return;
+    }
+    if (const std::optional<std::int64_t> known = folder().integer(where);
+        known && *known >= bounds->low() && *known <= bounds->high())
+        return;
+    // Reading an object cannot manufacture a value outside its own subtype. A VHDL function is
+    // checked at its return, and predefined enumeration operators return only values of their
+    // result subtype. This avoids repeated checks on std_logic library hot paths.
+    if (tree_has_type(where) && type_is_scalar(tree_type(where)) && !type_is_real(tree_type(where))
+        && (tree_kind(where) == T_REF || tree_kind(where) == T_ARRAY_REF
+            || tree_kind(where) == T_RECORD_REF
+            || (tree_kind(where) == T_ATTR_REF && type_is_enum(tree_type(where)))
+            || (tree_kind(where) == T_FCALL
+                && (hasVhdlBody(static_cast<subprogram_kind_t>(tree_subkind(tree_ref(where))))
+                    || (type_is_enum(type) && type_is_enum(tree_type(where))))))) {
+        const std::optional<Folder::Range> sourceRange = discreteRange(tree_type(where));
+        if (sourceRange && sourceRange->low() >= bounds->low()
+            && sourceRange->high() <= bounds->high())
+            return;
+    }
+    // An element selected from a constant table is safe too if every element fits. This covers
+    // lookup tables whose declared element subtype is wider than the values they actually hold.
+    if (type_is_enum(type) && tree_kind(where) == T_ARRAY_REF) {
+        tree_t table = tree_value(where);
+        if (tree_kind(table) == T_REF && tree_has_ref(table)
+            && tree_kind(tree_ref(table)) == T_CONST_DECL && type_is_array(tree_type(table))) {
+            const std::optional<Layout> layout = layoutFor(tree_type(table));
+            if (layout && layout->isArray() && layout->inner.empty()
+                && type_is_enum(layout->elementType) && layout->elementBits > 0
+                && layout->elementBits <= 32 && layout->storage.bitWidth() <= 4096) {
+                const std::optional<eir::BitVector> bits = constantBits(table, *layout, folder());
+                if (bits && bits->ref().isTwoState()) {
+                    bool allFit = true;
+                    eir::BitVector element(layout->elementBits);
+                    for (std::uint32_t offset = 0; offset < bits->width();
+                         offset += layout->elementBits) {
+                        eir::bitops::partSelectAt(element.mutableRef(), bits->ref(), offset);
+                        const auto code = static_cast<std::int64_t>(element.ref().toUInt64());
+                        if (code < bounds->low() || code > bounds->high()) {
+                            allFit = false;
+                            break;
+                        }
+                    }
+                    if (allFit) return;
+                }
+            }
+        }
+    }
+    // An unconstrained signed integer's storage already admits exactly its base range.
+    if (value.type.isSigned() && value.type.bitWidth() == 32
+        && bounds->low() == std::numeric_limits<std::int32_t>::min()
+        && bounds->high() == std::numeric_limits<std::int32_t>::max())
+        return;
+    if (value.type.isSigned() && value.type.bitWidth() == 64
+        && bounds->low() == std::numeric_limits<std::int64_t>::min()
+        && bounds->high() == std::numeric_limits<std::int64_t>::max())
+        return;
+    Value position = value;
+    if (isSignedScalar(type)) {
+        // The source may be an unsigned enumeration position or narrower than the destination.
+        // Compare at 64 bits so the destination's negative bounds do not truncate or become
+        // unsigned, and preserve a signed source's sign as it is extended.
+        position = resize(value, 64);
+        if (!position.type.isSigned()) {
+            const eir::Type signedType = eir::Type::bits(64, true, false);
+            const std::uint32_t reg = newRegister(signedType);
+            emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(reg),
+                                        eir::Operand::reg(position.reg)));
+            position = Value{.reg = reg, .type = signedType, .vhdlType = value.vhdlType};
+        }
+    }
+    checkWithin(position, *bounds, where,
+                std::format("value %0d is outside the range {} {} {} of {}", bounds->left,
+                            bounds->ascending ? "to" : "downto", bounds->right, type_pp(type)));
+}
+
 void BodyTranslator::failAtRun(tree_t where, std::string message, const Value* argument) {
     eir::SysTaskCall report;
     report.kind = eir::SysTaskKind::Report;
@@ -4027,6 +4337,56 @@ std::optional<BodyTranslator::Value> BodyTranslator::aggregate(tree_t expression
                     return std::nullopt;
                 }
                 splice(positionOf(at), filled);
+            }
+            break;
+        }
+        case A_SLICE: {
+            const std::optional<Folder::Range> range = folder().range(tree_range(association, 0));
+            if (!range) {
+                fail(association, "an array-valued choice whose range is not static");
+                return std::nullopt;
+            }
+            const Folder::Range span = *range;
+            std::optional<Layout> part;
+            if (span.length() > 0) {
+                const std::int64_t first =
+                    std::min(positionOf(span.low()), positionOf(span.high()));
+                const std::int64_t last = std::max(positionOf(span.low()), positionOf(span.high()));
+                if (first < 0 || last >= length) {
+                    fail(association, "a choice outside the bounds of the aggregate");
+                    return std::nullopt;
+                }
+                part = partLayout(layout, span);
+                if (!part) return std::nullopt;
+            }
+            const std::optional<Value> value = this->expression(valueTree, part ? &*part : nullptr);
+            if (!value) return std::nullopt;
+            if (!value->layout.isArray()) {
+                fail(association, "an array-valued choice without a known array layout");
+                return std::nullopt;
+            }
+            const bool matches =
+                value->layout.index.length() == span.length()
+                && (span.length() == 0 || value->layout.elementBits == layout.elementBits);
+            if (!matches) {
+                failAtRun(association,
+                          value->layout.index.length() != span.length()
+                              ? "the length of an aggregate choice does not match its value"
+                              : "the elements of an aggregate choice have the wrong size");
+            }
+            if (span.length() > 0) {
+                const std::int64_t first =
+                    std::min(positionOf(span.low()), positionOf(span.high()));
+                if (matches) {
+                    const std::int64_t atIndex = bounds.ascending ? span.high() : span.low();
+                    const Value at = constant(layout.bitOffset(atIndex),
+                                              eir::Type::bits(32, false, false), nullptr);
+                    emit(eir::Instruction::make(
+                        eir::Opcode::SplicePart, eir::Operand::reg(result.reg),
+                        eir::Operand::reg(value->reg), eir::Operand::reg(at.reg)));
+                }
+                for (std::int64_t offset = 0; offset < span.length(); ++offset)
+                    placed[static_cast<std::size_t>(first + offset)] = true;
             }
             break;
         }

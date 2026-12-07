@@ -2,6 +2,7 @@
 # ratchet.sh holds every run to this list: a test on it must pass, and a test that newly passes is
 # added in the same commit as the change that made it pass.
 agg1
+agg10
 agg11
 agg12
 agg13
@@ -11,10 +12,13 @@ agg3
 agg4
 agg5
 agg6
+agg7
+agg8
 agg9
 alias1
 alias11
 alias13
+alias14
 alias2
 alias4
 alias5
@@ -22,11 +26,14 @@ alias6
 alias7
 alias8
 alias9
+arith2
 arith3
+arith5
 array1
 array16
 array17
 array2
+array20
 array3
 array4
 array5
@@ -38,6 +45,7 @@ assert1
 assert12
 assert13
 assert2
+assert3
 assert4
 assert5
 assert7
@@ -48,6 +56,7 @@ assign4
 assign5
 assign7
 assign8
+attr1
 attr10
 attr11
 attr16
@@ -57,6 +66,9 @@ attr4
 attr8
 block1
 block2
+bounds11
+bounds16
+bounds7
 buffer1
 case1
 case10
@@ -65,6 +77,7 @@ case2
 case3
 case4
 case6
+case7
 case8
 case9
 comp1
@@ -85,6 +98,7 @@ const4
 const5
 const6
 const7
+const8
 conv1
 conv12
 conv14
@@ -132,12 +146,14 @@ elab22
 elab23
 elab24
 elab25
+elab26
 elab27
 elab28
 elab29
 elab3
 elab30
 elab32
+elab34
 elab37
 elab38
 elab4
@@ -158,6 +174,7 @@ file7
 file9
 for1
 for2
+for3
 for4
 func1
 func11
@@ -209,14 +226,18 @@ issue126
 issue1260
 issue1269
 issue1272
+issue1273
+issue1274
 issue1277
 issue13
 issue1332
+issue1334
 issue1348
 issue1361
 issue1396
 issue146
 issue1472
+issue1474
 issue148
 issue1506
 issue153
@@ -238,6 +259,8 @@ issue194
 issue196
 issue197
 issue200
+issue202
+issue204
 issue217
 issue225
 issue227
@@ -255,6 +278,7 @@ issue351
 issue354
 issue367
 issue369
+issue370
 issue371
 issue376
 issue405
@@ -279,6 +303,7 @@ issue53
 issue539
 issue540
 issue542
+issue543
 issue547
 issue549
 issue56
@@ -292,6 +317,7 @@ issue609
 issue613
 issue618
 issue63
+issue653
 issue655
 issue676
 issue69
@@ -307,7 +333,9 @@ issue799
 issue8
 issue816
 issue82
+issue824
 issue826
+issue827
 issue83
 issue839
 issue844
@@ -382,6 +410,9 @@ record26
 record27
 record28
 record3
+record31
+record32
+record38
 record39
 record4
 record5
@@ -402,8 +433,10 @@ signal2
 signal20
 signal22
 signal24
+signal25
 signal26
 signal3
+signal31
 signal33
 signal35
 signal36
@@ -425,6 +458,7 @@ textio2
 textio3
 toplevel1
 vecorder1
+vecorder2
 vests10
 vests11
 vests12
@@ -471,6 +505,7 @@ wait21
 wait22
 wait23
 wait25
+wait26
 wait27
 wait29
 wait3

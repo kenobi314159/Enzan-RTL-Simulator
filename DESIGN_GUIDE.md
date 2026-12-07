@@ -301,7 +301,11 @@ disagree with commercial tools on real designs, this section is what gets update
   a transaction, into SystemVerilog through the NBA region and then a continuous assignment, so that
   a net it drives still resolves its drivers. Elaboration makes it from what the VHDL side's type is
   made of, so neither frontend converts anything. The delta is observable and will surprise people,
-  so it MUST be documented for users.
+  so it MUST be documented for users. Each boundary's initial effective value comes from its
+  connected, initialized signal in that particular instance, not the default in its declaration;
+  this initialization creates no event. A real value entering VHDL is checked against the
+  destination's subtype before it is assigned, including at initialization; values outside that
+  range, including infinities and NaNs, are reported at the boundary.
 - Values convert as 3.6 maps them: `std_ulogic` to four-state bits and back, `bit` and `boolean` to
   two-state bits, vectors of these left element to most significant bit, integers to `int` or
   `longint` by their range, arrays to unpacked arrays and records to packed structs field by field
@@ -427,9 +431,10 @@ driver owns which bit.
 - **A signal with no bit driven twice carries no driver state**, unless its resolution applies to a
   lone driver: a write goes straight into the signal.
 - **A signal with a bit driven more than once is split into segments**, maximal runs of bits with
-  one set of drivers. Each of its drivers has its own value in the arena over its range. A write
-  through a driver resolves the segments it covers and no others, and writes the result through the
-  ordinary change-detected path, so a contended bit wakes nothing unless its resolved value moves.
+  one set of drivers and one resolution function. Each of its drivers has its own value in the
+  arena over its range. A write through a driver resolves the segments it covers and no others, and
+  writes the result through the ordinary change-detected path, so a contended bit wakes nothing
+  unless its resolved value moves.
 - **Whether a store goes through a driver depends on the instance, not the body.** One compiled body
   serves every instance, and only some of them may land on a resolved net, so a store names its
   target by its object's position among the objects the process writes, and each bound process maps

@@ -69,9 +69,34 @@ set_tests_properties(
 # waits for time and for conditions, and a clock that stops by reassigning itself.
 enzan_add_vhdl_golden_test(statements)
 
+# Assignments and local initialisation must respect scalar subtype bounds.
+if(ENZAN_VHDL_REFERENCE_SIMULATOR)
+  add_test(NAME golden.vhdl.scalar_bounds.differential
+           COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/run-scalar-bounds.sh" $<TARGET_FILE:enzan>
+                   "${ENZAN_VHDL_REFERENCE_SIMULATOR}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/scalar_bounds.vhd")
+endif()
+
+# Division by zero must stop at the operation for integers, reals and physical values.
+if(ENZAN_VHDL_REFERENCE_SIMULATOR)
+  add_test(NAME golden.vhdl.division_errors.differential
+           COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/run-division-errors.sh" $<TARGET_FILE:enzan>
+                   "${ENZAN_VHDL_REFERENCE_SIMULATOR}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/division_errors.vhd")
+endif()
+
 # Arrays of bits and of arrays: aggregates, slices, elements by static and dynamic index, signal
 # assignments to parts, concatenation, and the operators on arrays.
 enzan_add_vhdl_golden_test(arrays)
+
+# Array-valued choices in aggregates, including directions and signal updates.
+enzan_add_vhdl_golden_test(aggregate_slices)
+
+# The predefined edge functions of bit and boolean signals.
+enzan_add_vhdl_golden_test(predefined_edges)
+
+# Position attributes on ascending and descending scalar subtypes.
+enzan_add_vhdl_golden_test(position_attributes)
 
 # Subprograms, callable and inlined, of a package and of an architecture.
 enzan_add_vhdl_golden_test(subprograms)
@@ -84,6 +109,13 @@ enzan_add_vhdl_golden_test(fifo)
 
 # Records: as signals, variables and ports, with fields assigned and aggregates of every kind.
 enzan_add_vhdl_golden_test(records)
+
+# Record element constraints on objects, arrays of records, and nested records.
+enzan_add_vhdl_golden_test(record_constraints)
+
+# Resolved record fields and generated ports with undriven fields.
+enzan_add_vhdl_golden_test(record_resolution)
+enzan_add_vhdl_golden_test(record_resolution_mixed)
 
 # Generate statements and blocks, flattened into the architecture they are in, and ports
 # associated with parts of signals or in parts.
@@ -206,6 +238,14 @@ enzan_add_vhdl_golden_test(aggregates)
 
 # Waits with a timeout and a sensitivity or a condition.
 enzan_add_vhdl_golden_test(timeouts)
+
+# Dynamic delays are checked before they are rounded to the run's time unit.
+if(ENZAN_VHDL_REFERENCE_SIMULATOR)
+  add_test(NAME golden.vhdl.delay_errors.differential
+           COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/run-delay-errors.sh" $<TARGET_FILE:enzan>
+                   "${ENZAN_VHDL_REFERENCE_SIMULATOR}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/delay_errors.vhd")
+endif()
 
 # 'active, which a transaction makes true without a change.
 enzan_add_vhdl_golden_test(active)

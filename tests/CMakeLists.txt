@@ -15,6 +15,11 @@ set_tests_properties(bench.harness PROPERTIES TIMEOUT 120)
 # still run the suite; CI installs it. ENZAN_COCOTB_PYTHON names the Python to use when the one
 # CMake finds is not the one cocotb was installed into.
 find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME conformance.nvc.diagnostic_match
+           COMMAND "${Python3_EXECUTABLE}"
+                   "${CMAKE_CURRENT_SOURCE_DIR}/conformance/nvc/test_diagnostic_match.py")
+endif()
 if(ENZAN_ENABLE_SYSTEMVERILOG AND Python3_Interpreter_FOUND)
   find_program(ENZAN_BENCH_IVERILOG iverilog)
   find_program(ENZAN_BENCH_VVP vvp)

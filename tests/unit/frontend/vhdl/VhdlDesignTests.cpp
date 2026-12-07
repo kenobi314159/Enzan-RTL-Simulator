@@ -1929,6 +1929,81 @@ end architecture;
     EXPECT_TRUE(enzan::eir::verify(*design, engine)) << transcript();
 }
 
+TEST_F(VhdlDesignTest, RecordFieldBoundsFollowEachInstanceAndItsTypeDescription) {
+    // GHDL 4.1 fails to elaborate a generic used in a record element constraint.
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity part is
+  generic (width : positive := 2);
+end;
+architecture rtl of part is
+  type rec is record
+    bits : bit_vector;
+    tag : bit;
+  end record;
+  signal r : rec(bits(width - 1 downto 0)) := ((others => '1'), '0');
+begin
+  process begin
+    assert r.bits'length = width severity failure;
+    assert r.bits = (r.bits'range => '1') severity failure;
+    wait;
+  end process;
+end;
+entity tb is end;
+architecture test of tb is
+begin
+  narrow : entity work.part generic map (2);
+  wide : entity work.part generic map (5);
+  process begin report "PASS"; wait; end process;
+end;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    const ModuleDefinition* top = design->findModule("tb");
+    ASSERT_NE(top, nullptr);
+    ASSERT_EQ(top->instances.size(), 2U);
+    for (std::size_t i = 0; i < top->instances.size(); ++i) {
+        const ModuleDefinition* instance = design->findModule(top->instances[i].definitionName);
+        ASSERT_NE(instance, nullptr);
+        const std::optional<std::uint32_t> object = instance->findObject("r");
+        ASSERT_TRUE(object.has_value());
+        const VhdlType& record = instance->vhdlTypes.at(instance->objects.at(*object).vhdlType);
+        ASSERT_EQ(record.fields.size(), 2U);
+        const VhdlType& bits = instance->vhdlTypes.at(record.fields[0].type);
+        ASSERT_EQ(bits.ranges.size(), 1U);
+        const std::int64_t left = i == 0 ? 1 : 4;
+        EXPECT_EQ(bits.ranges[0], (VhdlType::Range{.left = left, .right = 0, .ascending = false}));
+    }
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Quiescent);
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"PASS"});
+}
+
+TEST_F(VhdlDesignTest, ARecordFieldBoundOnlyAtRunTimeIsRefused) {
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is end;
+architecture test of tb is
+  type rec is record
+    bits : bit_vector;
+  end record;
+  signal count : positive := 3;
+begin
+  process
+    variable n : positive := count;
+    variable r : rec(bits(1 to n));
+  begin
+    report integer'image(r.bits'length);
+    wait;
+  end process;
+end;
+)",
+                                                                 "tb");
+    EXPECT_EQ(design, nullptr);
+    const Diagnostic* unsupported = first(DiagCode::VhdlUnsupported);
+    ASSERT_NE(unsupported, nullptr) << transcript();
+    EXPECT_TRUE(unsupported->message.starts_with("a variable of type")) << unsupported->message;
+}
+
 TEST_F(VhdlDesignTest, ObjectsShowAsWhatTheirBitsMean) {
     // std_logic's codes as four-state bits, a vector of them too; bit's as two-state ones; a real
     // as the number it is; and an array of reals, several doubles, as its bits, since no one
@@ -4263,6 +4338,18 @@ TEST_F(VhdlDesignTest, AnAttributeGivingNoValueOfItsTypeEndsTheRun) {
                .error = "'SUCC gives the position 3, outside the range 0 to 2 of T"},
           Case{.statement = "v := t'pred(t'val(i - 2));",
                .error = "'PRED gives the position -1, outside the range 0 to 2 of T"},
+          Case{.statement = "v := t'leftof(t'val(i - 2));",
+               .error = "'LEFTOF gives the position -1, outside the range 0 to 2 of T"},
+          Case{.statement = "v := t'leftof(first);",
+               .error = "'LEFTOF gives the position -1, outside the range 0 to 2 of T"},
+          Case{.statement = "v := t'rightof(t'val(i));",
+               .error = "'RIGHTOF gives the position 3, outside the range 0 to 2 of T"},
+          Case{.statement = "v := descending'leftof(t'val(i));",
+               .error = "'LEFTOF gives the position 3, outside the range 0 to 2 of T"},
+          Case{.statement = "v := descending'leftof(third);",
+               .error = "'LEFTOF gives the position 3, outside the range 0 to 2 of T"},
+          Case{.statement = "v := descending'rightof(t'val(i - 2));",
+               .error = "'RIGHTOF gives the position -1, outside the range 0 to 2 of T"},
           Case{.statement = "c := ab'val(i + 97);",
                .error = "'VAL gives the position 99, outside the range 97 to 98 of AB"},
           Case{.statement = "c := ab'succ(c);", .error = ""}}) {
@@ -4272,6 +4359,7 @@ end entity;
 
 architecture test of tb is
   type t is (first, second, third);
+  subtype descending is t range third downto first;
   subtype ab is character range 'a' to 'b';
 begin
   process
@@ -4299,6 +4387,32 @@ end architecture;
         EXPECT_TRUE(simulation.reportedCode(DiagCode::AssertionFailure)) << statement;
         EXPECT_EQ(simulation.messages().front(), error) << statement;
     }
+}
+
+TEST_F(VhdlDesignTest, AnArrayValuedAggregateChoiceChecksItsLengthWhenReached) {
+    // GHDL 4.1 accepts this mismatch; NVC checks the length of the array-valued choice.
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is end;
+architecture test of tb is
+  procedure check(v : in bit_vector) is
+    variable x : bit_vector(1 to 2);
+  begin
+    x := (1 to 2 => v);
+    report "after aggregate check";
+  end;
+begin
+  process begin
+    check("101");
+    wait;
+  end process;
+end;
+)");
+    ASSERT_NE(design, nullptr) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    EXPECT_EQ(simulation.messages().front(),
+              "the length of an aggregate choice does not match its value");
 }
 
 TEST_F(VhdlDesignTest, AnIndexThatCannotLeaveTheBoundsIsNotChecked) {
@@ -4349,6 +4463,134 @@ end architecture;
     ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
     EXPECT_EQ(simulation.run(), RunStatus::Error);
     EXPECT_EQ(simulation.messages().front(), "index 4 is outside the bounds 3 downto 0");
+}
+
+TEST_F(VhdlDesignTest, DivisionAndRemainderByZeroEndTheRun) {
+    for (const std::string_view statement :
+         {"i := i / z;", "i := i rem z;", "i := i mod z;", "t := t / z;", "i := t / zero_time;",
+          "r := r / zero_real;"}) {
+        std::unique_ptr<enzan::eir::Design> design = translate(std::format(R"(
+entity tb is end entity;
+architecture test of tb is
+begin
+  process
+    variable i : integer := 5;
+    variable z : integer := 0;
+    variable t : time := 5 ns;
+    variable zero_time : time := 0 ns;
+    variable r : real := 5.0;
+    variable zero_real : real := 0.0;
+  begin
+    {}
+    report "unreachable";
+    wait;
+  end process;
+end architecture;
+)",
+                                                                           statement));
+        ASSERT_NE(design, nullptr) << statement << transcript();
+        Simulation simulation(std::move(*design), "tb");
+        ASSERT_TRUE(simulation.ready()) << statement;
+        EXPECT_EQ(simulation.run(), RunStatus::Error) << statement;
+        ASSERT_FALSE(simulation.messages().empty()) << statement;
+        EXPECT_EQ(simulation.messages().front(), "division by zero") << statement;
+    }
+}
+
+TEST_F(VhdlDesignTest, NegativeRunTimeDelaysEndTheRun) {
+    for (const std::string_view statement : {"wait for d;", "s <= '1' after d;"}) {
+        std::unique_ptr<enzan::eir::Design> design = translate(std::format(R"(
+entity tb is end entity;
+architecture test of tb is
+  signal s : bit;
+begin
+  process
+    variable d : time := -1 ns;
+  begin
+    {}
+    report "unreachable";
+    wait;
+  end process;
+end architecture;
+)",
+                                                                           statement));
+        ASSERT_NE(design, nullptr) << statement << transcript();
+        Simulation simulation(std::move(*design), "tb");
+        ASSERT_TRUE(simulation.ready()) << statement;
+        EXPECT_EQ(simulation.run(), RunStatus::Error) << statement;
+        ASSERT_FALSE(simulation.messages().empty()) << statement;
+        EXPECT_EQ(simulation.messages().front(), "negative delay -1000000 fs") << statement;
+    }
+}
+
+TEST_F(VhdlDesignTest, ScalarAssignmentsCheckSubtypeBounds) {
+    for (const std::string_view statement : {"x := i;", "s <= i;", "x := f(i);"}) {
+        std::unique_ptr<enzan::eir::Design> design = translate(std::format(R"(
+entity tb is end entity;
+architecture test of tb is
+  subtype small is integer range 1 to 10;
+  signal s : small;
+  function f(value : integer) return integer is
+    variable local : small := value;
+  begin
+    return local;
+  end function;
+begin
+  process
+    variable x : small := 5;
+    variable i : integer := 11;
+  begin
+    {}
+    report "unreachable";
+    wait;
+  end process;
+end architecture;
+)",
+                                                                           statement));
+        ASSERT_NE(design, nullptr) << statement << transcript();
+        Simulation simulation(std::move(*design), "tb");
+        ASSERT_TRUE(simulation.ready()) << statement;
+        EXPECT_EQ(simulation.run(), RunStatus::Error) << statement;
+        ASSERT_FALSE(simulation.messages().empty()) << statement;
+        EXPECT_NE(simulation.messages().front().find("value 11 is outside"), std::string::npos)
+            << statement;
+    }
+}
+
+TEST_F(VhdlDesignTest, DynamicScalarSubtypeKeepsItsElaboratedBounds) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is end entity;
+architecture test of tb is
+  procedure check(variable lo : inout integer; hi, value : integer) is
+    subtype small is integer range lo to hi;
+    subtype inherited is small;
+    variable x : inherited;
+  begin
+    assert x = lo severity failure;
+    lo := 100;
+    x := value;
+    report "accepted";
+  end procedure;
+begin
+  process
+    variable lo : integer := 1;
+    variable hi : integer := 10;
+  begin
+    check(lo, hi, 5);
+    lo := 1;
+    check(lo, hi, 11);
+    report "unreachable";
+    wait;
+  end process;
+end architecture;
+)");
+    ASSERT_NE(design, nullptr) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready());
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    ASSERT_EQ(simulation.messages().size(), 2U);
+    EXPECT_EQ(simulation.messages()[0], "accepted");
+    EXPECT_NE(simulation.messages()[1].find("value 11 is outside the range"), std::string::npos);
 }
 
 TEST_F(VhdlDesignTest, WhatTheAdapterCannotTranslateIsReportedNotDropped) {
@@ -4487,6 +4729,179 @@ end architecture;
     EXPECT_EQ(design, nullptr);
     EXPECT_NE(first(DiagCode::VhdlProcessNeverWaits), nullptr) << transcript();
     EXPECT_EQ(first(DiagCode::VhdlWarning), nullptr) << "NVC's own warning of it says it twice";
+}
+
+TEST_F(VhdlDesignTest, AnArrayValuedAggregateChoiceChecksElementSizes) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is end;
+architecture test of tb is
+  type matrix is array (natural range <>) of bit_vector;
+  procedure check(v : in matrix) is
+    variable x : matrix(1 to 2)(0 to 1);
+  begin
+    x := (1 to 2 => v);
+    report "after aggregate check";
+  end;
+begin
+  process
+    variable y : matrix(1 to 2)(0 to 2) := (others => "101");
+  begin
+    check(y);
+    wait;
+  end process;
+end;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    EXPECT_EQ(simulation.messages().front(),
+              "the elements of an aggregate choice have the wrong size");
+}
+
+TEST_F(VhdlDesignTest, PredefinedEdgesOfARecordFieldIgnoreOtherFields) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is end;
+architecture test of tb is
+  type pair is record a, b : bit; end record;
+  signal r : pair := ('0', '0');
+  signal edges : integer := 0;
+  function rising(signal s : bit) return boolean is
+  begin
+    return rising_edge(s);
+  end;
+begin
+  process(r) begin
+    if rising(r.a) then edges <= edges + 1; end if;
+  end process;
+  process begin
+    r.b <= '1';
+    wait for 1 ns;
+    assert edges = 0 severity failure;
+    r.a <= '1';
+    wait for 1 ns;
+    assert edges = 1 severity failure;
+    report "PASS";
+    wait;
+  end process;
+end;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    EXPECT_TRUE(enzan::eir::verify(*design, engine)) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Quiescent);
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"PASS"});
+}
+
+TEST_F(VhdlDesignTest, UniformRecordResolutionUsesEachScalarField) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+entity tb is end;
+architecture test of tb is
+  type rec is record
+    one : std_logic;
+    two : std_logic_vector(1 downto 0);
+  end record;
+  signal r : rec;
+begin
+  r <= ('0', "0Z");
+  r <= ('1', "10");
+  process begin
+    wait for 1 ns;
+    assert r.one = 'X' and r.two = "X0" severity failure;
+    report "PASS";
+    wait;
+  end process;
+end;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    const ModuleDefinition* top = design->findModule("tb");
+    ASSERT_NE(top, nullptr);
+    const std::optional<std::uint32_t> object = top->findObject("r");
+    ASSERT_TRUE(object.has_value());
+    EXPECT_TRUE(top->objects.at(*object).resolution.resolved());
+    EXPECT_EQ(top->objects.at(*object).resolution.elementBits, 8U);
+    EXPECT_TRUE(enzan::eir::verify(*design, engine)) << transcript();
+}
+
+TEST_F(VhdlDesignTest, MixedRecordFieldsCarryTheirOwnResolutionRanges) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+entity tb is end;
+architecture test of tb is
+  function max_driver(v : integer_vector) return integer is
+    variable result : integer := integer'low;
+  begin
+    for i in v'range loop result := maximum(result, v(i)); end loop;
+    return result;
+  end;
+  type rec is record
+    flag : std_logic;
+    tag : bit;
+    number : max_driver integer;
+  end record;
+  signal r : rec;
+begin end;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    const ModuleDefinition* top = design->findModule("tb");
+    ASSERT_NE(top, nullptr);
+    const auto object = top->findObject("r");
+    ASSERT_TRUE(object.has_value());
+    const auto& ranges = top->objects.at(*object).resolutionRanges;
+    ASSERT_EQ(ranges.size(), 2U);
+    EXPECT_EQ(ranges[0].lowBit, 0U);
+    EXPECT_EQ(ranges[0].width, 32U);
+    EXPECT_NE(ranges[0].resolution.function.find("MAX_DRIVER"), std::string::npos)
+        << ranges[0].resolution.function;
+    EXPECT_EQ(ranges[1].lowBit, 40U);
+    EXPECT_EQ(ranges[1].width, 8U);
+    EXPECT_EQ(ranges[1].resolution.function, "IEEE.STD_LOGIC_1164.RESOLVED(Y)U");
+    EXPECT_TRUE(enzan::eir::verify(*design, engine)) << transcript();
+}
+
+TEST_F(VhdlDesignTest, PredefinedIntegerExtremaAreResolutionFunctions) {
+    // GHDL 4.1 accepts the reductions, but rejects them as resolution functions as impure.
+    DesignOptions options;
+    options.units.sources = {sources.addBuffer("design.vhd", R"(
+entity top is end;
+architecture test of top is
+  alias max_driver is maximum [integer_vector return integer];
+  alias min_driver is minimum [integer_vector return integer];
+  signal hi : max_driver integer;
+  signal lo : min_driver integer;
+begin end;
+)")};
+    options.units.work = {.name = "work", .directory = {}};
+    options.units.searchDirectories = {libraries()};
+    options.top = "top";
+    std::unique_ptr<enzan::eir::Design> design =
+        enzan::frontend::vhdl::analyse(options, sources, engine);
+    ASSERT_NE(design, nullptr) << transcript();
+    const ModuleDefinition* top = design->findModule("top");
+    ASSERT_NE(top, nullptr);
+    const auto hi = top->findObject("hi");
+    const auto lo = top->findObject("lo");
+    ASSERT_TRUE(hi.has_value());
+    ASSERT_TRUE(lo.has_value());
+    const std::vector<enzan::frontend::vhdl::ResolutionRequest> requests{
+        {.function = top->objects.at(*hi).resolution.function, .drivers = 2},
+        {.function = top->objects.at(*lo).resolution.function, .drivers = 3}};
+    std::optional<enzan::frontend::vhdl::ResolvedFunctions> resolved =
+        enzan::frontend::vhdl::resolutions(options, sources, requests, engine);
+    ASSERT_TRUE(resolved.has_value()) << transcript();
+    ASSERT_EQ(resolved->answers.size(), 2U);
+    enzan::eir::Design translated;
+    for (ModuleDefinition& definition : resolved->definitions)
+        translated.addModule(std::move(definition));
+    EXPECT_TRUE(enzan::eir::verify(translated, engine)) << transcript();
 }
 
 } // namespace

@@ -315,14 +315,34 @@ void Kernel::initialize() {
 
     currentTime = 0;
 
-    // The ports' connections run first, and what they copy is where the signals they drive
-    // start (IEEE 1076 section 14.7.5.2) rather than a change of them: what the copies woke is
-    // forgotten, as nothing has run yet, and they wait on their sources as they do after.
-    for (std::uint32_t processIndex = 0; processIndex < processes.size(); ++processIndex) {
-        if (designImage->compiledDesign().body(processes[processIndex].bodyIndex).connectsPort)
-            wake(processIndex);
+    // A chain can alternate VHDL port associations with language boundaries. Settle both kinds
+    // of connection before a user process starts, and forget the events the initial copies
+    // produce. A boundary's stand-in follows its actual, not its declaration's default.
+    bool boundaryChanged = false;
+    static_cast<void>(
+        designImage->initializeBoundaries(stateArena, diagnostics, boundaryChanged, false));
+    for (std::uint64_t pass = 0; !stopping(); ++pass) {
+        for (std::uint32_t processIndex = 0; processIndex < processes.size(); ++processIndex) {
+            if (designImage->compiledDesign().body(processes[processIndex].bodyIndex).connectsPort)
+                wake(processIndex);
+        }
+        runConnections();
+        if (stopping()) break;
+        static_cast<void>(
+            designImage->initializeBoundaries(stateArena, diagnostics, boundaryChanged, false));
+        if (!boundaryChanged) break;
+        if (pass >= options.deltaLimit) {
+            reportDeltaLimit();
+            errorRequested = true;
+            finishRequested = true;
+            break;
+        }
     }
-    runConnections();
+    if (!stopping()
+        && !designImage->initializeBoundaries(stateArena, diagnostics, boundaryChanged, true)) {
+        errorRequested = true;
+        finishRequested = true;
+    }
     scheduler.clear();
     for (ProcessState& state : processes) state.queued = false;
 
@@ -897,7 +917,9 @@ void Kernel::resolveInitialValues() {
     const elab::ElaboratedDesign& elaborated = designImage->elaboratedDesign();
     for (const elab::Segment& segment : elaborated.segments()) {
         const elab::Slot& slot = elaborated.slots()[segment.slot];
-        if (!slot.resolution.resolved() || segment.driverCount == 0) continue;
+        if ((!slot.resolution.resolved() && slot.resolutionRanges.empty())
+            || segment.driverCount == 0)
+            continue;
         const elab::Driver& first =
             elaborated.drivers()[elaborated.segmentDrivers()[segment.firstDriver]];
         const eir::BitRef acc(segmentScratch.data(), segment.width);

@@ -367,6 +367,15 @@ void writeModule(Writer& out, NameTable& names, const ModuleDefinition& definiti
         out.text(object.resolution.function);
         out.u32(object.resolution.elementBits);
         out.boolean(object.resolution.loneDriverIdentity);
+        out.u32(static_cast<std::uint32_t>(object.resolutionRanges.size()));
+        for (const ResolutionRange& range : object.resolutionRanges) {
+            out.u32(range.lowBit);
+            out.u32(range.width);
+            out.text(range.resolution.function);
+            out.u32(range.resolution.elementBits);
+            out.boolean(range.resolution.loneDriverIdentity);
+            out.boolean(range.placeholder);
+        }
         out.u32(static_cast<std::uint32_t>(object.unpackedDimensions.size()));
         for (const ArrayDimension& dimension : object.unpackedDimensions) {
             out.u32(static_cast<std::uint32_t>(dimension.left));
@@ -440,6 +449,12 @@ void writeModule(Writer& out, NameTable& names, const ModuleDefinition& definiti
             out.u64(static_cast<std::uint64_t>(range.left));
             out.u64(static_cast<std::uint64_t>(range.right));
             out.boolean(range.ascending);
+        }
+        out.boolean(type.realRange.has_value());
+        if (type.realRange) {
+            out.u64(static_cast<std::uint64_t>(type.realRange->left));
+            out.u64(static_cast<std::uint64_t>(type.realRange->right));
+            out.boolean(type.realRange->ascending);
         }
         out.u32(type.enumIndex);
         out.u32(type.element);
@@ -708,6 +723,15 @@ ModuleDefinition readModule(Reader& in, BufferResolver& buffers) {
         object.resolution.function = in.text();
         object.resolution.elementBits = in.u32();
         object.resolution.loneDriverIdentity = in.boolean();
+        object.resolutionRanges.resize(in.count());
+        for (ResolutionRange& range : object.resolutionRanges) {
+            range.lowBit = in.u32();
+            range.width = in.u32();
+            range.resolution.function = in.text();
+            range.resolution.elementBits = in.u32();
+            range.resolution.loneDriverIdentity = in.boolean();
+            range.placeholder = in.boolean();
+        }
         object.unpackedDimensions.resize(in.count());
         for (ArrayDimension& dimension : object.unpackedDimensions) {
             dimension.left = static_cast<std::int32_t>(in.u32());
@@ -787,6 +811,13 @@ ModuleDefinition readModule(Reader& in, BufferResolver& buffers) {
             range.left = static_cast<std::int64_t>(in.u64());
             range.right = static_cast<std::int64_t>(in.u64());
             range.ascending = in.boolean();
+        }
+        if (in.boolean()) {
+            VhdlType::Range range;
+            range.left = static_cast<std::int64_t>(in.u64());
+            range.right = static_cast<std::int64_t>(in.u64());
+            range.ascending = in.boolean();
+            type.realRange = range;
         }
         type.enumIndex = in.u32();
         type.element = in.u32();

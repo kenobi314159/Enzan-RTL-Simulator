@@ -2,6 +2,9 @@
 
 #pragma once
 
+#include "eir/BitVector.h"
+#include "eir/Type.h"
+
 #include <cstdint>
 #include <optional>
 
@@ -13,9 +16,14 @@ namespace enzan::eir {
 class Design;
 struct ModuleDefinition;
 struct Object;
+struct BoundaryInitialization;
 } // namespace enzan::eir
 
 namespace enzan::elab {
+
+/// Convert an elaborated boundary's source for its initial stand-in value.
+eir::BitVector initialBoundaryValue(const eir::BoundaryInitialization& initialization,
+                                    eir::ConstBitRef source, eir::Type target);
 
 /// Connects each port whose two sides are of different languages through processes that convert
 /// between them (DESIGN_GUIDE.md section 3.5), in the definition instantiating it.
@@ -33,9 +41,9 @@ namespace enzan::elab {
 ///
 /// What converts is what the VHDL side's type is made of: std_ulogic codes to four-state bits,
 /// `bit` and `boolean` codes to two-state ones, integers as they are, element by element and
-/// field by field, the left element and the first field highest on both sides. Anything else, a
-/// real, another enumeration, a physical type or a shape the two sides do not share, is refused
-/// by name (ENZ3016).
+/// field by field, the left element and the first field highest on both sides; a scalar real is
+/// carried as a double. An unsupported enumeration, physical type, aggregate containing a real,
+/// or shape the two sides do not share is refused by name (ENZ3016).
 ///
 /// Runs on the design about to be elaborated, in place, and again on the same design changes
 /// nothing: a connection already made through a boundary object is left alone. A library stores

@@ -890,6 +890,92 @@ TEST_F(ElaboratorTest, RejectsAProcessDrivingPartOfAValueResolvedWhole) {
     EXPECT_TRUE(reported("bits [15:8] of '/tb/sig'")) << consumer.messages.front();
 }
 
+TEST_F(ElaboratorTest, CompositeFieldsResolveIndependentlyAndLeaveOtherBitsUnresolved) {
+    ModuleDefinition top;
+    top.name = "tb";
+    top.addObject(Object{.name = "src16", .type = Type::bits(16, false, true)});
+    top.addObject(Object{.name = "src8", .type = Type::bits(8, false, true)});
+    Object signal{.name = "sig", .type = Type::bits(24, false, true)};
+    signal.resolutionRanges = {
+        {.lowBit = 8, .width = 8, .resolution = {.function = "WORK.A", .elementBits = 8}},
+        {.lowBit = 16, .width = 8, .resolution = {.function = "WORK.B", .elementBits = 8}}};
+    top.addObject(std::move(signal));
+    for (int i = 0; i < 2; ++i) {
+        Process source = makePartDriver(ProcessKind::Always, 0, 2, 8, 16);
+        source.drivesSignals = true;
+        top.processes.push_back(std::move(source));
+    }
+    Process source = makePartDriver(ProcessKind::Always, 1, 2, 0, 8);
+    source.drivesSignals = true;
+    top.processes.push_back(std::move(source));
+    design.addModule(std::move(top));
+    const std::unique_ptr<ElaboratedDesign> result = elaborate("tb");
+    ASSERT_NE(result, nullptr) << consumer.messages.front();
+    ASSERT_EQ(result->segments().size(), 3U);
+    EXPECT_EQ(result->segments()[0].lowBit, 0U);
+    EXPECT_EQ(result->segments()[0].driverCount, 1U);
+    EXPECT_EQ(result->segments()[1].lowBit, 8U);
+    EXPECT_EQ(result->segments()[2].lowBit, 16U);
+    ASSERT_EQ(result->resolutionCalls().size(), 2U);
+    EXPECT_NE(result->segments()[1].resolution, result->segments()[2].resolution);
+}
+
+TEST_F(ElaboratorTest, RejectsMultipleDriversOnAnUnresolvedRecordField) {
+    ModuleDefinition top;
+    top.name = "tb";
+    top.addObject(Object{.name = "src", .type = Type::bits(16, false, true)});
+    Object signal{.name = "sig", .type = Type::bits(16, false, true)};
+    signal.resolutionRanges = {
+        {.lowBit = 8, .width = 8, .resolution = {.function = "WORK.A", .elementBits = 8}}};
+    top.addObject(std::move(signal));
+    for (int i = 0; i < 2; ++i) {
+        Process source = makeCopyProcess(ProcessKind::Always, 0, 1, Type::bits(16, false, true));
+        source.drivesSignals = true;
+        top.processes.push_back(std::move(source));
+    }
+    design.addModule(std::move(top));
+    EXPECT_EQ(elaborate("tb"), nullptr);
+    EXPECT_TRUE(reportedCode(enzan::DiagCode::MultipleContinuousDrivers));
+}
+
+TEST_F(ElaboratorTest, RejectsPartOfARecordFieldResolvedAsAWholeValue) {
+    ModuleDefinition top;
+    top.name = "tb";
+    top.addObject(Object{.name = "src", .type = Type::bits(4, false, true)});
+    Object signal{.name = "sig", .type = Type::bits(16, false, true)};
+    signal.resolutionRanges = {
+        {.lowBit = 4, .width = 8, .resolution = {.function = "WORK.A", .elementBits = 8}}};
+    top.addObject(std::move(signal));
+    Process source = makePartDriver(ProcessKind::Always, 0, 1, 4, 4);
+    source.drivesSignals = true;
+    top.processes.push_back(std::move(source));
+    design.addModule(std::move(top));
+    EXPECT_EQ(elaborate("tb"), nullptr);
+    EXPECT_TRUE(reportedCode(enzan::DiagCode::NotYetImplemented));
+}
+
+TEST_F(ElaboratorTest, PlaceholderBitsDoNotConflictWithRecordDrivers) {
+    ModuleDefinition top;
+    top.name = "tb";
+    top.addObject(Object{.name = "src", .type = Type::bits(16, false, true)});
+    Object signal{.name = "sig", .type = Type::bits(16, false, true)};
+    signal.resolutionRanges = {
+        {.lowBit = 0, .width = 8, .placeholder = true},
+        {.lowBit = 8, .width = 8, .resolution = {.function = "WORK.A", .elementBits = 8}}};
+    top.addObject(std::move(signal));
+    for (int i = 0; i < 2; ++i) {
+        Process source = makeCopyProcess(ProcessKind::Always, 0, 1, Type::bits(16, false, true));
+        source.drivesSignals = true;
+        top.processes.push_back(std::move(source));
+    }
+    design.addModule(std::move(top));
+    const std::unique_ptr<ElaboratedDesign> result = elaborate("tb");
+    ASSERT_NE(result, nullptr) << consumer.messages.front();
+    ASSERT_EQ(result->segments().size(), 2U);
+    EXPECT_EQ(result->segments()[0].resolution, enzan::elab::Segment::NoResolution);
+    EXPECT_NE(result->segments()[1].resolution, enzan::elab::Segment::NoResolution);
+}
+
 TEST_F(ElaboratorTest, ASubroutinesStaticVariableIsNoContinuousDriversTarget) {
     // Every call of a static function writes its variables, and a call inlined into a
     // continuous assignment is no more their driver than one in an `always`: two assignments

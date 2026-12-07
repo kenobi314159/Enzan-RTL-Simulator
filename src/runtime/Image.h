@@ -12,6 +12,10 @@
 #include <string>
 #include <vector>
 
+namespace enzan {
+class DiagnosticEngine;
+}
+
 namespace enzan::runtime {
 
 /// One signal the scheduler can trigger on: an elaborated slot, plus who cares about
@@ -208,6 +212,10 @@ public:
     /// becomes zero. Applied as a separate step rather than folded into arena
     /// construction so that `restart` can reset state without rebuilding the image.
     void initializeState(Arena& arena) const;
+
+    /// Seed mixed-language stand-ins from their connected, initialized signals.
+    bool initializeBoundaries(Arena& arena, DiagnosticEngine& diagnostics, bool& changed,
+                              bool reportInvalid) const;
 
     /// Returns the signal index for a hierarchical path, or `NoSignal`.
     [[nodiscard]] std::uint32_t findSignal(std::string_view path) const;

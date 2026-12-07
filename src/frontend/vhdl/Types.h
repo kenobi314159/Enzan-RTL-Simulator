@@ -179,12 +179,16 @@ arrayLayout(const Folder::Range& index, type_t elementType, const Folder& folder
 /// What a signal of `type` resolves with: the resolution function of its subtype, or of its
 /// elements' for an array of a resolved subtype, as `std_logic_vector` is, applied to each
 /// subelement it resolves (IEEE 1076 section 4.6), scalar or composite, a composite one laid out
-/// with what `folder` binds. Nothing for an unresolved type, and for one whose resolution is not
-/// held yet: a record's resolved element by element, or a composite whose layout does not fold.
+/// with what `folder` binds. Nothing for an unresolved type, a record whose fields do not all
+/// use the same resolution, or a composite whose layout does not fold.
 [[nodiscard]] std::optional<eir::Resolution> resolutionOf(type_t type, const Folder& folder);
 
-/// True when `type` is resolved by a resolution `resolutionOf` does not hold, so that a signal of
-/// it is refused rather than left unresolved.
+/// The resolved ranges and empty-value placeholders of a composite whose fields do not all use
+/// one function, in increasing storage order. Nothing when a field's resolution cannot be held.
+[[nodiscard]] std::optional<std::vector<eir::ResolutionRange>>
+resolutionRangesOf(type_t type, const Layout& layout, const Folder& folder);
+
+/// True when a single resolution of `type` cannot be represented, so it is refused by name.
 [[nodiscard]] bool resolutionNotHeld(type_t type, const Folder& folder);
 
 /// The bounds of the array the resolution function `function` is given the values of `drivers`

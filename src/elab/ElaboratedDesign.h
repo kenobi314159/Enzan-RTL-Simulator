@@ -70,6 +70,9 @@ struct Slot {
     /// For a VHDL resolved signal, the function its drivers resolve with; empty otherwise.
     eir::Resolution resolution;
 
+    /// Resolution and placeholders of disjoint ranges, when there is no whole-object resolution.
+    std::vector<eir::ResolutionRange> resolutionRanges;
+
     static constexpr std::uint32_t NoEnum = 0xFFFF'FFFFU;
 };
 

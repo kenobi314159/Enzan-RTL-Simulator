@@ -149,9 +149,8 @@ struct EnumDefinition {
     [[nodiscard]] std::string_view nameOf(const BitVector& value) const;
 };
 
-/// A VHDL type as the design declares it, for what reads a VHDL object from outside the
-/// simulation: VHPI's types, bounds and subelements. Like an enumeration's table, it changes
-/// nothing about how the object behaves; its bits are laid out as the VHDL adapter lays them out,
+/// A VHDL type as the design declares it: VHPI's types and subelements, and the bounds a
+/// mixed-language boundary checks. Its bits are laid out as the VHDL adapter lays them out,
 /// an array's left element and a record's first field highest.
 struct VhdlType {
     enum class Kind : std::uint8_t { Enumeration, Integer, Physical, Floating, Array, Record };
@@ -193,6 +192,10 @@ struct VhdlType {
     /// A scalar's range, or each dimension of an array, the first first.
     std::vector<Range> ranges;
 
+    /// A floating subtype's bounds, as IEEE double bit patterns in the Range's integers.
+    /// Absent when the bounds could not be determined during analysis.
+    std::optional<Range> realRange;
+
     /// An enumeration's literals, an index into its definition's table of enumerations.
     std::uint32_t enumIndex = None;
 
@@ -228,6 +231,21 @@ struct Resolution {
     friend bool operator==(const Resolution&, const Resolution&) = default;
 };
 
+/// A range of an object's flat storage whose subelements use one resolution function, or whose
+/// bits are placeholders for values with no subelements.
+struct ResolutionRange {
+    std::uint32_t lowBit = 0;
+    std::uint32_t width = 0;
+    Resolution resolution;
+
+    /// Placeholder bits do not denote values and do not conflict when several drivers cover them.
+    bool placeholder = false;
+
+    [[nodiscard]] std::uint32_t endBit() const noexcept { return lowBit + width; }
+
+    friend bool operator==(const ResolutionRange&, const ResolutionRange&) = default;
+};
+
 /// A declared signal or variable inside a module.
 struct Object {
     std::string name;
@@ -257,6 +275,10 @@ struct Object {
 
     /// For a VHDL resolved signal, the function its drivers resolve with; empty otherwise.
     Resolution resolution;
+
+    /// Resolution and placeholders of disjoint ranges of a composite object, in increasing bit
+    /// order; bits not named here are unresolved. Empty when `resolution` covers the whole object.
+    std::vector<ResolutionRange> resolutionRanges;
 
     /// The enumeration this object's type is, as an index into its definition's table, or
     /// `NoEnum`. It changes nothing about how the object behaves; it is what lets a display
@@ -440,6 +462,30 @@ struct Instance {
 /// and a library stores. It describes the module as written, with parameters
 /// already resolved but with **no** hierarchy flattening: flattening is an
 /// elaboration-time optimisation and never a frontend's job.
+/// A conversion introduced during mixed-language elaboration. These are transient: analysis
+/// libraries store the unbridged definitions, and the boundary rebuilds them at elaboration.
+struct BoundaryInitialization {
+    struct Leaf {
+        std::uint32_t offset = 0;
+        std::uint32_t width = 0;
+        Encoding encoding = Encoding::Bits;
+
+        [[nodiscard]] std::uint32_t shownWidth() const noexcept {
+            return presentedWidth(encoding, width);
+        }
+    };
+
+    std::uint32_t source = 0;
+    std::uint32_t target = 0;
+    bool toShown = false;
+    std::vector<Leaf> leaves;
+
+    /// Bounds checked before a SystemVerilog real becomes a VHDL value.
+    std::optional<VhdlType::Range> realRange;
+    SourceLocation location;
+    std::string name;
+};
+
 struct ModuleDefinition {
     /// The name this definition is instantiated by.
     ///
@@ -481,6 +527,9 @@ struct ModuleDefinition {
     std::vector<Port> ports;
     std::vector<Instance> instances;
     std::vector<Process> processes;
+
+    /// Boundary stand-ins seeded from their connected values before processes start.
+    std::vector<BoundaryInitialization> boundaryInitializations;
 
     /// The subprograms this definition declares, which calls name by definition and name
     /// (`CallSite`). A package's are its own, so one definition serves every caller.
