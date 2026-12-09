@@ -167,6 +167,30 @@ budget spills to the temporary directory on both ends of the socket, so a large 
 `TMPDIR` on a disk with room, and short enough for the socket's path.
 
 
+### GUI startup and recursive wave insertion
+
+The GUI benchmark uses `scale/cells.sv` at fixed widths, opening a Qt window with the offscreen
+platform and communicating with a kernel over a Unix socket:
+
+```sh
+cmake --build --preset gcc-release --target enzan-bench-gui
+./bench/run-gui.py --check bench/gui-reference.tsv ./build/gcc-release/bin/enzan-bench-gui
+```
+
+At width 4096, startup runs from analysis through waveform setup, window construction, attachment,
+and receipt of the top scope's objects. At width 256, the second measurement starts after that
+point and loads a list containing `add wave -r /bench`, ending when the window has inserted the
+rows. It checks the hierarchy and signal-row counts, so a missing design or incomplete load cannot
+look like a speedup. The benchmark drives the real window and protocol, but takes turns running the
+kernel and Qt event loop in one process; it excludes process-launch and display-server costs.
+
+Each case runs three times, recording the fastest in `gui-results.tsv` with the revision and the
+counts. The optional second argument chooses another results file. `--check` holds each time to the
+generous limit and each count to the exact value in `gui-reference.tsv`; missing or malformed
+results, timeouts, and changed counts fail. The limits leave room for differences between CI
+machines while catching large latency regressions. The benchmark runs in CI's separate benchmark
+job, after the simulation benchmarks, and prints its results in the job summary.
+
 ## What goes here, and what the rules are
 
 - A **fixed** set of pinned designs with **fixed** stimulus. A benchmark whose

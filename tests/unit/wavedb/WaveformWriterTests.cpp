@@ -378,6 +378,21 @@ TEST_F(WaveformWriterTest, ChangesBeforeOpenAreIgnored) {
 // Hierarchy
 // ---------------------------------------------------------------------------
 
+TEST_F(WaveformWriterTest, DeclarationsFollowRecordOrderInsteadOfNameOrder) {
+    ModuleDefinition top;
+    top.name = "tb";
+    top.sourceName = "tb";
+    top.addObject(Object{.name = "z_first", .type = Type::logic()});
+    top.addObject(Object{.name = "a_second", .type = Type::logic()});
+    Design design;
+    design.addModule(std::move(top));
+    build(std::move(design), "tb");
+    ASSERT_TRUE(opened());
+
+    EXPECT_LT(indexOf("declare:z_first@0"), indexOf("declare:a_second@1"));
+    EXPECT_NE(indexOf("declare:a_second@1"), writer->events.size());
+}
+
 TEST_F(WaveformWriterTest, NestedScopesAreEnteredAndLeftInBalance) {
     build(hierarchicalDesign(), "tb");
     ASSERT_TRUE(opened());

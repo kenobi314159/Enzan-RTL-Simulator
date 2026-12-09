@@ -575,15 +575,16 @@ void KernelServer::onQueryObjects(const Frame& frame) {
         return;
     }
 
-    if (!image->elaboratedDesign().findInstance(request.instancePath).has_value()) {
+    const elab::ElaboratedDesign& elaborated = image->elaboratedDesign();
+    const std::optional<std::uint32_t> instanceIndex =
+        elaborated.findInstance(request.instancePath);
+    if (!instanceIndex.has_value()) {
         sendFailure(std::format("'{}' is not a scope in this design", request.instancePath));
         return;
     }
 
     ObjectsMessage message;
     message.instancePath = request.instancePath;
-
-    const elab::ElaboratedDesign& elaborated = image->elaboratedDesign();
 
     // Only the enumerations this scope actually uses are sent, renumbered from the kernel's
     // table into the message's own. The kernel's table covers the whole design, and a scope
@@ -611,10 +612,7 @@ void KernelServer::onQueryObjects(const Frame& frame) {
         return static_cast<std::uint32_t>(message.enums.size() - 1);
     };
 
-    // NOLINTBEGIN(bugprone-unchecked-optional-access)
-    const std::uint32_t instanceIndex = *elaborated.findInstance(request.instancePath);
-    // NOLINTEND(bugprone-unchecked-optional-access)
-    const elab::Instance& instance = elaborated.instances()[instanceIndex];
+    const elab::Instance& instance = elaborated.instances()[instanceIndex.value()];
     const eir::ModuleDefinition& definition =
         image->analysedDesign().module(instance.definitionIndex);
 
@@ -648,25 +646,32 @@ void KernelServer::onQueryObjects(const Frame& frame) {
     // Every name a slot has is offered, not only its canonical one. A collapsed port makes one
     // slot visible in two scopes and both names are real, so a user looking inside a DUT finds
     // its ports where they expect them.
-    for (std::uint32_t signalIndex = 0; signalIndex < image->signals().size(); ++signalIndex) {
+    // The ordered path index confines the search to this subtree. Preserve the former order
+    // (slot first, then path) so the Objects window and saved lists remain deterministic.
+    const std::string prefix = request.instancePath + '/';
+    const auto& names = elaborated.namesByPath();
+    using NameEntry = std::pair<std::string_view, std::uint32_t>;
+    std::vector<NameEntry> matching;
+    for (auto it = names.lower_bound(prefix); it != names.end() && it->first.starts_with(prefix);
+         ++it) {
+        if (scopeOf(it->first) == request.instancePath && !eir::isIntroducedName(leafOf(it->first)))
+            matching.emplace_back(it->first, it->second);
+    }
+    std::ranges::stable_sort(
+        matching, [](const NameEntry& a, const NameEntry& b) { return a.second < b.second; });
+    for (const auto& [name, signalIndex] : matching) {
         // As the values sent for it are, shown rather than stored: a std_logic is one bit, not
         // the byte of its code.
         const std::uint32_t width = recorder->widthOf(signalIndex);
 
-        for (const std::string& name : elaborated.slotNames(signalIndex)) {
-            // A name a frontend made up is none the reader wrote (eir::isIntroducedName); the
-            // storage it names is listed under the port's own name in the instance below.
-            if (scopeOf(name) != request.instancePath || eir::isIntroducedName(leafOf(name)))
-                continue;
-            message.objects.push_back(
-                ObjectEntry{.signalIndex = signalIndex,
-                            .name = std::string(leafOf(name)),
-                            .path = name,
-                            .width = width,
-                            .recording = recordingOf(signalIndex),
-                            .dimensions = dimensionsOf(leafOf(name), signalIndex, width),
-                            .enumIndex = enumEntryFor(elaborated.slots()[signalIndex].enumIndex)});
-        }
+        message.objects.push_back(
+            ObjectEntry{.signalIndex = signalIndex,
+                        .name = std::string(leafOf(name)),
+                        .path = std::string(name),
+                        .width = width,
+                        .recording = recordingOf(signalIndex),
+                        .dimensions = dimensionsOf(leafOf(name), signalIndex, width),
+                        .enumIndex = enumEntryFor(elaborated.slots()[signalIndex].enumIndex)});
     }
 
     // The scope's parameters come from its definition rather than from any slot: they have no
