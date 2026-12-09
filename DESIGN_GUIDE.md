@@ -1825,6 +1825,11 @@ far below its reference, for a slowdown the counts cannot see. A change that mov
 moves it in the same commit, and one that lowers the counts lowers it, as a pass list is ratcheted
 (14.4).
 
+**GUI latency is measured in the benchmark job too.** A fixed large hierarchy holds startup and
+recursive wave insertion to loose elapsed-time limits, with the hierarchy and inserted signal counts
+checked so that a faster result from doing less work cannot pass. These operations have no kernel
+instruction or delta count that measures their work.
+
 ---
 
 ## 16. Continuous integration

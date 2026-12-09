@@ -461,8 +461,8 @@ jobs:
 
   # The benchmark, held to bench/reference.tsv: a design that takes more instructions or delta
   # cycles than its row allows, or runs much more slowly, fails the job. A job of its own, so that
-  # nothing else runs on its machine while it is timed, and a build of both frontends, since one
-  # design is of both languages, with neither the tests nor the GUI, which it does not run.
+  # nothing else runs on its machine while it is timed. The GUI workload uses the same build
+  # and an offscreen Qt window, with both frontends and without the ordinary tests.
   # Publishing the series, from a nightly job say, waits until there is somewhere to publish it.
   benchmark:
     name: Benchmark
@@ -478,7 +478,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            cmake ninja-build ccache zlib1g-dev flex libzstd-dev
+            cmake ninja-build ccache zlib1g-dev flex libzstd-dev qt6-base-dev tcl-dev python3
 
       - name: Restore compiler cache
         uses: actions/cache@v6
@@ -489,9 +489,10 @@ jobs:
 
       - name: Configure and build
         run: |
-          cmake --preset gcc-release -DENZAN_WERROR=ON -DENZAN_BUILD_TESTS=OFF \
-            -DENZAN_BUILD_GUI=OFF
+          cmake --preset gcc-release -DENZAN_WERROR=ON -DENZAN_BUILD_TESTS=OFF
+          # The default build also prepares the standard VHDL libraries used by the benchmarks.
           cmake --build --preset gcc-release
+          cmake --build --preset gcc-release --target enzan-bench-gui
 
       # The rows the run prints go into the job summary, so that a reference moved on purpose is
       # copied from the run that measured it.
@@ -502,6 +503,16 @@ jobs:
             build/bench.tsv > build/bench.txt 2>&1 || status=$?
           cat build/bench.txt
           { echo '```'; cat build/bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+      - name: GUI benchmark
+        run: |
+          python3 bench/gui/test_runner.py
+          status=0
+          bench/run-gui.py --check bench/gui-reference.tsv build/gcc-release/bin/enzan-bench-gui \
+            build/gui-bench.tsv > build/gui-bench.txt 2>&1 || status=$?
+          cat build/gui-bench.txt
+          { echo '```'; cat build/gui-bench.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
 
       - name: Report cache statistics

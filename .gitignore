@@ -31,6 +31,7 @@ compile_commands.json
 # laptop is not comparable with one taken on another, and committing them would make the file a
 # merge conflict on every run.
 /bench/results.tsv
+/bench/gui-results.tsv
 
 # Editor and OS droppings.
 *.swp
