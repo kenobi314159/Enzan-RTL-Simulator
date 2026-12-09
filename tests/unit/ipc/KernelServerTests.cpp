@@ -688,6 +688,38 @@ TEST_F(ServerFixture, AScopeListsItsOwnObjects) {
         << "the whole design is in the logging scope";
 }
 
+TEST_F(ServerFixture, ScopeQueriesKeepSlotOrderAndExcludeOtherScopes) {
+    const Design original = tickingDesign();
+    ModuleDefinition child = original.modules()[0];
+    ModuleDefinition top = original.modules()[1];
+    top.addObject(Object{.name = "z_first", .type = Type::logic()});
+    top.addObject(Object{.name = "a_second", .type = Type::logic()});
+    enzan::eir::Instance sibling;
+    sibling.name = "u_dut_extra";
+    sibling.definitionName = "child";
+    top.instances.push_back(std::move(sibling));
+    Design design;
+    design.addModule(std::move(child));
+    design.addModule(std::move(top));
+    rebuild(std::move(design));
+    connectClient();
+
+    enzan::ipc::QueryObjectsMessage query;
+    query.instancePath = "/tb";
+    request(MessageType::QueryObjects, query);
+    const auto objects = expect<ObjectsMessage>(MessageType::Objects);
+    ASSERT_EQ(objects.objects.size(), 3U);
+    EXPECT_EQ(objects.objects[0].name, "clk");
+    EXPECT_EQ(objects.objects[1].name, "z_first");
+    EXPECT_EQ(objects.objects[2].name, "a_second");
+
+    query.instancePath = "/tb/u_dut";
+    request(MessageType::QueryObjects, query);
+    const auto inside = expect<ObjectsMessage>(MessageType::Objects);
+    ASSERT_EQ(inside.objects.size(), 1U);
+    EXPECT_EQ(inside.objects[0].path, "/tb/u_dut/q");
+}
+
 TEST_F(ServerFixture, AnObjectIsListedWithTheDimensionsItsNameIsDeclaredWith) {
     using enzan::eir::ArrayDimension;
     using enzan::ipc::Recording;
