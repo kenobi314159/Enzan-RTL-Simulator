@@ -178,12 +178,18 @@ void WaveformWriter::declareHierarchy() {
     // a DUT's port only under its parent's name is confusing. A name a frontend made up is no
     // name of the reader's, and is left out.
     std::map<std::string, std::vector<Entry>, std::less<>> byScope;
-    for (const std::uint32_t signalIndex : recorded) {
-        for (const std::string& name : designImage->elaboratedDesign().slotNames(signalIndex)) {
-            if (eir::isIntroducedName(leafOf(name))) continue;
-            byScope[std::string(scopeOf(name))].push_back(
-                Entry{.signalIndex = signalIndex, .leafName = std::string(leafOf(name))});
-        }
+    for (const auto& [name, signalIndex] : designImage->elaboratedDesign().namesByPath()) {
+        if (recordIndexOf(signalIndex) == NotRecorded || eir::isIntroducedName(leafOf(name)))
+            continue;
+        byScope[std::string(scopeOf(name))].push_back(
+            Entry{.signalIndex = signalIndex, .leafName = std::string(leafOf(name))});
+    }
+    // The path index is ordered by name; declarations were ordered by record index, then
+    // by name. Keep that order without scanning the entire index once for every signal.
+    for (auto& [scope, entries] : byScope) {
+        std::ranges::stable_sort(entries, [this](const Entry& a, const Entry& b) {
+            return recordIndexOf(a.signalIndex) < recordIndexOf(b.signalIndex);
+        });
     }
 
     // Instances come in elaboration order, which is a depth-first walk, so the nesting follows
