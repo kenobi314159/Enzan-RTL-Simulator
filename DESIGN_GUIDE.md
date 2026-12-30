@@ -1221,6 +1221,9 @@ the standard (9.7). `COCOTB_HDL_TIMEPRECISION` becomes `--timescale`. In a desig
 the toplevel's language's library is loaded with `--vpi` or `--vhpi` and the other through
 `GPI_EXTRA`, as cocotb does elsewhere.
 
+**One makefile serves cocotb 2.1 and 1.9**: what 1.9's makefiles lack is defined at its top, and the
+rest is common. 1.9's VPI library is its build for VCS, which has no workaround in it either.
+
 **The makefile keeps one-shot analysis as its default, because a library is opt-in** (4.4).
 `ENZAN_OUT_LIB` opts the main sources into a separate, dependency-file-backed analysis target, and
 `ENZAN_INPUT_LIBRARIES` names existing libraries in their search order. Each library
@@ -1802,7 +1805,8 @@ list is ratcheted as 14.4 describes. **The cocotb version is named in one file**
 from, and the suite is fetched to match what is installed rather than restating the version. Most of
 cocotb's cases have a VHDL design beside the Verilog one, so the suite runs once for each toplevel
 language, each with its own list. A golden cocotb test for each language pins the VPI and VHPI
-behaviour cocotb relies on, whatever the pass rate is.
+behaviour cocotb relies on, whatever the pass rate is. The golden tests run with cocotb 1.9 as well,
+whose version a second file names; its own suite does not.
 
 ### 14.7 Sanitisers and fuzzing
 

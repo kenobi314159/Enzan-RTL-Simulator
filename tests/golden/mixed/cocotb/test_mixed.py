@@ -8,8 +8,13 @@ import os
 
 import cocotb
 from cocotb.clock import Clock
-from cocotb.handle import GPIDiscovery
 from cocotb.triggers import ClockCycles, ReadOnly, RisingEdge
+
+# cocotb 1.9 has no way to ask one interface alone for a handle.
+try:
+    from cocotb.handle import GPIDiscovery
+except ImportError:
+    GPIDiscovery = None
 
 # The counter of the toplevel's language, and the one cocotb reaches through the other interface.
 if os.environ.get("TOPLEVEL_LANG", "verilog") == "verilog":
@@ -19,13 +24,13 @@ else:
 
 
 async def reset(dut):
-    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    cocotb.start_soon(Clock(dut.clk, 10, "ns").start())
     dut.rst.value = 1
     await ClockCycles(dut.clk, 2)
     dut.rst.value = 0
 
 
-@cocotb.test()
+@cocotb.test(skip=GPIDiscovery is None)
 async def each_interface_shows_its_own_language(dut):
     # The toplevel's interface does not find a unit of the other language by its name, and cocotb
     # finds it through the other; iterating the toplevel meets both.

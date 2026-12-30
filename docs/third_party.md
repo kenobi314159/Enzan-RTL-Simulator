@@ -46,7 +46,7 @@ The build prefers a system package and falls back to building from source. See
 | [Qt](https://www.qt.io/) | 6.4 or later | LGPLv3 | graphical front end | system package, dynamically linked |
 | [flex](https://github.com/westes/flex) | 2.6 or later | BSD-style; the scanners it generates carry no restriction | generating NVC's lexer when the VHDL frontend is built; nothing of it is linked | system package |
 | [zstd](https://github.com/facebook/zstd) | 1.4 or later | BSD-3-Clause, or GPL-2.0 at the user's choice | the analysed units NVC writes into a library, which it compresses | system package |
-| [cocotb](https://github.com/cocotb/cocotb) | `2.1.0`, pinned in `tests/conformance/cocotb/requirements.txt` | BSD-3-Clause | the cocotb golden test and regression suite; loaded with `--vpi`, never linked | `pip`; its test suite is fetched at the matching tag and never vendored |
+| [cocotb](https://github.com/cocotb/cocotb) | `2.1.0`, pinned in `tests/conformance/cocotb/requirements.txt`, and `1.9.2`, in `requirements-1.9.txt` beside it | BSD-3-Clause | the cocotb golden test and regression suite; loaded with `--vpi`, never linked | `pip`; its test suite is fetched at the matching tag and never vendored |
 
 slang itself builds against fmt, Boost headers and mimalloc, which it acquires
 on its own terms; all three are permissively licensed. Enzan has slang use

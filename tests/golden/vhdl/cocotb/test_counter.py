@@ -11,7 +11,7 @@ from cocotb.utils import get_sim_time
 
 
 async def reset(dut):
-    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    cocotb.start_soon(Clock(dut.clk, 10, "ns").start())
     dut.enable.value = 1
     dut.rst.value = 1
     dut.scale.value = 0.5
@@ -40,6 +40,17 @@ async def counts_on_each_rising_edge(dut):
 
 
 @cocotb.test()
+async def a_write_after_an_edge_lands_in_its_time_step(dut):
+    # The clock's own write came first in the step, through the same callback in cocotb 1.9.
+    await reset(dut)
+    for level in (0, 1, 0):
+        await RisingEdge(dut.clk)
+        dut.enable.value = level
+        await ReadOnly()
+        assert int(dut.enable.value) == level
+
+
+@cocotb.test()
 async def values_of_each_kind_read_back(dut):
     await reset(dut)
     await ClockCycles(dut.clk, 3)
@@ -55,7 +66,7 @@ async def values_of_each_kind_read_back(dut):
 @cocotb.test()
 async def a_string_is_written_and_read(dut):
     dut.greeting.value = b"hello"
-    await Timer(1, unit="ns")
+    await Timer(1, "ns")
     assert dut.greeting.value == b"hello"
 
 
@@ -87,5 +98,5 @@ async def a_force_holds_until_released(dut):
 @cocotb.test()
 async def a_timer_alone_keeps_time_moving(dut):
     start = get_sim_time("ns")
-    await Timer(15, unit="ns")
+    await Timer(15, "ns")
     assert get_sim_time("ns") - start == 15

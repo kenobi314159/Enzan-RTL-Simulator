@@ -1,7 +1,8 @@
 # Running cocotb testbenches
 
 [cocotb](https://www.cocotb.org/) drives a simulation from Python. Enzan supports it through VPI
-for a SystemVerilog toplevel and through VHPI for a VHDL one.
+for a SystemVerilog toplevel and through VHPI for a VHDL one. cocotb 2.1 and 1.9 are supported, and
+both are tested.
 
 cocotb picks a simulator by the makefiles in its own directory, so Enzan's makefile is added to a
 copy of them:
@@ -14,6 +15,9 @@ make SIM=enzan COCOTB_MAKEFILES_DIR=$HOME/cocotb-makefiles
 
 Run the `make` in the directory of an ordinary cocotb testbench. In a source tree the script is
 `tools/cocotb/makefiles.sh`.
+
+With cocotb 1.9, `make` succeeds once the tests have run, whether or not they passed, as it does
+with every simulator there; `results.xml` holds the verdict.
 
 Supported makefile parameter variables:
 
