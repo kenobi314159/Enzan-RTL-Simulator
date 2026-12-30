@@ -90,6 +90,26 @@ begin
     assert false report "unexpected width" severity failure;
   end generate;
 
+  -- A function each iteration declares, over the iteration's own signal and parameter.
+  g_own : for i in 0 to 1 generate
+    signal base : natural := 10 * i;
+    impure function above(count : natural) return natural is
+      variable result : natural := base;
+    begin
+      for step in 1 to count loop
+        result := result + i + 1;
+      end loop;
+      return result;
+    end function;
+  begin
+    process
+    begin
+      wait for 1 ns;
+      assert above(3) = 13 * i + 3 report "an iteration's own function" severity failure;
+      wait;
+    end process;
+  end generate;
+
   packer_i : entity work.packer
     port map (wide_i(7 downto 4) => p_in.hi, wide_i(3 downto 0) => p_in.lo,
               wide_o(7 downto 4) => p_out.hi, wide_o(3 downto 0) => p_out.lo,

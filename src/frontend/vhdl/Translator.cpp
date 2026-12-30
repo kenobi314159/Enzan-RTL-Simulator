@@ -946,13 +946,15 @@ public:
         // scalars its own bounds are computed from, and those that reach the bounds of what it
         // calls where the call has them.
         const ShapeParameters& shaped = shapeParameters(body, shapes);
-        SpecialisationKey key{.body = body,
-                              .definition =
-                                  inPackage ? std::string() : architecture->definition().name,
-                              .bounds = {},
-                              .elementBounds = {},
-                              .values = {},
-                              .runTimeStrings = {}};
+        SpecialisationKey key{
+            .body = body,
+            .definition = inPackage ? std::string() : architecture->definition().name,
+            .region =
+                inPackage ? std::string() : architecture->regionOf(body).value_or(std::string()),
+            .bounds = {},
+            .elementBounds = {},
+            .values = {},
+            .runTimeStrings = {}};
         const auto asKey = [](const std::optional<Folder::Range>& range) {
             return range ? std::optional(std::tuple(range->left, range->right, range->ascending))
                          : std::nullopt;
@@ -2035,10 +2037,15 @@ private:
     }
 
     /// What identifies a subprogram's specialisation: its body, the architecture definition it is
-    /// translated into when it is not a package's, and its shape.
+    /// translated into and the region of it declaring the body when it is not a package's, and its
+    /// shape.
     struct SpecialisationKey {
         tree_t body = nullptr;
         std::string definition;
+
+        /// Where in the architecture the body is declared (`DefinitionScope::regionOf`): each
+        /// iteration of a generate loop declares it again, over its own signals and parameter.
+        std::string region;
         std::vector<std::optional<std::tuple<std::int64_t, std::int64_t, bool>>> bounds;
         std::vector<std::optional<std::tuple<std::int64_t, std::int64_t, bool>>> elementBounds;
         std::vector<std::optional<std::int64_t>> values;
@@ -2047,7 +2054,8 @@ private:
         friend auto operator<=>(const SpecialisationKey&, const SpecialisationKey&) = default;
     };
 
-    /// The name of `body` specialised for `key`: its own name and signature, as NVC mangles the
+    /// The name of `body` specialised for `key`: the generate statement or block it is declared in
+    /// as a path names that, `g(0):`, its own name and signature, as NVC mangles the
     /// signature to tell overloads apart, then each parameter's bounds, its elements' after them
     /// where the actual gives those too, or value, `*to*` or `*downto*` for a string of any length,
     /// `_` for one the shape leaves free: `resolved(Y)U$0to1`, `ser(...)$0to2(3downto0)`,
@@ -2055,7 +2063,7 @@ private:
     /// two translations of one name one subprogram, as the second that elaboration asks for
     /// resolution functions does.
     [[nodiscard]] static std::string specialisationName(tree_t body, const SpecialisationKey& key) {
-        std::string name = simpleName(tree_ident(body));
+        std::string name = key.region + simpleName(tree_ident(body));
         const std::string_view mangled = istr(tree_ident2(body));
         if (const std::size_t signature = mangled.find('('); signature != std::string_view::npos)
             name += mangled.substr(signature);
