@@ -59,6 +59,8 @@ Enzan reads VHDL of IEEE 1076-1993, 2000, 2002, 2008 and 2019, as `--std` says, 
 
 - Entities and architectures, generics, ports of every mode, components bound by default or by a
   configuration specification, generate statements and blocks.
+- Shared variables, of architectures and packages. One whose type is not protected gets a warning
+  from VHDL-2000 on, which require a protected one, and works as it does in VHDL-93.
 - Processes and every sequential statement, signal assignments with inertial and transport delay,
   resolved signals with any resolution function.
 - Enumerations, integers, physical types, reals, arrays of any number of dimensions and records.
@@ -70,7 +72,7 @@ Enzan reads VHDL of IEEE 1076-1993, 2000, 2002, 2008 and 2019, as `--std` says, 
 
 ### Not yet
 
-- Access types beyond `std.textio`'s `line`, protected types and shared variables of them.
+- Access types beyond `std.textio`'s `line`, and protected types.
 - Configuration declarations, external names, and generic packages and subprograms, which VUnit
   and OSVVM are built on.
 - Values whose length only the run knows, beyond the strings of a subprogram.

@@ -1195,6 +1195,19 @@ void BodyTranslator::forgetAssignedIn(tree_t statement) {
 }
 
 void BodyTranslator::assignVariable(const Place& target, const Value& value) {
+    if (target.isShared) {
+        const eir::Operand object = eir::Operand::object(target.objectIndex);
+        if (target.whole) {
+            emit(eir::Instruction::make(eir::Opcode::Store, {}, object,
+                                        eir::Operand::reg(value.reg)));
+        } else {
+            emit(eir::Instruction::make(eir::Opcode::StorePart, {}, object,
+                                        eir::Operand::reg(value.reg),
+                                        eir::Operand::reg(offsetRegister(target))));
+        }
+        noteWrite(target);
+        return;
+    }
     if (target.whole) {
         emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(target.variable.reg),
                                     eir::Operand::reg(value.reg)));
@@ -1686,10 +1699,10 @@ bool BodyTranslator::movingSliceAssignment(tree_t statement) {
     const std::uint32_t lowOnes = invert(op(eir::Opcode::ShiftLeft, ones.reg, to->bits.reg));
     const std::uint32_t mask = op(eir::Opcode::ShiftLeft, lowOnes, to->lowBit.reg);
     const std::uint32_t placed = op(eir::Opcode::ShiftLeft, aligned->reg, to->lowBit.reg);
-    const std::uint32_t kept = op(eir::Opcode::And, outer->variable.reg, invert(mask));
+    const Value before = read(*outer, nullptr);
+    const std::uint32_t kept = op(eir::Opcode::And, before.reg, invert(mask));
     const std::uint32_t merged = op(eir::Opcode::Or, kept, op(eir::Opcode::And, placed, mask));
-    emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(outer->variable.reg),
-                                eir::Operand::reg(merged)));
+    assignVariable(*outer, Value{.reg = merged, .type = wide, .vhdlType = nullptr});
     jump(join);
     selectBlock(join);
     return true;
@@ -2699,20 +2712,11 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
 
     // What an `out` or `inout` parameter holds at the end goes back to its actual.
     for (const auto& [parameter, target] : copyBack) {
-        if (target.isVariable) {
-            if (target.whole) {
-                emit(eir::Instruction::make(eir::Opcode::Move,
-                                            eir::Operand::reg(target.variable.reg),
-                                            eir::Operand::reg(parameter.reg)));
-            } else {
-                emit(eir::Instruction::make(
-                    eir::Opcode::SplicePart, eir::Operand::reg(target.variable.reg),
-                    eir::Operand::reg(parameter.reg), eir::Operand::reg(offsetRegister(target))));
-            }
-            continue;
+        if (!target.isVariable) {
+            fail(call, "an out parameter whose actual is a signal");
+            return std::nullopt;
         }
-        fail(call, "an out parameter whose actual is a signal");
-        return std::nullopt;
+        assignVariable(target, parameter);
     }
     for (const auto& [string, actual] : slicesBack) {
         if (!sliceFromScratch(actual, string)) return std::nullopt;
@@ -2959,8 +2963,10 @@ std::optional<BodyTranslator::Value> BodyTranslator::reference(tree_t expression
         return read(alias->second, type);
 
     switch (tree_kind(declaration)) {
+    // A variable that is not one of the body's own is a shared one.
     case T_SIGNAL_DECL:
-    case T_PORT_DECL: {
+    case T_PORT_DECL:
+    case T_VAR_DECL: {
         const std::optional<Place> whole = place(expression);
         if (!whole) return std::nullopt;
         return read(*whole, type);
@@ -3704,12 +3710,21 @@ std::optional<BodyTranslator::Place> BodyTranslator::place(tree_t name) {
         }
         const std::optional<std::uint32_t> object = objectOf(declaration);
         if (!object) break;
+        const bool shared = tree_kind(declaration) == T_VAR_DECL;
         if (const std::optional<Layout> layout = declaredLayout(declaration, folder()))
-            return Place{.objectIndex = *object, .layout = *layout};
+            return Place{.isVariable = shared,
+                         .isShared = shared,
+                         .objectIndex = *object,
+                         .layout = *layout};
         // A signal of a null range designates nothing, as a null slice does.
         const std::optional<Layout> null = declaredNullLayout(declaration, folder());
         if (!null) break;
-        return Place{.objectIndex = *object, .layout = *null, .whole = false, .empty = true};
+        return Place{.isVariable = shared,
+                     .isShared = shared,
+                     .objectIndex = *object,
+                     .layout = *null,
+                     .whole = false,
+                     .empty = true};
     }
 
     case T_RECORD_REF: {
@@ -3808,7 +3823,7 @@ BodyTranslator::Value BodyTranslator::read(const Place& place, type_t vhdlType) 
     Value value{.reg = 0, .type = type, .vhdlType = vhdlType};
     value.layout = place.layout;
 
-    if (place.isVariable) {
+    if (place.isVariable && !place.isShared) {
         if (place.whole) {
             value.reg = place.variable.reg;
             return value;

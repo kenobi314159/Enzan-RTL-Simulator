@@ -421,6 +421,9 @@ record8
 record9
 seqblock1
 seqblock2
+shared1
+shared2
+shared3
 signal1
 signal10
 signal12

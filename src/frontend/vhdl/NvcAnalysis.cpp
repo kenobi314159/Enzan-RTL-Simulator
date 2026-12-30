@@ -127,6 +127,23 @@ MissingLibrary missingLibrary(std::string_view message) {
     return {};
 }
 
+/// The shared variable an NVC error says must have a protected type, as NVC names it, or an empty
+/// string.
+///
+/// VHDL-2000 and later require one (IEEE 1076 section 6.4.2.4), and every simulator still runs
+/// code written before, as commercial ones do with a warning: a memory of two write ports has no
+/// other way to be described that synthesises. NVC reports it and carries on with the variable as
+/// it is, so it is the error alone that would stop the design. Its own `--relaxed` lets a score of
+/// other rules go as well. NVC gives no more than its wording, so the wording is matched, and a
+/// unit test pins it.
+std::string unprotectedVariable(std::string_view message) {
+    constexpr std::string_view Prefix = "shared variable ";
+    constexpr std::string_view Suffix = " must have protected type";
+    if (!message.starts_with(Prefix) || !message.ends_with(Suffix)) return {};
+    return std::string(
+        message.substr(Prefix.size(), message.size() - Prefix.size() - Suffix.size()));
+}
+
 /// One of NVC's hints as Enzan's user should read it, or nothing for one to leave out.
 ///
 /// NVC's hints name the options of its own command line, a word starting with a dash: `-L`,
@@ -219,8 +236,9 @@ bool codeFor(diag_level_t level, DiagCode& code) {
 
 /// NVC's diagnostic consumer: translates one of NVC's diagnostics and hands it to the sink.
 ///
-/// Registering a consumer stops NVC printing the diagnostic itself, and it still counts it, so
-/// error_count() goes on meaning what NVC's analysis loop relies on it meaning.
+/// Registering a consumer stops NVC printing the diagnostic itself, and it still counts it, at the
+/// level the consumer leaves it at, so error_count() goes on meaning what NVC's analysis loop
+/// relies on it meaning.
 void translate(diag_t* nvcDiagnostic, void* context) {
     Translation& translation = *static_cast<Translation*>(context);
 
@@ -237,6 +255,17 @@ void translate(diag_t* nvcDiagnostic, void* context) {
         diagnostic.severity = defaultSeverity(DiagCode::VhdlVital);
         diagnostic.message =
             std::vformat(formatString(DiagCode::VhdlVital), std::make_format_args(vital));
+    }
+
+    if (const std::string variable = unprotectedVariable(diagnostic.message);
+        code == DiagCode::VhdlError && !variable.empty()) {
+        constexpr diag_level_t Warning = DIAG_WARN;
+        diag_level(nvcDiagnostic, &Warning);
+        diagnostic.code = DiagCode::VhdlWarning;
+        diagnostic.severity = defaultSeverity(DiagCode::VhdlWarning);
+        diagnostic.message = std::format(
+            "shared variable {} is not of a protected type, which VHDL-2000 and later require",
+            variable);
     }
 
     const loc_t* const location = diag_get_loc(nvcDiagnostic);

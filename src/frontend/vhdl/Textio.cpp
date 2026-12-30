@@ -249,9 +249,7 @@ bool BodyTranslator::assignWhole(tree_t name, const Value& value) {
     if (!target) return false;
     if (!target->isVariable || !target->whole)
         return fail(name, "a line other than a whole variable");
-    emit(eir::Instruction::make(
-        eir::Opcode::Move, eir::Operand::reg(target->variable.reg),
-        eir::Operand::reg(resize(value, target->variable.type.bitWidth()).reg)));
+    assignVariable(*target, resize(value, target->layout.storage.bitWidth()));
     return true;
 }
 

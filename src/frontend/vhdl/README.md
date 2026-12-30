@@ -70,6 +70,7 @@ them, of one or more dimensions, with static bounds, and of records; ports of un
 types of one dimension, which take their bounds from their actuals; ports, inout ones among them,
 associated with signals, parts of them, expressions and conversion functions, whole or in parts;
 `if` and `for` generate statements and blocks, with generics and ports; constant functions;
+shared variables of architectures and packages, of types that are not protected;
 processes with variables, `if`, `case`, loops, `exit`, `next`, `wait` with a sensitivity, a
 condition, a timeout or any of them together, signal assignments with inertial and transport delay,
 to whole signals, to their parts and to aggregates of them, as variable assignments may be too,

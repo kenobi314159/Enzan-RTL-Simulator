@@ -153,7 +153,9 @@ values, and NVC's evaluator is not built.
 - **Threads.** `thread_init` is required, and analysis starts no thread.
 - **Diagnostics.** `diag_set_consumer` receives every error, warning and note as a `diag_t`, with
   its level, text, location and hints through `diag_get_text`, `diag_get_loc`, `diag_hints` and
-  `diag_get_hint`, which is what translating them into Enzan's ENZ2000–2999 needs.
+  `diag_get_hint`, which is what translating them into Enzan's ENZ2000–2999 needs. It counts an error
+  after the consumer returns, at the level `diag_level` then has, so a consumer can lower one, as
+  Enzan does for a shared variable of a type that is not protected.
 - **Fatal errors end the process.** `fatal`, `fatal_at`, `fatal_errno` and `fatal_trace` detach the
   consumer, print to standard error and call `exit(1)`, which is Enzan's status for a wrong command
   line. Not all of them are NVC's internal errors: a design whose `library` clause names a library

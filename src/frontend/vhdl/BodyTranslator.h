@@ -71,9 +71,10 @@ public:
     DefinitionScope& operator=(DefinitionScope&&) = delete;
     virtual ~DefinitionScope() = default;
 
-    /// The EIR object holding `declaration`, a signal or a port of this architecture's entity, or
-    /// nothing when it has none.
-    [[nodiscard]] virtual std::optional<std::uint32_t> objectFor(tree_t declaration) const = 0;
+    /// The EIR object holding `declaration`, a signal, a port of this architecture's entity or a
+    /// shared variable, or nothing when it has none. A shared variable of a package, which is one
+    /// variable however many units use it, gets its object the first time it is asked for.
+    [[nodiscard]] virtual std::optional<std::uint32_t> objectFor(tree_t declaration) = 0;
 
     /// Static evaluation, with this instance's generics bound.
     [[nodiscard]] virtual const Folder& folder() const = 0;
@@ -259,8 +260,11 @@ private:
     /// What a name designates: a signal, a port or a variable, or a part of one, an element or a
     /// slice, through indices that may be known only at run time.
     struct Place {
-        /// A variable's register, or else a signal or a port.
+        /// A variable, or else a signal or a port. A variable is in the register `variable` holds,
+        /// but a shared one, like a signal, is the object `objectIndex`: what one process assigns
+        /// it, every other reads at once.
         bool isVariable = false;
+        bool isShared = false;
         Value variable;
         std::uint32_t objectIndex = 0;
 

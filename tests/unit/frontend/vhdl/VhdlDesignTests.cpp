@@ -379,6 +379,82 @@ end architecture;
     EXPECT_EQ(reported, std::vector<std::string>({":tb(test):cg:", ":tb:ig:"}));
 }
 
+TEST_F(VhdlDesignTest, ASharedVariableIsAnObjectNothingDrives) {
+    // An architecture's is an object of its definition; a package's is the package's, which
+    // whatever uses it refers to by its path from the root.
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+
+package p is
+  shared variable count : natural := 3;
+end package;
+
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity tb is end entity;
+
+architecture test of tb is
+  shared variable level : std_logic := '1';
+begin
+  process
+  begin
+    level := '0';
+    work.p.count := work.p.count + 1;
+    wait;
+  end process;
+  process
+  begin
+    level := 'Z';
+    wait;
+  end process;
+end architecture;
+)",
+                                                                 "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+
+    const ModuleDefinition* top = design->findModule("tb");
+    ASSERT_NE(top, nullptr);
+    ASSERT_EQ(top->objects.size(), 2U);
+    EXPECT_EQ(top->objects[0].name, "level");
+    EXPECT_TRUE(top->objects[0].subroutineStatic);
+    EXPECT_FALSE(top->objects[0].resolution.resolved());
+    EXPECT_EQ(top->objects[1].hierarchicalPath, "/work.p/count");
+    EXPECT_TRUE(top->objects[1].subroutineStatic);
+
+    const ModuleDefinition* package = design->findModule("work.p::");
+    ASSERT_NE(package, nullptr);
+    ASSERT_EQ(package->objects.size(), 1U);
+    EXPECT_EQ(package->objects[0].name, "count");
+    ASSERT_TRUE(package->objects[0].initialValue.has_value());
+    EXPECT_EQ(package->objects[0].initialValue->ref().toUInt64(), 3U);
+}
+
+TEST_F(VhdlDesignTest, ASharedVariableOfAProtectedTypeIsRefused) {
+    EXPECT_EQ(translate(R"(
+entity tb is end entity;
+
+architecture test of tb is
+  type counter_t is protected
+    procedure add;
+  end protected;
+  type counter_t is protected body
+    variable count : natural := 0;
+    procedure add is
+    begin
+      count := count + 1;
+    end procedure;
+  end protected body;
+  shared variable counter : counter_t;
+begin
+end architecture;
+)"),
+              nullptr);
+    const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
+    ASSERT_NE(refused, nullptr) << transcript();
+}
+
 TEST_F(VhdlDesignTest, APathNameIsRefusedWhereItIsNotShown) {
     // Only a message or a write shows one; elsewhere it would be a string of each instance's
     // length, which one translation cannot hold.

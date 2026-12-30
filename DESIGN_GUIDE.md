@@ -752,6 +752,14 @@ What a VHDL design becomes in EIR, in outline:
 
 - **A process** loops for ever, its variables registers. It is a **driver** of each signal it
   assigns (3.7), so two processes assigning one unresolved signal are refused.
+- **A shared variable is an object**, written by a store and not by a driver, so any process may
+  assign it and what one assigns another reads at once. Nothing is sensitive to it. A package's is
+  an object of the package's definition, as a SystemVerilog package's variable is (5.1), whose
+  instance is `/<library>.<package>`, two libraries being free to have a package of one name.
+  **One that is not of a protected type is accepted with a warning**, though VHDL-2000 and later
+  refuse it: it is how a memory of two write ports is written, and commercial tools take it. It is
+  the one rule of NVC's `--relaxed` that is relaxed, by lowering that error to a warning as NVC
+  reports it.
 - **Arrays and records are flat** (4.3), and an index known only at run time is checked against the
   bounds, as VHDL's index check is.
 - **A function is a subprogram translated once per shape** it is called with (4.1); a procedure, a

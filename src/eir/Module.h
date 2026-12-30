@@ -322,6 +322,8 @@ struct Object {
     /// whichever process makes the call. A call inlined into a continuous assignment is no
     /// continuous driver of it, and an inferred sensitivity list does not watch it: what a
     /// call writes there is the call's own business, not a change the caller depends on.
+    ///
+    /// True of a VHDL shared variable too, which any process assigns and none drives.
     bool subroutineStatic = false;
 
     /// When not empty, the object is a hierarchical reference: a name here for an object of

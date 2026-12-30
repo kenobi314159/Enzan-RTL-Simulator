@@ -262,6 +262,14 @@ enzan_add_vhdl_golden_test(aliases)
 # Deferred constants, given their values by their package's body.
 enzan_add_vhdl_golden_test(deferred)
 
+# Shared variables that are not of a protected type, of architectures, generate statements, blocks
+# and packages. GHDL refuses them as VHDL-2008 does unless told to be relaxed.
+enzan_add_vhdl_golden_test(shared_variables)
+if(ENZAN_VHDL_REFERENCE_SIMULATOR)
+  set_tests_properties(golden.vhdl.shared_variables.differential PROPERTIES ENVIRONMENT
+                                                                            "GHDL_FLAGS=-frelaxed")
+endif()
+
 # Generics of record types, and their fields folded.
 enzan_add_vhdl_golden_test(record_generics)
 

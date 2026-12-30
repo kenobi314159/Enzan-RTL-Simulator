@@ -7,7 +7,9 @@
 # Usage: run-ghdl-differential.sh <enzan> <ghdl> <compare-ghdl.py> <source.vhd> <top>
 #                                 [<NAME=VALUE>...]
 #
-# Each NAME=VALUE sets a generic of the top, with -G for Enzan and -g for GHDL.
+# Each NAME=VALUE sets a generic of the top, with -G for Enzan and -g for GHDL. GHDL_FLAGS in the
+# environment holds more options for GHDL, separated by spaces: -frelaxed for a design it refuses
+# without.
 
 set -euo pipefail
 
@@ -23,6 +25,7 @@ readonly compare="$3"
 readonly source_file="$4"
 readonly top="$5"
 shift 5
+read -ra ghdl_flags <<<"--std=08 ${GHDL_FLAGS:-}"
 enzan_generics=()
 ghdl_generics=()
 for generic in "$@"; do
@@ -43,7 +46,7 @@ trap 'rm -rf "$workdir"' EXIT
 
 (
     cd "$workdir"
-    "$ghdl" -a --std=08 "$source_file" && "$ghdl" -e --std=08 "$top"
+    "$ghdl" -a "${ghdl_flags[@]}" "$source_file" && "$ghdl" -e "${ghdl_flags[@]}" "$top"
 ) >"$workdir/ghdl-build.txt" 2>&1 || {
     printf 'GHDL could not analyse or elaborate the design:\n' >&2
     cat "$workdir/ghdl-build.txt" >&2
@@ -51,7 +54,7 @@ trap 'rm -rf "$workdir"' EXIT
 }
 (
     cd "$workdir"
-    "$ghdl" -r --std=08 "$top" ${ghdl_generics[@]+"${ghdl_generics[@]}"} --vcd=ghdl.vcd
+    "$ghdl" -r "${ghdl_flags[@]}" "$top" ${ghdl_generics[@]+"${ghdl_generics[@]}"} --vcd=ghdl.vcd
 ) >"$workdir/ghdl.out" 2>&1 || true
 
 "$compare" --enzan-vcd "$workdir/enzan.vcd" --ghdl-vcd "$workdir/ghdl.vcd" \

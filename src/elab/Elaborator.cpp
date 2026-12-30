@@ -90,8 +90,13 @@ public:
                 createInstance("/" + topName, topName, topIndices[index], Instance::NoParent);
             if (!expand(topInstance)) return nullptr;
         }
-        if (!instantiatePackages()) return nullptr;
-        if (!instantiateCalledDefinitions()) return nullptr;
+        // A package's own subprograms may refer to another package's variables, or call into it, so
+        // the two go on until neither adds an instance.
+        for (std::size_t instances = 0; instances != result->instanceList.size();) {
+            instances = result->instanceList.size();
+            if (!instantiatePackages()) return nullptr;
+            if (!instantiateCalledDefinitions()) return nullptr;
+        }
         if (!bindHierarchicalReferences()) return nullptr;
 
         collectProcesses();
@@ -422,7 +427,8 @@ private:
     /// Binds every hierarchical reference to the slot of the object it names.
     /// Gives each package whose variables something refers to its one instance, at the root
     /// beside the top level, as `/<package>` (eir::ModuleDefinition::isPackage). A reference to
-    /// a package variable is the absolute path `/<package>/<variable>`.
+    /// a package variable is the absolute path `/<package>/<variable>`, a VHDL package's name
+    /// there being `<library>.<package>`.
     bool instantiatePackages() {
         std::vector<std::string> packages;
         for (const Instance& instance : result->instanceList) {
@@ -437,7 +443,7 @@ private:
         return std::ranges::all_of(packages, [this](const std::string& name) {
             // A package that is missing leaves its references unresolved, which says so.
             const std::optional<std::uint32_t> definition = design.findModuleIndex(name + "::");
-            if (!definition.has_value()) return true;
+            if (!definition.has_value() || rootInstanceOf(*definition)) return true;
             if (std::ranges::find(result->topNames, name) != result->topNames.end()) {
                 diagnostics.report(DiagCode::PackageNamedAsTop, design.module(*definition).location,
                                    name, name);
@@ -495,11 +501,14 @@ private:
         return true;
     }
 
-    /// Creates the one instance of `definitionIndex` at the root, named as a package's is.
+    /// Creates the one instance of `definitionIndex` at the root, named as a reference to a
+    /// package's variable names it: a VHDL package with its library, which another may have a
+    /// package of the same name.
     bool instantiateAtRoot(std::uint32_t definitionIndex) {
         const eir::ModuleDefinition& definition = design.module(definitionIndex);
-        const std::string name =
-            definition.sourceName.empty() ? definition.name : definition.sourceName;
+        std::string name = definition.sourceName.empty() ? definition.name : definition.sourceName;
+        if (definition.isPackage && definition.language == eir::Language::Vhdl)
+            name = definition.library + '.' + name;
         if (std::ranges::find(result->topNames, name) != result->topNames.end()) {
             diagnostics.report(DiagCode::PackageNamedAsTop, definition.location, name, name);
             return false;
