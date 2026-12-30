@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
@@ -224,6 +225,135 @@ TEST_F(Vhpi, AStringReturnedStaysValidWhenAnotherIsAskedFor) {
     EXPECT_EQ(std::string(kind), "vhpiRootInstK");
     EXPECT_EQ(std::string(full), ":TB:STATE");
     EXPECT_EQ(again, name) << "the same handle's name is the same string";
+}
+
+/// Counts the callbacks that reach it, in `user_data`.
+void countCallback(const vhpiCbDataT* data) {
+    ++*static_cast<int*>(data->user_data);
+}
+
+vhpiHandleT registerCounter(int reason, int& count, vhpiHandleT object = nullptr,
+                            std::uint32_t delay = 0, std::int32_t flags = vhpiReturnCb) {
+    vhpiTimeT time{.high = 0, .low = delay};
+    vhpiCbDataT data{};
+    data.reason = reason;
+    data.cb_rtn = countCallback;
+    data.obj = object;
+    data.time = &time;
+    data.user_data = &count;
+    return vhpi_register_cb(&data, flags);
+}
+
+TEST_F(Vhpi, ADisabledCallbackStaysRegisteredAndFiresOnceEnabled) {
+    // cocotb 1.x disables the callback of an edge nothing waits for, and enables it when something
+    // next does.
+    vhpiHandleT state = vhpi_handle_by_name("tb.state", nullptr);
+    ASSERT_NE(state, nullptr) << lastError();
+    int changes = 0;
+    vhpiHandleT callback = registerCounter(vhpiCbValueChange, changes, state);
+    ASSERT_NE(callback, nullptr) << lastError();
+    EXPECT_EQ(vhpi_get(vhpiStateP, callback), vhpiEnable);
+
+    ASSERT_EQ(putEnumeration(state, 1), 0) << lastError();
+    simulation.run(1);
+    EXPECT_EQ(changes, 1);
+
+    ASSERT_EQ(vhpi_disable_cb(callback), 0) << lastError();
+    EXPECT_EQ(vhpi_get(vhpiStateP, callback), vhpiDisable);
+    ASSERT_EQ(putEnumeration(state, 2), 0) << lastError();
+    simulation.run(2);
+    EXPECT_EQ(changes, 1) << "disabled, so the change passed it by";
+
+    ASSERT_EQ(vhpi_enable_cb(callback), 0) << lastError();
+    EXPECT_EQ(vhpi_get(vhpiStateP, callback), vhpiEnable);
+    simulation.run(3);
+    EXPECT_EQ(changes, 1) << "the change it missed is not delivered late";
+    ASSERT_EQ(putEnumeration(state, 0), 0) << lastError();
+    simulation.run(4);
+    EXPECT_EQ(changes, 2);
+}
+
+TEST_F(Vhpi, ADisabledRepetitiveCallbackKeepsItsPlace) {
+    int steps = 0;
+    int timers = 0;
+    vhpiHandleT callback = registerCounter(vhpiCbRepNextTimeStep, steps);
+    ASSERT_NE(callback, nullptr) << lastError();
+    for (const std::uint32_t delay : {5U, 10U, 15U})
+        registerCounter(vhpiCbAfterDelay, timers, nullptr, delay);
+
+    simulation.run(5);
+    const int before = steps;
+    EXPECT_GT(before, 0);
+    ASSERT_EQ(vhpi_disable_cb(callback), 0) << lastError();
+    simulation.run(10);
+    EXPECT_EQ(timers, 2);
+    EXPECT_EQ(steps, before);
+    ASSERT_EQ(vhpi_enable_cb(callback), 0) << lastError();
+    simulation.run(15);
+    EXPECT_GT(steps, before);
+}
+
+TEST_F(Vhpi, ARepetitiveCallbackFiresAtEveryLastKnownDeltaOfAStep) {
+    // What the first firing writes moves the design on, so the same step has a last delta cycle
+    // again. cocotb 1.x keeps one callback for all its writes, and a write made late in the step
+    // would otherwise wait for the next.
+    struct Record {
+        vhpiHandleT state = nullptr;
+        int fired = 0;
+        int timers = 0;
+    } record;
+
+    record.state = vhpi_handle_by_name("tb.state", nullptr);
+    ASSERT_NE(record.state, nullptr) << lastError();
+    registerCounter(vhpiCbAfterDelay, record.timers, nullptr, 5);
+    simulation.run(1);
+
+    vhpiCbDataT data{};
+    data.reason = vhpiCbRepLastKnownDeltaCycle;
+    data.cb_rtn = [](const vhpiCbDataT* fired) {
+        auto& self = *static_cast<Record*>(fired->user_data);
+        if (++self.fired == 1) putEnumeration(self.state, 1);
+    };
+    data.user_data = &record;
+    ASSERT_NE(vhpi_register_cb(&data, vhpiReturnCb), nullptr) << lastError();
+    simulation.run(4);
+    EXPECT_EQ(record.fired, 2) << "again after its own write, and not after that";
+    vhpiValueT value{.format = vhpiEnumVal, .bufSize = 0, .numElems = 0, .unit = {}, .value = {}};
+    ASSERT_EQ(vhpi_get_value(record.state, &value), 0) << lastError();
+    EXPECT_EQ(value.value.enumv, 1U);
+    EXPECT_EQ(value.numElems, 1) << "a scalar is one element";
+    simulation.run(5);
+    EXPECT_EQ(record.timers, 1);
+    EXPECT_EQ(record.fired, 3) << "once in a step where nothing changes";
+}
+
+TEST_F(Vhpi, ADisabledTimerIsSpentWhenItsTimePasses) {
+    int early = 0;
+    int late = 0;
+    vhpiHandleT spent =
+        registerCounter(vhpiCbAfterDelay, early, nullptr, 5, vhpiReturnCb | vhpiDisableCb);
+    vhpiHandleT resumed = registerCounter(vhpiCbAfterDelay, late, nullptr, 10);
+    ASSERT_NE(spent, nullptr) << lastError();
+    ASSERT_NE(resumed, nullptr) << lastError();
+    EXPECT_EQ(vhpi_get(vhpiStateP, spent), vhpiDisable) << "registered disabled";
+
+    ASSERT_EQ(vhpi_disable_cb(resumed), 0) << lastError();
+    simulation.run(7);
+    EXPECT_EQ(vhpi_enable_cb(spent), -1) << "its one occurrence is over";
+    ASSERT_EQ(vhpi_enable_cb(resumed), 0) << lastError();
+    simulation.run(20);
+    EXPECT_EQ(early, 0);
+    EXPECT_EQ(late, 1);
+}
+
+TEST_F(Vhpi, OnlyACallbackIsEnabledOrDisabled) {
+    vhpiHandleT state = vhpi_handle_by_name("tb.state", nullptr);
+    ASSERT_NE(state, nullptr) << lastError();
+    EXPECT_EQ(vhpi_get(vhpiStateP, state), vhpiUndefined);
+    EXPECT_EQ(vhpi_disable_cb(state), -1);
+    EXPECT_EQ(lastError(), "vhpi_disable_cb: the handle is not a callback");
+    EXPECT_EQ(vhpi_enable_cb(state), -1);
+    EXPECT_EQ(lastError(), "vhpi_enable_cb: the handle is not a callback");
 }
 
 } // namespace

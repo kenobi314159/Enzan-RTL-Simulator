@@ -1244,6 +1244,12 @@ reads to decide what a handle is before it reads a value.
   built only with the VHDL frontend.
 - **A declared object's case name** is read from its declaration, since NVC's analysis keeps no
   case; a region's name is in upper case, since EIR keeps no position of a block's label.
+- **A callback can be disabled and enabled**, which cocotb 1.9 does where 2.1 removes and registers
+  again. A disabled callback keeps its place, and an occurrence that passes meanwhile is not
+  delivered later; a one-shot callback whose occurrence passes is spent.
+- **`vhpiCbRepLastKnownDeltaCycle` fires whenever the step settles**, again if the design has moved on
+  since it last did. cocotb 1.9 makes all its writes from one such callback, and a write made after
+  an edge would otherwise land a time step late.
 
 **Each interface shows its own language.** VPI finds no VHDL object by name, and returns a VHDL
 instance it meets in an iteration as a named `vpiUnknown`; VHPI shows a SystemVerilog region as one

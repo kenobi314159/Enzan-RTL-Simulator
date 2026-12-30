@@ -733,6 +733,12 @@ vhpiIntT PliContext::vhpiGet(vhpiIntPropertyT property, vhpiHandleT object) {
     case vhpiStaticnessP:
         if (found->vhpiClass == vhpiGenericDeclK) return vhpiGloballyStatic;
         return found->vhpiClass == vhpiConstDeclK ? vhpiLocallyStatic : vhpiDynamic;
+    case vhpiStateP:
+        // Never `vhpiMature`: a callback that has fired for the last time is freed, and its
+        // handle with it.
+        if (const auto* callback = dynamic_cast<const Callback*>(found))
+            return callback->disabled ? vhpiDisable : vhpiEnable;
+        return vhpiUndefined;
     case vhpiArgcP: return static_cast<vhpiIntT>(arguments.size());
     default: return vhpiUndefined;
     }
@@ -889,6 +895,8 @@ int PliContext::vhpiFormat(const Object& object, const eir::BitVector& bits, vhp
         return static_cast<int>(bytes);
     };
 
+    // Undefined for a scalar by the standard, but what cocotb 1.9 takes the length of one from.
+    value.numElems = 1;
     switch (value.format) {
     case vhpiEnumVal:
     case vhpiLogicVal: value.value.enumv = static_cast<vhpiEnumT>(element(0)); return 0;
@@ -1139,6 +1147,7 @@ vhpiHandleT PliContext::vhpiRegisterCallback(vhpiCbDataT* data, std::int32_t fla
     callback->vhpiData = *data;
     callback->vhpiData.time = nullptr;
     callback->vhpiData.value = nullptr;
+    callback->disabled = (flags & vhpiDisableCb) != 0;
     if (data->value != nullptr) callback->vhpiValueFormat = data->value->format;
     const runtime::SimTime now = kernel != nullptr ? kernel->time() : 0;
     Callback* raw = callback.get();
@@ -1175,7 +1184,8 @@ vhpiHandleT PliContext::vhpiRegisterCallback(vhpiCbDataT* data, std::int32_t fla
     }
     // The last delta cycle of a time step is VPI's read-write synchronisation, the end of the
     // step its read-only one, and the next step its next simulation time; the repetitive
-    // kinds fire at each occurrence until removed.
+    // kinds fire at each occurrence until removed. A time step has a last known delta cycle
+    // again whenever the design moves on after one, which `valueChanged` sees.
     case vhpiCbRepLastKnownDeltaCycle:
     case vhpiCbLastKnownDeltaCycle:
         callback->repeats = data->reason == vhpiCbRepLastKnownDeltaCycle;
@@ -1204,6 +1214,11 @@ vhpiHandleT PliContext::vhpiRegisterCallback(vhpiCbDataT* data, std::int32_t fla
 }
 
 void PliContext::vhpiFire(Callback& callback) {
+    // Here rather than where callbacks are chosen, so that a disabled one-shot callback whose
+    // occurrence passes is spent as if it had fired, and a disabled watcher of a window still
+    // follows its value and does not fire for an old change once enabled.
+    if (callback.disabled) return;
+
     vhpiCbDataT data = callback.vhpiData;
     vhpiTimeT time{};
     vhpiGetTime(&time, nullptr);
@@ -1241,6 +1256,20 @@ int PliContext::vhpiRemoveCallback(vhpiHandleT handle) {
     }
     retire(*callback);
     if (dispatchDepth == 0) sweepNow();
+    return 0;
+}
+
+int PliContext::vhpiEnableCallback(vhpiHandleT handle, bool enable) {
+    clearError();
+    const char* routine = enable ? "vhpi_enable_cb" : "vhpi_disable_cb";
+    Object* found = vhpiResolve(handle, routine);
+    auto* callback = dynamic_cast<Callback*>(found);
+    if (callback == nullptr) {
+        if (found != nullptr)
+            fail(vpiError, std::format("{}: the handle is not a callback", routine));
+        return -1;
+    }
+    callback->disabled = !enable;
     return 0;
 }
 

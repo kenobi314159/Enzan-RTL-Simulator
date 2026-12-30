@@ -160,6 +160,7 @@ public:
     void vhpiGetTime(vhpiTimeT* time, long* cycles);
     vhpiHandleT vhpiRegisterCallback(vhpiCbDataT* data, std::int32_t flags);
     int vhpiRemoveCallback(vhpiHandleT handle);
+    int vhpiEnableCallback(vhpiHandleT handle, bool enable);
     int vhpiReleaseHandle(vhpiHandleT handle);
     int vhpiCompareHandles(vhpiHandleT first, vhpiHandleT second);
     int vhpiCheckError(vhpiErrorInfoT* info);
@@ -221,6 +222,9 @@ private:
     /// Marks a callback as finished with and takes it out of the application's reach. It is
     /// freed by the next sweep, once no dispatch can still be holding it.
     void retire(Callback& callback);
+
+    /// Makes the deferred read-write callbacks due in the step now running.
+    void resumeReadWrite();
 
     /// Fires every callback in `pending` once and empties it. A repetitive VHPI callback goes
     /// to `rearm`, for its next occurrence, rather than being retired.
@@ -301,7 +305,8 @@ private:
     std::vector<Callback*> startCallbacks;
     std::vector<Callback*> endCallbacks;
 
-    /// Registered during read-only, to run once time has moved (DESIGN_GUIDE.md section 9.3).
+    /// Registered during read-only, to run once time has moved (DESIGN_GUIDE.md section 9.3), and
+    /// VHPI's repetitive ones that have run in this step, which run again if the design moves on.
     std::vector<Callback*> deferredReadWrite;
     std::vector<Callback*> deferredReadOnly;
 

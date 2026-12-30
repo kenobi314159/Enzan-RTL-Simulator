@@ -1525,6 +1525,11 @@ void PliContext::endOfSimulation() {
 // ---------------------------------------------------------------------------
 
 void PliContext::valueChanged(std::uint32_t signalIndex) {
+    // The design has moved on since the read-write callbacks ran, so the step has yet to reach
+    // its last delta cycle, and a repetitive one that has fired is due there again. Before the
+    // read-only phase nothing else is deferred.
+    if (!deferredReadWrite.empty() && phase != Phase::ReadOnly) resumeReadWrite();
+
     if (signalIndex >= valueChangeWatchers.size()) return;
     if (valueChangeWatchers[signalIndex].empty()) return;
 
@@ -1562,8 +1567,7 @@ runtime::SimTime PliContext::nextTimedEvent() const {
 
 void PliContext::timeAdvanced(runtime::SimTime /*time*/) {
     // What was registered during the last slot's read-only phase has waited for this.
-    readWrite.insert(readWrite.end(), deferredReadWrite.begin(), deferredReadWrite.end());
-    deferredReadWrite.clear();
+    resumeReadWrite();
     readOnly.insert(readOnly.end(), deferredReadOnly.begin(), deferredReadOnly.end());
     deferredReadOnly.clear();
 
@@ -1592,6 +1596,11 @@ void PliContext::runTimedEvents(runtime::SimTime time) {
 
     --dispatchDepth;
     if (dispatchDepth == 0) sweepNow();
+}
+
+void PliContext::resumeReadWrite() {
+    readWrite.insert(readWrite.end(), deferredReadWrite.begin(), deferredReadWrite.end());
+    deferredReadWrite.clear();
 }
 
 void PliContext::runReadWrite() {
