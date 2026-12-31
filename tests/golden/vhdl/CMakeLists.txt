@@ -270,6 +270,9 @@ if(ENZAN_VHDL_REFERENCE_SIMULATOR)
                                                                             "GHDL_FLAGS=-frelaxed")
 endif()
 
+# Slices whose length only the run knows.
+enzan_add_vhdl_golden_test(moving_slices)
+
 # Signals of packages.
 enzan_add_vhdl_golden_test(package_signals)
 

@@ -404,6 +404,10 @@ private:
     /// Stores `value`, as wide as it, in `target`, a variable or part of one.
     void assignVariable(const Place& target, const Value& value);
 
+    /// Whether a signal assignment is inertial rather than transport, or nothing for one whose
+    /// rejection limit is not handled.
+    std::optional<bool> isInertial(tree_t statement);
+
     /// Drives `value` onto `target`, a whole signal or part of one: in the next delta cycle when
     /// `after` is nothing, else after it, inertially when `rejects`.
     void driveTarget(const Place& target, const Value& value, const std::optional<Value>& after,
@@ -428,20 +432,69 @@ private:
     bool loopJump(tree_t statement, bool isExit);
     bool waitStatement(tree_t statement);
 
+    // --- slices whose length only the run knows (Slices.cpp) -----------------------------------
+
     /// Where a slice whose bounds are known only at run time lies in an array laid out as
-    /// `layout`: the offset of its lowest bit, and how many bits it holds, which is not positive
-    /// for a null slice. Both are 64-bit signed registers.
+    /// `layout`: the offset of its lowest bit, and how many bits it holds, 0 for a null slice.
+    /// Both are 64-bit signed registers.
     struct MovingSlice {
         Value lowBit;
         Value bits;
     };
 
+    /// The slice `range` of an array laid out as `layout`, its bounds checked against the array's
+    /// unless it is null.
     std::optional<MovingSlice> movingSlice(tree_t range, const Layout& layout);
+
+    /// An array value whose length only the run knows: its elements from bit 0 up in a register,
+    /// the right one lowest and nothing above them, and how many bits they are.
+    struct MovingValue {
+        Value aligned;
+        Value bits;
+    };
+
+    /// True when `name` is a slice of moving bounds whose length does not fold, or is none.
+    [[nodiscard]] bool isMovingSlice(tree_t name) const;
+
+    /// True when the length of `expression` is such a slice's, being one or made from one by
+    /// concatenation, qualification or conversion.
+    [[nodiscard]] bool hasMovingLength(tree_t expression) const;
+
+    /// The value of `expression`, in a register of `width` bits. Its length may exceed them, and
+    /// only its lowest elements are then there. `element` is the layout of a single element, when
+    /// it is one, that a concatenation joins to an array.
+    std::optional<MovingValue> movingValue(tree_t expression, std::uint32_t width,
+                                           const Layout* element = nullptr);
+
+    /// What an assignment to a slice of `layout` is given: `movingValue`, or an aggregate of
+    /// `others` alone, as many as the slice has.
+    std::optional<MovingValue> movingSource(tree_t valueTree, const Layout& layout,
+                                            const MovingSlice& target);
+
+    /// Reports at run time a value of another length than the slice it is assigned to.
+    void checkMovingLength(tree_t where, const MovingValue& value, const MovingSlice& target);
+
+    /// `count` ones from bit 0 up, in a register of type `wide`.
+    Value lowOnes(const Value& count, eir::Type wide);
+
+    /// Emits a binary operation on registers, whose result is of type `type`.
+    Value binary(eir::Opcode opcode, const Value& left, const Value& right, eir::Type type);
 
     /// A variable assignment to a slice whose bounds are known only at run time, as numeric_std's
     /// shifts by a count have, `r(l downto n) := a(l - n downto 0)`: its value shifted into place
     /// and merged under a mask of the slice's bits.
     bool movingSliceAssignment(tree_t statement);
+
+    /// A signal assignment to a slice whose length is known only at run time, which drives the
+    /// slice's elements one after another and leaves the driver's others as they are.
+    bool movingSignalAssignment(tree_t statement);
+
+    /// `or value(n downto 0)` and the other reductions of a value whose length only the run knows:
+    /// that of a value of a fixed length, with elements that change nothing above.
+    std::optional<Value> movingReduction(tree_t call, tree_t operand);
+
+    /// True when `call` is such a reduction.
+    [[nodiscard]] bool isMovingReduction(tree_t call) const;
 
     // --- strings of run-time length, held in the kernel's scratch (Strings.cpp) -----------------
 
@@ -905,6 +958,9 @@ private:
     /// which may assign the index, and every block, which may be reached without this one.
     std::map<std::tuple<std::uint32_t, std::int64_t, std::int64_t, bool, std::uint32_t>, Offset>
         elementOffsets;
+
+    /// Values computed already for expressions about to be translated, which stand for them.
+    std::map<tree_t, Value> standingFor;
 
     std::vector<Loop> loops;
 };

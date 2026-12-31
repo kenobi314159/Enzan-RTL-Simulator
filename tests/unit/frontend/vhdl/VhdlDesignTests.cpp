@@ -4166,11 +4166,11 @@ end architecture;
     EXPECT_EQ(simulation.messages().front(), "index 8 is outside the bounds 7 downto 0");
 }
 
-TEST_F(VhdlDesignTest, ASliceOfASignalWhoseLengthMovesIsRefused) {
-    // Its bits would be a part of a width only the run knows, which a part of a signal is not.
-    // A product of two values that move is not taken for a length that stays, whatever values
-    // the two bounds happen to agree at.
-    for (const char* bounds : {"x downto 0", "x * x + 2 downto x"}) {
+TEST_F(VhdlDesignTest, ASliceOfASignalWhoseLengthMovesDrivesTheWholeSignal) {
+    // Which elements it assigns only the run knows, so the process drives every one. A product of
+    // two values that move is not taken for a length that stays, whatever values the two bounds
+    // happen to agree at.
+    for (const char* bounds : {"x downto 0", "x * x + 2 downto x", "x - 1 downto x"}) {
         consumer.received.clear();
         const std::unique_ptr<enzan::eir::Design> design = translate(std::format(R"(
 entity tb is
@@ -4189,11 +4189,13 @@ end architecture;
 )",
                                                                                  bounds),
                                                                      "tb");
-        EXPECT_EQ(design, nullptr) << bounds;
-        const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
-        ASSERT_NE(refused, nullptr) << bounds << transcript();
-        EXPECT_NE(refused->message.find("whose length is not either"), std::string::npos)
-            << refused->message;
+        ASSERT_NE(design, nullptr) << bounds << transcript();
+        const ModuleDefinition* top = design->findModule("tb");
+        ASSERT_NE(top, nullptr) << bounds;
+        const enzan::eir::Process& process = top->processes.front();
+        ASSERT_EQ(process.writeSet.size(), 1U) << bounds;
+        EXPECT_EQ(process.writeSet.front().lowBit, 0U) << bounds;
+        EXPECT_EQ(process.writeSet.front().width, top->objects.front().type.bitWidth()) << bounds;
     }
 }
 
