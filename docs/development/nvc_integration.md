@@ -74,14 +74,16 @@ Enzan, vendors the same file under the same names. It also generates C++ copies 
 for the adapter: NVC's are C that C++ rejects in three places, parameters named `new` and
 `class` and C11's `_Static_assert`, and the copies change only those.
 
-Two sources are compiled from such copies as well, `sem.c` and `bounds.c`, to accept with a warning
+Three sources are compiled from such copies as well. `sem.c` and `bounds.c` are, to accept with a warning
 a choice of a case statement or of an array aggregate that is globally but not locally static, as
 commercial simulators do. NVC has no option for it: `--relaxed` leaves both checks alone. Lowering
 the error in the diagnostic consumer, as Enzan does with others, would not do, since `sem.c` leaves
 a statement at its first error and would skip the checks after it. The statements replaced are
 written out in `third_party/nvc-analysis/CMakeLists.txt`, and a pin that no longer holds one stops
 the configuration. `bounds.c` then has to leave out a choice it cannot fold, which it would
-otherwise end the analysis on.
+otherwise end the analysis on. `simp.c` is a third, for a generic mapped slice by slice,
+`G(7 downto 4) => X"5"`, which NVC stops at where it gathers the parts into one aggregate: the
+replacement gathers a slice as it does an element.
 
 ## The files
 

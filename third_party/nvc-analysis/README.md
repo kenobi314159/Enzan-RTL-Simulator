@@ -20,8 +20,9 @@ was measured is in `docs/development/nvc_integration.md`.
   configuration through `config.h`, the evaluator by supplying the two functions NVC's
   simplifier calls, and the FastLZ that GTKWave's FST library also vendors by renaming NVC's copy
   where it is compiled.
-- **`sem.c` and `bounds.c` are compiled from copies** made at configure time with the statements
-  that refuse, or stop at, a choice only elaboration knows replaced (`enzan_nvc_relax`). A pin that
+- **`sem.c`, `bounds.c` and `simp.c` are compiled from copies** made at configure time with the
+  statements that refuse, or stop at, a choice only elaboration knows or a generic mapped slice by
+  slice replaced (`enzan_nvc_relax`). A pin that
   no longer holds one of them stops the configuration: find what the statement became, and write
   its replacement again.
 - **NVC is compiled with its own warning flags**, not Enzan's, as the FST library is.

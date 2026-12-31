@@ -293,6 +293,10 @@ endif()
 # Choices only elaboration knows and a file in a pure function, which the standard refuses.
 enzan_add_vhdl_golden_test(relaxed_rules NO_REFERENCE)
 
+# Generics associated in slices, one running against its index type, and with signals, which the
+# standard refuses; GHDL 4.1 stops at the slices.
+enzan_add_vhdl_golden_test(generic_actuals NO_REFERENCE)
+
 # Slices whose length only the run knows.
 enzan_add_vhdl_golden_test(moving_slices)
 

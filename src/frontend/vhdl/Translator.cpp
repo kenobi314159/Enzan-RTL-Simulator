@@ -1352,10 +1352,86 @@ public:
             tree_t actual = mappedActual(instance, generic, index);
             const bool fromParent = actual != nullptr;
             if (actual == nullptr && tree_has_value(generic)) actual = tree_value(generic);
+            if (fromParent) {
+                warnOfOpposedSlice(generic, actual);
+                if (bindSignalsStart(bound, generic, actual, parent)) continue;
+            }
             if (!bindGeneric(bound, generic, actual, fromParent ? parent : bound))
                 return std::nullopt;
         }
         return bound;
+    }
+
+    /// Binds `generic` to the value `actual`, which an instance maps, has with each signal it reads
+    /// at its initial value, with a warning; false, with nothing bound or reported, when it reads
+    /// none or cannot be folded even so.
+    ///
+    /// No signal has a value to read while a design is elaborated (IEEE 1076 section 14.1), but
+    /// other simulators take the initial one.
+    bool bindSignalsStart(Folder& bound, tree_t generic, tree_t actual, const Folder& parent) {
+        struct Search {
+            Folder scope;
+            tree_t signal = nullptr;
+            bool folded = true;
+        } search{.scope = parent};
+
+        tree_visit_only(
+            actual,
+            [](tree_t reference, void* context) {
+                auto& found = *static_cast<Search*>(context);
+                if (!tree_has_ref(reference)) return;
+                tree_t signal = tree_ref(reference);
+                if (tree_kind(signal) != T_SIGNAL_DECL) return;
+                found.signal = signal;
+                type_t type = tree_type(signal);
+                if (tree_has_value(signal)) {
+                    found.folded = foldGeneric(found.scope, signal, tree_value(signal), found.scope)
+                                   && found.folded;
+                } else if (const std::optional<std::int64_t> left = found.scope.left(type);
+                           left && type_is_scalar(type)) {
+                    found.scope.bind(signal, *left);
+                } else {
+                    const std::optional<Layout> layout = layoutOf(type, found.scope);
+                    std::optional<eir::BitVector> bits =
+                        layout ? defaultBits(type, *layout, found.scope) : std::nullopt;
+                    found.folded = found.folded && bits.has_value();
+                    if (bits) found.scope.bindComposite(signal, std::move(*bits));
+                }
+            },
+            &search, T_REF);
+        if (search.signal == nullptr || !search.folded
+            || !foldGeneric(bound, generic, actual, search.scope))
+            return false;
+        engine.report(DiagCode::VhdlWarning, locate(actual),
+                      std::format("the generic '{}' is given the initial value of the signal '{}', "
+                                  "whose value the standard does not allow to be read during "
+                                  "elaboration",
+                                  simpleName(tree_ident(generic)),
+                                  simpleName(tree_ident(search.signal))));
+        return true;
+    }
+
+    /// Warns when `actual` is what is associated with a slice of `generic`, of an unconstrained
+    /// type, running against its index subtype: `G(3 downto 0) => X"5"` for a `std_logic_vector`.
+    /// The generic has the slice's bounds, as other simulators take it, where the standard gives
+    /// it the index subtype's direction, which the slice then does not have (IEEE 1076 section
+    /// 5.3.2.2).
+    void warnOfOpposedSlice(tree_t generic, tree_t actual) {
+        type_t type = tree_type(generic);
+        if (tree_kind(actual) != T_AGGREGATE || tree_assocs(actual) != 1 || !type_is_array(type)
+            || !type_is_unconstrained(type) || tree_subkind(tree_assoc(actual, 0)) != A_SLICE)
+            return;
+        const std::optional<Folder::Range> index =
+            Folder().rangeOf(type_index(type_base_recur(type), 0));
+        const unsigned direction = tree_subkind(tree_range(tree_assoc(actual, 0), 0));
+        if (!index || (direction != RANGE_TO && direction != RANGE_DOWNTO)
+            || (direction == RANGE_TO) == index->ascending)
+            return;
+        engine.report(
+            DiagCode::VhdlWarning, locate(actual),
+            std::format("the slice of the generic '{}' runs against its index type, which "
+                        "the standard does not allow; the generic has the slice's bounds",
+                        simpleName(tree_ident(generic))));
     }
 
     /// The values of `entity`'s generics where it is bound to `component` by default, the
@@ -1450,7 +1526,6 @@ public:
     /// Binds `generic` to the value of `actual`, folded in `scope`; false, reporting nothing, when
     /// it is not one the adapter can fold.
     static bool foldGeneric(Folder& bound, tree_t generic, tree_t actual, const Folder& scope) {
-        if (tree_class(generic) != C_CONSTANT) return false;
         type_t type = tree_type(generic);
         if (actual != nullptr && type_is_array(type)) {
             // An array generic of an unconstrained type takes its actual's bounds. A null one,
@@ -2214,7 +2289,7 @@ private:
         for (unsigned index = 0; index < tree_generics(entity); ++index) {
             tree_t generic = tree_generic(entity, index);
             type_t type = tree_type(generic);
-            folding = folding && tree_has_value(generic)
+            folding = folding && tree_class(generic) == C_CONSTANT && tree_has_value(generic)
                       && foldGeneric(defaults, generic, tree_value(generic), defaults);
 
             eir::UnitInterface::Parameter parameter{.name = declaredName(generic),

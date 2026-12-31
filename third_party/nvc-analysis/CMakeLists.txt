@@ -107,7 +107,7 @@ list(TRANSFORM _nvc_sources PREPEND "${_nvc}/")
 # NVC has no option for either, and leaves out the rest of a statement's checks once it reports an
 # error, so lowering the error afterwards would let real mistakes through. The two files are
 # therefore compiled from copies made here from the pinned sources, as the C++ headers below are,
-# with these statements replaced. A pin whose text differs stops the configuration.
+# with these statements replaced; a third file is, for a form NVC stops at. A pin whose text differs stops the configuration.
 function(enzan_nvc_relax file)
   file(READ "${_nvc}/src/${file}" _text)
   set(_pairs ${ARGN})
@@ -203,8 +203,40 @@ enzan_nvc_relax(
   _null_piece
   _null_piece_checked)
 
-list(REMOVE_ITEM _nvc_sources "${_nvc}/src/sem.c" "${_nvc}/src/bounds.c")
-list(APPEND _nvc_sources "${_generated}/relaxed/sem.c" "${_generated}/relaxed/bounds.c")
+# A generic associated slice by slice, which NVC's simplification makes one value of and stops at.
+set(_generic_slice
+    [=[
+         default:
+            fatal_at(tree_loc(name), "sorry, this form of generic map is not "
+]=])
+set(_generic_slice_gathered
+    [=[
+         case T_ARRAY_SLICE:
+            if (tree_kind(tree_value(name)) == T_REF) {
+               tree_t a = tree_new(T_ASSOC);
+               tree_set_loc(a, tree_loc(mj));
+               tree_set_subkind(a, A_SLICE);
+               tree_set_value(a, tree_value(mj));
+               tree_add_range(a, tree_range(name, 0));
+
+               if (value == NULL) {
+                  value = tree_new(T_AGGREGATE);
+                  tree_set_loc(value, tree_loc(mj));
+                  tree_set_type(value, tree_type(g));
+               }
+               tree_add_assoc(value, a);
+               break;
+            }
+            // Fall-through
+
+         default:
+            fatal_at(tree_loc(name), "sorry, this form of generic map is not "
+]=])
+enzan_nvc_relax(simp.c _generic_slice _generic_slice_gathered)
+
+list(REMOVE_ITEM _nvc_sources "${_nvc}/src/sem.c" "${_nvc}/src/bounds.c" "${_nvc}/src/simp.c")
+list(APPEND _nvc_sources "${_generated}/relaxed/sem.c" "${_generated}/relaxed/bounds.c"
+     "${_generated}/relaxed/simp.c")
 
 add_library(enzan_nvc STATIC ${_nvc_sources} ${FLEX_enzan_nvc_lexer_OUTPUTS} enzan_nvc_seam.c)
 add_library(enzan::nvc ALIAS enzan_nvc)

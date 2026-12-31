@@ -162,15 +162,9 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
                                                              std::optional<std::int64_t> length,
                                                              const Folder& folder) {
     // A named association names an index, so it needs the bounds of the type the aggregate has;
-    // a positional one counts from the left. A choice that is not locally static is an aggregate's
-    // only one (IEEE 1076 section 9.3.3.3), whose range is the aggregate's: NVC leaves the type
-    // unconstrained then, as in `(ITEMS - 1 downto 0 => PIPE)`.
-    std::optional<Folder::Range> bounds = folder.rangeOf(tree_type(aggregate));
-    if (!bounds && tree_assocs(aggregate) == 1) {
-        tree_t association = tree_assoc(aggregate, 0);
-        if (tree_subkind(association) == A_RANGE || tree_subkind(association) == A_SLICE)
-            bounds = folder.range(tree_range(association, 0));
-    }
+    // a positional one counts from the left. NVC leaves the type unconstrained where a choice is
+    // not locally static, as in `(ITEMS - 1 downto 0 => PIPE)`, and the choices give the bounds.
+    const std::optional<Folder::Range> bounds = folder.boundsOf(aggregate);
     const auto positionOf = [&bounds](std::int64_t index) -> std::optional<std::size_t> {
         if (!bounds) return std::nullopt;
         const std::int64_t offset = bounds->ascending ? index - bounds->left : bounds->left - index;
@@ -236,6 +230,10 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
             if (!pieces || static_cast<std::int64_t>(pieces->size()) != range->length())
                 return std::nullopt;
             if (pieces->empty()) break;
+            // One running against the array, which the standard does not allow, would be placed
+            // the wrong way round.
+            if (bounds && range->length() > 1 && range->ascending != bounds->ascending)
+                return std::nullopt;
             const std::optional<std::size_t> low = positionOf(range->low());
             const std::optional<std::size_t> high = positionOf(range->high());
             if (!low || !high) return std::nullopt;

@@ -299,8 +299,10 @@ std::optional<std::int64_t> Folder::reference(tree_t expression) const {
         return value == nullptr ? std::nullopt : integer(value);
     }
 
-    // A constant function's parameters and variables are bound while it runs.
+    // A constant function's parameters and variables are bound while it runs, and a signal where
+    // its initial value is what is asked for.
     case T_GENERIC_DECL:
+    case T_SIGNAL_DECL:
     case T_PARAM_DECL:
     case T_VAR_DECL: {
         const auto bound = generics.find(declaration);
@@ -760,14 +762,16 @@ std::optional<Folder::Range> Folder::aggregateBounds(tree_t aggregate) const {
     for (unsigned index = 0; index < count; ++index) {
         tree_t association = tree_assoc(aggregate, index);
         std::optional<Range> choice;
-        if (tree_subkind(association) == A_RANGE) {
+        const bool ranged =
+            tree_subkind(association) == A_RANGE || tree_subkind(association) == A_SLICE;
+        if (ranged) {
             choice = range(tree_range(association, 0));
         } else if (tree_subkind(association) == A_NAMED) {
             if (const std::optional<std::int64_t> at = integer(tree_name(association)))
                 choice = Range{.left = *at, .right = *at, .ascending = true};
         }
         if (!choice) return std::nullopt;
-        if (count == 1 && tree_subkind(association) == A_RANGE) return choice;
+        if (count == 1 && ranged) return choice;
         if (choice->length() == 0) continue;
         all = Range{.left = all ? std::min(all->left, choice->low()) : choice->low(),
                     .right = all ? std::max(all->right, choice->high()) : choice->high(),

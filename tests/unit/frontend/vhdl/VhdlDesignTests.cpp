@@ -2850,6 +2850,51 @@ TEST_F(VhdlDesignTest, AValueNoValueOfTheGenericsTypeIsRefused) {
     EXPECT_NE(refused->message.find("'init'"), std::string::npos) << refused->message;
 }
 
+TEST_F(VhdlDesignTest, AGenericMappedToASignalOrAgainstItsIndexTypeIsWarnedOf) {
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity holder is
+  generic (flag : boolean; bits : bit_vector);
+end entity;
+architecture a of holder is begin end architecture;
+entity tb is end entity;
+architecture a of tb is
+  signal start : boolean := true;
+begin
+  u : entity work.holder generic map (flag => start, bits(3 downto 0) => "0011");
+end architecture;
+)",
+                                                                 "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    ASSERT_EQ(consumer.received.size(), 2U) << transcript();
+    EXPECT_EQ(consumer.received[0].code, DiagCode::VhdlWarning);
+    EXPECT_NE(consumer.received[0].message.find("initial value of the signal 'start'"),
+              std::string::npos)
+        << transcript();
+    EXPECT_EQ(consumer.received[1].code, DiagCode::VhdlWarning);
+    EXPECT_NE(consumer.received[1].message.find("the slice of the generic 'bits'"),
+              std::string::npos)
+        << transcript();
+}
+
+TEST_F(VhdlDesignTest, SlicesOfAGenericRunningBothWaysAreRefused) {
+    EXPECT_EQ(translate(R"(
+entity holder is
+  generic (bits : bit_vector);
+end entity;
+architecture a of holder is begin end architecture;
+entity tb is end entity;
+architecture a of tb is
+begin
+  u : entity work.holder generic map (bits(1 downto 0) => "01", bits(2 to 3) => "01");
+end architecture;
+)",
+                        "tb"),
+              nullptr);
+    const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
+    ASSERT_NE(refused, nullptr) << transcript();
+    EXPECT_NE(refused->message.find("'bits'"), std::string::npos) << refused->message;
+}
+
 TEST_F(VhdlDesignTest, ADefaultIsComputedFromTheValuesSystemVerilogSets) {
     // `twice` is 6 for a `width` of 3, and not the 8 it is for the default width: the port tells.
     entityRequests.push_back(
