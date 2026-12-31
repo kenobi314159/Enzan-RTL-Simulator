@@ -480,12 +480,15 @@ std::optional<bool> BodyTranslator::nativeProcedure(tree_t call, tree_t declarat
 
     const std::string_view procedure = istr(tree_ident(declaration));
 
-    // `write(l, value, justified, field)`, of a string, a character or an integer.
-    if (procedure == "WRITE" && actuals->size() == 4) {
+    // `write(l, value, justified, field)`, of a string or a scalar, and of a real with its digits
+    // or a time with its unit besides.
+    if (procedure == "WRITE" && (actuals->size() == 4 || actuals->size() == 5)) {
         tree_t written = (*actuals)[1];
         type_t type = tree_type(written);
         const bool characters = isCharacters(type);
-        if (!characters && !(type_is_integer(type) && isSignedScalar(type)))
+        const bool measured = type_is_real(type) || type_is_physical(type);
+        const bool vector = type_is_array(type) && !characters && type_is_enum(type_elem(type));
+        if (!characters && !type_is_integer(type) && !type_is_enum(type) && !measured && !vector)
             return fail(call, std::string("a write of ") + type_pp(type));
         const std::optional<Value> line = value(0);
         const std::optional<Value> justified = value(2);
@@ -501,7 +504,8 @@ std::optional<bool> BodyTranslator::nativeProcedure(tree_t call, tree_t declarat
         }
         // One whose length only the run knows is shown from the kernel holding it, a slice's
         // copied there for the write.
-        if (runTimeString(written) != nullptr || isRunTimeSlice(written)) {
+        if (runTimeString(written) != nullptr || isRunTimeSlice(written)
+            || isComposedString(written)) {
             std::optional<Value> mark;
             const std::optional<Value> string = scratchActual(written, mark);
             if (!string) return false;
@@ -514,25 +518,37 @@ std::optional<bool> BodyTranslator::nativeProcedure(tree_t call, tree_t declarat
             if (mark) releaseScratch(*mark);
             return assignWhole((*actuals)[0], appended);
         }
-        // A path the kernel makes for the instance, as a message shows it.
-        if (tree_kind(written) == T_ATTR_REF
-            && (tree_subkind(written) == ATTR_PATH_NAME
-                || tree_subkind(written) == ATTR_INSTANCE_NAME)) {
+        // A path the kernel makes for the instance, and the literal of an enumeration, a real or a
+        // time, as a message shows them.
+        const bool path = tree_kind(written) == T_ATTR_REF
+                          && (tree_subkind(written) == ATTR_PATH_NAME
+                              || tree_subkind(written) == ATTR_INSTANCE_NAME);
+        if (path || measured || (type_is_enum(type) && !characters)) {
             std::string format;
             native.kind = eir::SysTaskKind::LineWrite;
             native.arguments = {argument(*line), argument(*justified), argument(*field)};
-            if (!messageParts(written, format, native.arguments)) return false;
+            tree_t detail = actuals->size() == 5 ? (*actuals)[4] : nullptr;
+            const bool made = measured ? measuredImage(written, detail, type_is_physical(type),
+                                                       format, native.arguments)
+                              : path   ? messageParts(written, format, native.arguments)
+                                       : enumerationImage(written, format, native.arguments, false);
+            if (!made) return false;
             native.formatIndex = addString(std::move(format));
             const Value appended = systemFunction(std::move(native), handle);
             releaseMessageScratch();
             return assignWhole((*actuals)[0], appended);
         }
-        const std::optional<Value> shown = value(1);
+        const std::optional<Value> shown =
+            vector ? characterString(written, std_type(nullptr, STD_STRING)) : value(1);
         if (!shown) return false;
         native.kind = eir::SysTaskKind::LineWrite;
-        native.formatIndex = addString(characters ? "%s" : "%0d");
-        native.arguments = {argument(*line), argument(*justified), argument(*field),
-                            argument(*shown)};
+        native.arguments = {argument(*line), argument(*justified), argument(*field)};
+        if (shown->layout.isNull()) {
+            native.formatIndex = addString("");
+        } else {
+            native.formatIndex = addString(characters || vector ? "%s" : "%0d");
+            native.arguments.push_back(argument(*shown));
+        }
         return assignWhole((*actuals)[0], systemFunction(std::move(native), handle));
     }
 

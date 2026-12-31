@@ -2,6 +2,7 @@
 
 #include "frontend/vhdl/BodyTranslator.h"
 
+#include "common/VhdlImage.h"
 #include "eir/BitOps.h"
 
 #include "frontend/vhdl/Types.h"
@@ -1830,16 +1831,16 @@ bool BodyTranslator::emitReport(tree_t where, const Value& severity, tree_t mess
     return true;
 }
 
-std::optional<BodyTranslator::Value> BodyTranslator::characterString(tree_t expression) {
+std::optional<BodyTranslator::Value> BodyTranslator::characterString(tree_t operand,
+                                                                     type_t string) {
     // Each element's literal, the character it is, in a string as long as the vector (IEEE 1076
     // section 5.7): the literals' characters are a table the element's code picks from.
-    tree_t operand = tree_value(tree_param(expression, 0));
     const std::optional<Value> array = this->expression(operand);
     if (!array) return std::nullopt;
     type_t element = array->layout.elementType;
     if (!array->layout.isArray() || !array->layout.inner.empty() || element == nullptr
         || !type_is_enum(element)) {
-        fail(expression, "a to_string of this array");
+        fail(operand, "a to_string of this array");
         return std::nullopt;
     }
     type_t base = type_base_recur(element);
@@ -1848,7 +1849,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::characterString(tree_t expr
     for (unsigned code = 0; code < count; ++code) {
         const std::string_view literal = istr(tree_ident(type_enum_literal(base, code)));
         if (literal.size() != 3 || literal.front() != '\'') {
-            fail(expression, "a to_string of an array whose elements are not characters");
+            fail(operand, "a to_string of an array whose elements are not characters");
             return std::nullopt;
         }
         eir::bitops::assignPartAt(
@@ -1864,23 +1865,19 @@ std::optional<BodyTranslator::Value> BodyTranslator::characterString(tree_t expr
 
     // A null array's is the null string.
     if (layout.isNull()) {
-        const std::optional<Layout> none =
-            nullLayout(Folder::Range{.left = 1, .right = 0, .ascending = true},
-                       type_elem(tree_type(expression)), folder());
-        if (none)
-            return constantArray(eir::BitVector::filled(1, eir::Logic::Zero), *none,
-                                 tree_type(expression));
+        const std::optional<Layout> none = nullLayout(
+            Folder::Range{.left = 1, .right = 0, .ascending = true}, type_elem(string), folder());
+        if (none) return constantArray(eir::BitVector::filled(1, eir::Logic::Zero), *none, string);
     }
-    const std::optional<Layout> string =
-        arrayLayout(Folder::Range{.left = 1, .right = length, .ascending = true},
-                    type_elem(tree_type(expression)), folder());
-    if (!string) {
-        fail(expression, "a to_string of this array");
+    const std::optional<Layout> held = arrayLayout(
+        Folder::Range{.left = 1, .right = length, .ascending = true}, type_elem(string), folder());
+    if (!held) {
+        fail(operand, "a to_string of this array");
         return std::nullopt;
     }
-    const Layout stringLayout = string.value_or(Layout{});
-    Value result = constantArray(eir::BitVector::filled(length * 8, eir::Logic::Zero), stringLayout,
-                                 tree_type(expression));
+    const Layout stringLayout = *held;
+    Value result =
+        constantArray(eir::BitVector::filled(length * 8, eir::Logic::Zero), stringLayout, string);
     const eir::Type byte = eir::Type::bits(8, false, false);
     const eir::Type offsetType = eir::Type::bits(32, false, false);
     for (std::uint32_t position = 0; position < length; ++position) {
@@ -2046,8 +2043,63 @@ bool BodyTranslator::enumerationImage(tree_t operand, std::string& format,
     return true;
 }
 
+std::optional<std::string> BodyTranslator::staticText(tree_t expression) const {
+    type_t type = tree_type(expression);
+    if (!type_is_array(type)) return std::nullopt;
+    const std::optional<Folder::Range> bounds = constantBounds(expression, type, folder());
+    if (!bounds) return std::nullopt;
+    if (bounds->length() == 0) return std::string();
+    const std::optional<Layout> layout = arrayLayout(*bounds, type_elem(type), folder());
+    const std::optional<eir::BitVector> bits =
+        layout ? constantBits(expression, *layout, folder()) : std::nullopt;
+    if (!bits || layout->elementBits != 8) return std::nullopt;
+    std::string text;
+    for (std::uint32_t at = bits->width(); at >= 8; at -= 8) {
+        eir::BitVector one(8);
+        eir::bitops::partSelectAt(one.mutableRef(), bits->ref(), at - 8);
+        text += static_cast<char>(one.ref().toUInt64());
+    }
+    return text;
+}
+
+bool BodyTranslator::measuredImage(tree_t operand, tree_t detail, bool isTime, std::string& format,
+                                   std::vector<eir::SysTaskArgument>& arguments) {
+    if (!messageScratch) messageScratch = scratchMark();
+    const std::optional<Value> value = expression(operand);
+    if (!value) return false;
+
+    // `to_string(r, "%3.2f")`.
+    std::optional<std::string> conversion;
+    if (detail != nullptr && type_is_array(tree_type(detail))) {
+        conversion = staticText(detail);
+        if (!conversion || !formattedReal(0.0, *conversion))
+            return fail(detail, "a format of a real that is not a static `%` and its conversion");
+        detail = nullptr;
+    }
+    const eir::Type word = eir::Type::bits(64, true, false);
+    const std::optional<Value> given = detail == nullptr
+                                           ? std::optional(constant(isTime ? 1 : 0, word, nullptr))
+                                           : expression(detail);
+    if (!given) return false;
+    const Value shown = resize(*given, word.bitWidth());
+    eir::SysTaskCall call;
+    call.kind = isTime ? eir::SysTaskKind::TimeImage : eir::SysTaskKind::RealImage;
+    call.location = owner.locate(operand);
+    call.arguments = {
+        eir::SysTaskArgument{.value = eir::Operand::reg(value->reg), .type = value->type},
+        eir::SysTaskArgument{.value = eir::Operand::reg(shown.reg), .type = shown.type}};
+    if (conversion) call.formatIndex = addString(std::move(*conversion));
+    const Value made = systemFunction(std::move(call), eir::Type::bits(64, false, false));
+    format += "%s";
+    arguments.push_back(
+        eir::SysTaskArgument{.value = eir::Operand::reg(made.reg), .type = eir::Type::string()});
+    return true;
+}
+
 bool BodyTranslator::messageParts(tree_t message, std::string& format,
                                   std::vector<eir::SysTaskArgument>& arguments) {
+    while (tree_kind(message) == T_QUALIFIED) message = tree_value(message);
+
     // A string of run-time length is its characters, which the kernel holding it shows; a slice
     // of one known here whose length the run gives is copied there until it has.
     if (runTimeString(message) != nullptr || isRunTimeSlice(message)) {
@@ -2061,25 +2113,13 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
 
     // A message that is static, a design's banner of its configuration say, is its text, whatever
     // functions of generics built it.
-    type_t messageType = tree_type(message);
-    if (tree_kind(message) != T_STRING && type_is_array(messageType)) {
-        if (const std::optional<Folder::Range> bounds =
-                constantBounds(message, messageType, folder())) {
-            if (bounds->length() == 0) return true;
-            const std::optional<Layout> layout =
-                arrayLayout(*bounds, type_elem(messageType), folder());
-            const std::optional<eir::BitVector> bits =
-                layout ? constantBits(message, *layout, folder()) : std::nullopt;
-            if (bits && layout->elementBits == 8) {
-                for (std::uint32_t at = bits->width(); at >= 8; at -= 8) {
-                    eir::BitVector one(8);
-                    eir::bitops::partSelectAt(one.mutableRef(), bits->ref(), at - 8);
-                    const auto character = static_cast<char>(one.ref().toUInt64());
-                    if (character == '%') format += '%';
-                    format += character;
-                }
-                return true;
+    if (tree_kind(message) != T_STRING) {
+        if (const std::optional<std::string> text = staticText(message)) {
+            for (const char character : *text) {
+                if (character == '%') format += '%';
+                format += character;
             }
+            return true;
         }
     }
 
@@ -2135,6 +2175,8 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
             tree_t operand = tree_value(tree_param(message, 0));
             if (type_is_enum(tree_type(operand)))
                 return enumerationImage(operand, format, arguments, false);
+            if (type_is_real(tree_type(operand)))
+                return measuredImage(operand, nullptr, false, format, arguments);
             if (!isSignedScalar(tree_type(operand))) break;
             const std::optional<Value> value = expression(operand);
             if (!value) return false;
@@ -2142,6 +2184,13 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
             arguments.push_back(
                 eir::SysTaskArgument{.value = eir::Operand::reg(value->reg), .type = value->type});
             return true;
+        }
+        if ((kind == S_TO_STRING_TIME || kind == S_TO_STRING_REAL_DIGITS
+             || kind == S_TO_STRING_REAL_FORMAT)
+            && tree_params(message) == 2) {
+            return measuredImage(tree_value(tree_param(message, 0)),
+                                 tree_value(tree_param(message, 1)), kind == S_TO_STRING_TIME,
+                                 format, arguments);
         }
         break;
     }
@@ -2153,6 +2202,8 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
         if (tree_subkind(message) != ATTR_IMAGE || tree_params(message) != 1) break;
         tree_t operand = tree_value(tree_param(message, 0));
         if (type_is_enum(tree_type(operand))) return enumerationImage(operand, format, arguments);
+        if (type_is_real(tree_type(operand)))
+            return measuredImage(operand, nullptr, false, format, arguments);
         if (!isSignedScalar(tree_type(operand))) break;
         const std::optional<Value> value = expression(operand);
         if (!value) return false;
@@ -2180,7 +2231,7 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
         return true;
     }
     return fail(message, "a message built other than from strings, characters and the 'image of "
-                         "integers and times");
+                         "scalars");
 }
 
 bool BodyTranslator::pathName(tree_t attribute, bool instanceName, std::string& format,
@@ -3437,7 +3488,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
     case S_TO_STRING:
         if (tree_params(expression) == 1
             && type_is_array(tree_type(tree_value(tree_param(expression, 0))))) {
-            return characterString(expression);
+            return characterString(tree_value(tree_param(expression, 0)), resultType);
         }
         break;
 

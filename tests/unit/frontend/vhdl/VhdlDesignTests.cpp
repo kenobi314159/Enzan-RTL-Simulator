@@ -2022,8 +2022,9 @@ architecture test of tb is
   signal r : real := 1.5;
 begin
   process
+    constant shown : string(1 to 5) := to_string(r, "%.3f");
   begin
-    report to_string(r, "%.3f");
+    report shown;
     wait;
   end process;
 end architecture;
@@ -2034,6 +2035,28 @@ end architecture;
     ASSERT_NE(refused, nullptr) << transcript();
     EXPECT_NE(refused->message.find("the predefined TO_STRING of REAL, STRING"), std::string::npos)
         << refused->message;
+}
+
+TEST_F(VhdlDesignTest, AFormatOfARealThatIsNotOneIsRefused) {
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is
+end entity;
+
+architecture test of tb is
+  signal r : real := 1.5;
+begin
+  process
+  begin
+    report to_string(r, "%d");
+    wait;
+  end process;
+end architecture;
+)",
+                                                                 "tb");
+    EXPECT_EQ(design, nullptr);
+    const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
+    ASSERT_NE(refused, nullptr) << transcript();
+    EXPECT_NE(refused->message.find("a format of a real"), std::string::npos) << refused->message;
 }
 
 TEST_F(VhdlDesignTest, AConversionWithinABaseTypeKeepsTheValue) {

@@ -181,6 +181,13 @@ enum class SysTaskKind : std::uint8_t {
     /// the instance's path, `:tb:u:` or `:tb(a):u@child(rtl):`, and after it the characters of
     /// the format string, which name what is in the instance. The result is its handle.
     PathName,
+    /// A new string, ascending from 1, of the real the first argument holds, with as many digits
+    /// after its point as the second says, or as many as it needs for 0 (`realImage`); or as the
+    /// format string, a conversion of printf's, has it when there is one (`formattedReal`).
+    RealImage,
+    /// A new string, ascending from 1, of the time the first argument holds counted in the unit the
+    /// second holds, both in femtoseconds (`timeImage`).
+    TimeImage,
 };
 
 /// The severities a Report takes as its first argument: the positions of

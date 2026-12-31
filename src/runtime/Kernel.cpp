@@ -7,6 +7,7 @@
 #include "common/Diagnostics.h"
 #include "common/Names.h"
 #include "common/SourceManager.h"
+#include "common/VhdlImage.h"
 #include "eir/BitOps.h"
 #include "eir/Process.h"
 #include "runtime/Format.h"
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -1791,6 +1793,8 @@ void Kernel::runSystemTask(std::uint32_t processIndex, const Activation& activat
     case eir::SysTaskKind::StringMark:
     case eir::SysTaskKind::StringFormat:
     case eir::SysTaskKind::PathName:
+    case eir::SysTaskKind::RealImage:
+    case eir::SysTaskKind::TimeImage:
         ENZAN_ASSERT(false, "a system function run as a system task; run the EIR verifier");
         return;
     }
@@ -2204,6 +2208,19 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
     }
 
     case eir::SysTaskKind::StringFormat: value = newString(formatted(0)); break;
+    case eir::SysTaskKind::RealImage:
+        if (descriptor.hasFormat()) {
+            value = newString(formattedReal(std::bit_cast<double>(argument(0)),
+                                            body.strings[descriptor.formatIndex])
+                                  .value_or(std::string()));
+        } else {
+            value = newString(realImage(std::bit_cast<double>(argument(0)), argument(1)));
+        }
+        break;
+    case eir::SysTaskKind::TimeImage:
+        value = newString(timeImage(static_cast<std::int64_t>(argument(0)),
+                                    static_cast<std::int64_t>(argument(1))));
+        break;
 
     case eir::SysTaskKind::Random:
         if (descriptor.arguments.empty()) {

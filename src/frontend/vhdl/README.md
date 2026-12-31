@@ -76,15 +76,15 @@ protected;
 processes with variables, `if`, `case`, loops, `exit`, `next`, `wait` with a sensitivity, a
 condition, a timeout or any of them together, signal assignments with inertial and transport delay,
 to whole signals, to their parts and to aggregates of them, as variable assignments may be too,
-`assert`, `report` with messages built from any strings and characters, the `'image` of integers
-and times, and the `'path_name` and `'instance_name` of what the design unit declares, in a message or a
+`assert`, `report` with messages built from any strings and characters, the `'image` of
+scalars, and the `'path_name` and `'instance_name` of what the design unit declares, in a message or a
 `write`, which the runtime makes for each instance, `std.env.finish` and `stop`; aggregates, strings, elements and slices, with loops
 unrolled for slices that move with their parameter and assigned slices of run-time lengths,
 concatenation, the predefined operators on scalars and arrays, `'event`, `'active` and
 `'last_value` of whole signals; aliases of objects and of their parts, of constants, subprograms and
 types; functions and procedures of packages and architectures, std_logic_1164's and numeric_std's
 among them, whose operators on vectors are computed on the numbers they are, when no element is a
-metavalue (`Intrinsics.cpp`). std.textio's `write` of strings, characters and integers to a line, `writeline`,
+metavalue (`Intrinsics.cpp`). std.textio's `write` of every type it takes to a line, `writeline`,
 `readline` and `read` of characters and strings from a line, the predefined `write` and `read` of
 files of text and of other types, and `endfile`, run natively by the runtime. A subprogram's
 strings whose lengths only the run knows are held in the runtime's scratch: their bounds, elements

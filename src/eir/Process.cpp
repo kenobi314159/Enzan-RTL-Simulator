@@ -68,7 +68,9 @@ bool isSystemFunction(SysTaskKind kind) noexcept {
     case SysTaskKind::StringRead:
     case SysTaskKind::StringMark:
     case SysTaskKind::StringFormat:
-    case SysTaskKind::PathName: return true;
+    case SysTaskKind::PathName:
+    case SysTaskKind::RealImage:
+    case SysTaskKind::TimeImage: return true;
     default: return false;
     }
 }
@@ -122,6 +124,8 @@ std::string_view toString(SysTaskKind kind) noexcept {
     case SysTaskKind::StringMark:
     case SysTaskKind::StringRelease: return "the scratch of strings";
     case SysTaskKind::PathName: return "'path_name";
+    case SysTaskKind::RealImage: return "the image of a real";
+    case SysTaskKind::TimeImage: return "the image of a time";
     }
     return "$unknown";
 }

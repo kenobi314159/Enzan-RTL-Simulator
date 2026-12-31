@@ -42,6 +42,7 @@ configure_file(InstallationInfo.h.in "${_enzan_installation_info}" @ONLY)
 enzan_add_component(
   common
   SOURCES Assert.cpp Diagnostics.cpp Installation.cpp Names.cpp SourceManager.cpp Version.cpp
+          VhdlImage.cpp
   HEADERS Assert.h
           DiagnosticCodes.def
           Diagnostics.h
@@ -50,5 +51,6 @@ enzan_add_component(
           SourceLocation.h
           SourceManager.h
           Version.h
+          VhdlImage.h
           "${_enzan_version_info}"
           "${_enzan_installation_info}")

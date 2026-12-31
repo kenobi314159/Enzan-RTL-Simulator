@@ -2,9 +2,11 @@
 
 #include "frontend/vhdl/Types.h"
 
+#include "common/VhdlImage.h"
 #include "eir/BitOps.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstddef>
 #include <limits>
@@ -353,6 +355,8 @@ std::optional<std::vector<eir::BitVector>> elementsOf(tree_t expression, const E
             text = std::to_string(*value);
         } else if (type_is_physical(base) && type_units(base) > 0) {
             text = std::to_string(*value) + " " + simpleName(tree_ident(type_unit(base, 0)));
+        } else if (type_is_real(base)) {
+            text = realImage(std::bit_cast<double>(*value));
         } else {
             return std::nullopt;
         }

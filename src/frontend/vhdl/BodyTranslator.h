@@ -728,15 +728,23 @@ private:
     bool messageParts(tree_t message, std::string& format,
                       std::vector<eir::SysTaskArgument>& arguments);
 
+    /// Adds to a message the image of the real or, with `isTime`, the time `operand` is: with the
+    /// digits after its point, or in the unit, that `detail` says, or as `'image` has it without.
+    bool measuredImage(tree_t operand, tree_t detail, bool isTime, std::string& format,
+                       std::vector<eir::SysTaskArgument>& arguments);
+
+    /// The text of the static string `expression`, or nothing when it is not one.
+    [[nodiscard]] std::optional<std::string> staticText(tree_t expression) const;
+
     /// The `'path_name`, or with `instanceName` the `'instance_name`, of what `attribute`'s prefix
     /// names, appended to a message as a string the kernel makes: the instance's path and after
     /// it where in the instance it is declared (IEEE 1076 section 16.2.5).
     bool pathName(tree_t attribute, bool instanceName, std::string& format,
                   std::vector<eir::SysTaskArgument>& arguments);
 
-    /// `to_string(v)` of `expression`, a vector of an enumeration of characters: a string of the
+    /// `to_string` of `operand`, a vector of an enumeration of characters: a `string` of the
     /// characters its elements are.
-    std::optional<Value> characterString(tree_t expression);
+    std::optional<Value> characterString(tree_t operand, type_t string);
 
     /// `to_hstring` or `to_ostring` of a `bit_vector`, `expression`, for `bitsPerDigit` 4 or 3:
     /// the vector padded on the left with '0' to a whole number of digits, and each group of bits

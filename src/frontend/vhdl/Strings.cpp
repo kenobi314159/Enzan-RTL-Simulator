@@ -347,9 +347,12 @@ bool BodyTranslator::isComposedString(tree_t expression) const {
         if (const std::vector<tree_t> operands = concatenated(piece); !operands.empty())
             return std::ranges::any_of(operands,
                                        [&](tree_t operand) { return self(self, operand); });
-        const bool image = (tree_kind(piece) == T_ATTR_REF && tree_subkind(piece) == ATTR_IMAGE)
-                           || (tree_kind(piece) == T_FCALL && tree_has_ref(piece)
-                               && tree_subkind(tree_ref(piece)) == S_TO_STRING);
+        bool image = tree_kind(piece) == T_ATTR_REF && tree_subkind(piece) == ATTR_IMAGE;
+        if (tree_kind(piece) == T_FCALL && tree_has_ref(piece)) {
+            const unsigned kind = tree_subkind(tree_ref(piece));
+            image = kind == S_TO_STRING || kind == S_TO_STRING_TIME
+                    || kind == S_TO_STRING_REAL_DIGITS || kind == S_TO_STRING_REAL_FORMAT;
+        }
         return image && !constantBounds(piece, tree_type(piece), folder());
     };
     return isStringType(tree_type(expression)) && runTimeString(expression) == nullptr
