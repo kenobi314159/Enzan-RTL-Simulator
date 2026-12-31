@@ -24,8 +24,10 @@ trap 'rm -rf "$work"' EXIT
 COCOTB_PYTHON="$python" "$root/tools/cocotb/makefiles.sh" "$work/makefiles"
 cp -r "$source" "$work/case"
 
-# The Python cocotb belongs to first, so that `cocotb-config` is that one's.
-export PATH="$(dirname "$(command -v "$python")"):$PATH"
+# The Python cocotb belongs to first, so that `cocotb-config` is that one's. Absolute, as the test
+# runs in another directory, but with links kept: a virtual environment's Python is one.
+python_bin="$(cd "$(dirname "$(command -v "$python")")" && pwd)"
+export PATH="$python_bin:$PATH"
 
 cd "$work/case"
 SIM=enzan TOPLEVEL_LANG="$language" make COCOTB_MAKEFILES_DIR="$work/makefiles" \
