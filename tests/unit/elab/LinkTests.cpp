@@ -124,6 +124,23 @@ TEST_F(LinkTest, APortConnectedInAnotherDirectionIsRefused) {
     EXPECT_EQ(consumer.codes, std::vector{DiagCode::RequestedPortDirection});
 }
 
+TEST_F(LinkTest, ADefaultForAPortTheDefinitionLacksIsLeftOut) {
+    request.ports[1].name = "carry";
+    request.ports[1].defaulted = true;
+    ASSERT_TRUE(link());
+    ASSERT_EQ(instance().connections.size(), 1U);
+    EXPECT_EQ(instance().connections[0].portIndex, 2U);
+    EXPECT_TRUE(consumer.codes.empty());
+}
+
+TEST_F(LinkTest, ADefaultForAPortOfAnotherDirectionIsLeftOut) {
+    request.ports[1].direction = PortDirection::Output;
+    request.ports[1].defaulted = true;
+    ASSERT_TRUE(link());
+    EXPECT_EQ(instance().connections.size(), 1U);
+    EXPECT_TRUE(consumer.codes.empty());
+}
+
 TEST_F(LinkTest, AnInstanceOfNoRequestIsLeftAlone) {
     request.placeholder = "other #()";
     ASSERT_TRUE(link());

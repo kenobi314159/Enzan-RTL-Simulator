@@ -57,9 +57,14 @@ struct UnitRequest {
     std::vector<Parameter> parameters;
 
     /// A port the instances connect: its name, in any case, and the direction they connect it in.
+    ///
+    /// A port is `defaulted` when no instance associates it, so that what reaches it is the default
+    /// their component declares. A module that has no such input is then left without it, as it is
+    /// without a parameter nothing maps.
     struct PortUse {
         std::string name;
         PortDirection direction = PortDirection::Input;
+        bool defaulted = false;
 
         friend bool operator==(const PortUse&, const PortUse&) = default;
     };

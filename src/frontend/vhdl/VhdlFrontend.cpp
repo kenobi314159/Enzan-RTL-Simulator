@@ -206,6 +206,7 @@ public:
             for (const eir::UnitRequest::PortUse& port : request.ports) {
                 encoder.text(port.name);
                 encoder.byte(static_cast<std::uint8_t>(port.direction));
+                encoder.byte(port.defaulted ? 1 : 0);
             }
         }
         static_cast<void>(writeAll(output, encoder.view()));
@@ -479,11 +480,13 @@ std::optional<eir::UnitRequest> decodeRequest(Decoder& decoder) {
     for (std::uint32_t index = 0; index < portCount; ++index) {
         std::optional<std::string> name = decoder.text();
         const std::optional<std::uint8_t> direction = decoder.byte();
-        if (!name || !direction
+        const std::optional<std::uint8_t> defaulted = decoder.byte();
+        if (!name || !direction || !defaulted
             || *direction > static_cast<std::uint8_t>(eir::PortDirection::InOut))
             return std::nullopt;
-        request.ports.push_back(
-            {.name = std::move(*name), .direction = static_cast<eir::PortDirection>(*direction)});
+        request.ports.push_back({.name = std::move(*name),
+                                 .direction = static_cast<eir::PortDirection>(*direction),
+                                 .defaulted = *defaulted != 0});
     }
     return request;
 }

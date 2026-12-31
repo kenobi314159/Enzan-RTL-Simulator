@@ -89,6 +89,10 @@ outer signal, which resolves them with its other drivers by its own language's r
 signal's value is what the inner side reads. A port released to `'Z'` on one side therefore lets
 the other side's drivers through.
 
+A SystemVerilog input that a VHDL instance leaves open takes the default its component declares,
+and is not connected when the component declares none. A default for a port the module lacks is
+left out, as one of its generics is.
+
 A VHDL port that a SystemVerilog instance leaves unconnected keeps its default value, as a VHDL
 port left `open` does, and Enzan warns that it does (ENZ3019).
 

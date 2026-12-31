@@ -1495,12 +1495,14 @@ public:
     /// The index among request `index`'s ports of the one called `name`, added as connected in
     /// `direction` the first time.
     std::uint32_t requestPort(std::uint32_t index, const std::string& name,
-                              eir::PortDirection direction) {
+                              eir::PortDirection direction, bool defaulted) {
         std::vector<eir::UnitRequest::PortUse>& ports = moduleRequests[index].ports;
         for (std::uint32_t port = 0; port < ports.size(); ++port) {
-            if (ports[port].name == name) return port;
+            if (ports[port].name != name) continue;
+            ports[port].defaulted = ports[port].defaulted && defaulted;
+            return port;
         }
-        ports.push_back({.name = name, .direction = direction});
+        ports.push_back({.name = name, .direction = direction, .defaulted = defaulted});
         return static_cast<std::uint32_t>(ports.size() - 1);
     }
 
@@ -2858,7 +2860,6 @@ void ArchitectureTranslator::moduleInstance(tree_t statement, tree_t component,
 
     for (unsigned portNumber = 0; portNumber < tree_ports(component); ++portNumber) {
         const std::vector<tree_t>& associations = byPort[portNumber];
-        if (associations.empty()) continue;
         tree_t port = tree_port(component, portNumber);
         eir::PortDirection direction = eir::PortDirection::Input;
         switch (static_cast<port_mode_t>(tree_subkind(port))) {
@@ -2867,19 +2868,25 @@ void ArchitectureTranslator::moduleInstance(tree_t statement, tree_t component,
         case PORT_BUFFER: direction = eir::PortDirection::Output; break;
         case PORT_INOUT: direction = eir::PortDirection::InOut; break;
         default:
+            if (associations.empty()) continue;
             unsupported(port, "a port of this mode bound to a SystemVerilog module's");
             continue;
         }
-        // An open port is not connected, and a whole signal is connected as itself; anything else
-        // is connected through an object of the component port's type standing for it, as an
-        // entity's port is.
-        tree_t first = associations.front();
+        // An open port is not connected, but for an input whose component gives it a default, which
+        // is its value then (IEEE 1076 section 6.5.6.3). A whole signal is connected as itself;
+        // anything else is connected through an object of the component port's type standing for
+        // it, as an entity's port is.
+        tree_t first = associations.empty() ? nullptr : associations.front();
         const bool whole =
             associations.size() == 1
             && (tree_subkind(first) == P_POS || tree_kind(tree_name(first)) == T_REF);
-        if (whole && tree_kind(tree_value(first)) == T_OPEN) continue;
+        const bool open = first == nullptr || (whole && tree_kind(tree_value(first)) == T_OPEN);
+        if (open
+            && (direction != eir::PortDirection::Input || !tree_has_value(port)
+                || !declaredLayout(port, formals)))
+            continue;
         const std::string portName = systemVerilogName(simpleName(tree_ident(port)));
-        const std::uint32_t portIndex = design.requestPort(request, portName, direction);
+        const std::uint32_t portIndex = design.requestPort(request, portName, direction, open);
         if (whole) {
             tree_t actual = tree_value(first);
             if (tree_kind(actual) == T_REF && tree_has_ref(actual)) {
@@ -3002,9 +3009,11 @@ std::optional<ArchitectureTranslator::Through>
 ArchitectureTranslator::connectThrough(std::string objectName, tree_t port, tree_t formalPort,
                                        const std::vector<tree_t>& associations,
                                        const Folder& childGenerics) {
+    // A port left open without an association of its own is at its declaration.
+    tree_t where = associations.empty() ? port : associations.front();
     const std::optional<Layout> layout = declaredLayout(port, childGenerics);
     if (!layout) {
-        unsupported(associations.front(), "associating a port of this type with this");
+        unsupported(where, "associating a port of this type with this");
         return std::nullopt;
     }
     if (resolutionNotHeld(tree_type(port), childGenerics)) {
@@ -3016,7 +3025,7 @@ ArchitectureTranslator::connectThrough(std::string objectName, tree_t port, tree
     const bool input = mode == PORT_IN;
     const bool inout = mode == PORT_INOUT;
     if (!input && !inout && mode != PORT_OUT && mode != PORT_BUFFER) {
-        unsupported(associations.front(), "associating a port of this mode with this");
+        unsupported(where, "associating a port of this mode with this");
         return std::nullopt;
     }
 
@@ -3025,7 +3034,7 @@ ArchitectureTranslator::connectThrough(std::string objectName, tree_t port, tree
     eir::Object through;
     through.name = std::move(objectName);
     through.type = layout->storage;
-    through.location = locate(associations.front());
+    through.location = locate(where);
     through.initialValue = tree_has_value(port)
                                ? constantBits(tree_value(port), *layout, childGenerics)
                                : defaultBits(tree_type(port), *layout, childGenerics);
