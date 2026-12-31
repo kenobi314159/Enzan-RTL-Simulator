@@ -289,6 +289,11 @@ private:
         /// it, and the adapter has no value to read from it.
         bool empty = false;
 
+        /// True for an element or a slice outside the bounds of its array, which is `empty` too:
+        /// the run fails where it reaches the code naming it, and reading it gives zeros that
+        /// nothing goes on to use.
+        bool outside = false;
+
         /// True for a slice whose bounds only the run knows (`slidingSlice`). Its layout is
         /// indexed from 0 rather than by its bounds, so nothing may be selected within it.
         bool slides = false;
@@ -338,6 +343,9 @@ private:
     /// A register holding `bits`, an array value laid out as `layout`.
     Value constantArray(const eir::BitVector& bits, const Layout& layout, type_t vhdlType);
 
+    /// A register of zeros laid out as `layout`, a null array's placeholder among them.
+    Value zeros(const Layout& layout, type_t vhdlType);
+
     /// How a value of `type` is laid out, with this instance's generics bound.
     [[nodiscard]] std::optional<Layout> layoutFor(type_t type) const;
 
@@ -370,6 +378,9 @@ private:
     /// found without translating anything of it. Nothing for a name of nothing that is driven, a
     /// variable's or a null slice.
     [[nodiscard]] std::optional<Place> drivenPrefix(tree_t name) const;
+
+    /// True for a part of a signal that is known to lie outside its bounds, or to be a null slice.
+    [[nodiscard]] bool designatesNothing(tree_t name) const;
 
     /// Records that the process writes `place`: the bits it designates when they are known, and
     /// the whole object when an index is not.
@@ -764,6 +775,11 @@ private:
     struct Offset {
         std::int64_t staticOffset = 0;
         std::optional<Value> dynamic;
+
+        /// True when it is known to be outside the array, for which the run fails where it
+        /// reaches the code computing it. A design may hold such code that never runs:
+        /// `if i > 0 and v(i - 1) = '1'` where `i` is a generate statement's parameter.
+        bool outside = false;
     };
 
     std::optional<Offset> elementOffset(const Layout& layout, tree_t index);
@@ -808,7 +824,7 @@ private:
 
     /// The layout of a slice by `range` of an array laid out as `layout`, and the offset of its
     /// bits, or nothing having reported why.
-    std::optional<std::pair<Layout, std::int64_t>> sliceOf(const Layout& layout, tree_t range);
+    std::optional<std::pair<Layout, Offset>> sliceOf(const Layout& layout, tree_t range);
 
     /// The layout of the part of an array laid out as `layout` that `bounds` span, its elements
     /// keeping the bounds they have in the whole.

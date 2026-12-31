@@ -1329,6 +1329,93 @@ end architecture;
     EXPECT_EQ(sources.lineNumber(refused->notes[0].location), 14U);
 }
 
+TEST_F(VhdlDesignTest, AnElementOutsideItsArrayIsAnErrorOnlyWhereItRuns) {
+    // Code of a design whose generic makes a vector shorter than it indexes is legal while it does
+    // not run, as a component guards what a width of its lacks.
+    const auto design = [](std::string_view width) {
+        return std::format(R"(
+entity part is
+  generic (width : natural);
+end entity;
+
+architecture test of part is
+  signal v : bit_vector(width - 1 downto 0) := (others => '1');
+  signal n : natural := width;
+begin
+  process
+    variable got : bit := '0';
+    variable part : bit_vector(1 downto 0) := "00";
+  begin
+    if n > 2 then
+      got := v(2);
+    end if;
+    if n > 3 then
+      part := v(3 downto 2);
+    end if;
+    report bit'image(got) & bit'image(part(1));
+    got := v(1);
+    report bit'image(got);
+    wait;
+  end process;
+end architecture;
+
+entity tb is
+end entity;
+
+architecture test of tb is
+begin
+  p : entity work.part generic map (width => {});
+end architecture;
+)",
+                           width);
+    };
+    std::unique_ptr<enzan::eir::Design> guarded = translate(design("2"), "tb");
+    ASSERT_NE(guarded, nullptr) << transcript();
+    Simulation within(std::move(*guarded), "tb");
+    ASSERT_TRUE(within.ready()) << within.messages().front();
+    within.run();
+    EXPECT_EQ(within.messages(), (std::vector<std::string>{"'0''0'", "'1'"}));
+
+    std::unique_ptr<enzan::eir::Design> reached = translate(design("1"), "tb");
+    ASSERT_NE(reached, nullptr) << transcript();
+    Simulation outside(std::move(*reached), "tb");
+    ASSERT_TRUE(outside.ready()) << outside.messages().front();
+    outside.run();
+    ASSERT_EQ(outside.messages().size(), 2U);
+    EXPECT_EQ(outside.messages()[1], "index 1 is outside the bounds 0 downto 0");
+}
+
+TEST_F(VhdlDesignTest, AFunctionsResultHasTheLengthItReturns) {
+    // GHDL takes an attribute of a call only when it is told to be relaxed.
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is
+end entity;
+
+architecture test of tb is
+  function ones(k : natural) return bit_vector is
+    variable v : bit_vector(k downto 1) := (others => '1');
+  begin
+    return v;
+  end function;
+  signal n : natural := 3;
+begin
+  process
+  begin
+    report integer'image(ones(3)'length) & " " & integer'image(ones(0)'length) & " "
+           & integer'image(ones(4)'left) & " " & integer'image(ones(4)'right) & " "
+           & boolean'image(ones(4)'ascending);
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    simulation.run();
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"3 0 4 1 false"});
+}
+
 TEST_F(VhdlDesignTest, AFunctionsUnusedLineDoesNotStopItsValue) {
     // AMD's unimacro computes its block RAMs' widths by functions that each declare a line for a
     // message they never write.

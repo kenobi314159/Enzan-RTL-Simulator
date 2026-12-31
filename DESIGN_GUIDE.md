@@ -795,6 +795,8 @@ What a VHDL design becomes in EIR, in outline:
   instance alone, having no architecture.
 - **Constant functions run in the adapter.** A call that does not fold where a static value is
   needed is refused, naming the call and the statement its run stopped at.
+- **An index outside its array is an error where it runs**, not where it is translated, even when
+  both are static: a generic may make a vector shorter than code it guards indexes.
 - **The IEEE packages are translated from their own bodies.** `report` and a failed `assert` report
   their severity, and failure, or the severity `--assert-level` names, ends the run. **Except that a
   call of the operators of `std_logic_1164` and `numeric_std` on vectors is computed on the numbers

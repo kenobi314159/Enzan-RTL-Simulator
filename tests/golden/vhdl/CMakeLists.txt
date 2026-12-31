@@ -254,6 +254,9 @@ enzan_add_vhdl_golden_test(active)
 # Signals of null ranges, declared but holding nothing.
 enzan_add_vhdl_golden_test(nulls)
 
+# Ports and signals a generic makes null, and what is computed of them.
+enzan_add_vhdl_golden_test(null_ports)
+
 # Ports of unconstrained types, which take their bounds from their actuals.
 enzan_add_vhdl_golden_test(unconstrained)
 

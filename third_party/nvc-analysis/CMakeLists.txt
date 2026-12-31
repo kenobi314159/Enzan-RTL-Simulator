@@ -177,8 +177,31 @@ set(_compared_choice_relaxed
                continue;
             hashes[hptr] = encode_case_choice(name, choice_length, 0);
 ]=])
-enzan_nvc_relax(bounds.c _covered_choice _covered_choice_relaxed _compared_choice
-                _compared_choice_relaxed)
+# A concatenation of null arrays has no element 0 to miss, which NVC's count of one takes for one.
+set(_null_piece
+    [=[
+      case A_POS:
+      case A_CONCAT:
+         if (dir == RANGE_TO) {
+]=])
+set(_null_piece_checked
+    [=[
+      case A_POS:
+      case A_CONCAT:
+         if (count == 0) {
+            known_elem_count = false;
+            break;
+         }
+         if (dir == RANGE_TO) {
+]=])
+enzan_nvc_relax(
+  bounds.c
+  _covered_choice
+  _covered_choice_relaxed
+  _compared_choice
+  _compared_choice_relaxed
+  _null_piece
+  _null_piece_checked)
 
 list(REMOVE_ITEM _nvc_sources "${_nvc}/src/sem.c" "${_nvc}/src/bounds.c")
 list(APPEND _nvc_sources "${_generated}/relaxed/sem.c" "${_generated}/relaxed/bounds.c")

@@ -2812,6 +2812,20 @@ void ArchitectureTranslator::instance(tree_t statement) {
             associations.size() == 1
             && (tree_subkind(first) == P_POS || tree_kind(tree_name(first)) == T_REF);
 
+        // A port of a null range has nothing for its actual to be, only a length to agree with.
+        if (declaredNullLayout(port, childGenerics)) {
+            if (whole && tree_kind(tree_value(first)) != T_OPEN
+                && !(tree_kind(tree_value(first)) == T_REF && tree_has_ref(tree_value(first))
+                     && objectFor(tree_ref(tree_value(first))))) {
+                const std::optional<Folder::Range> bounds = folding.boundsOf(tree_value(first));
+                if (bounds && bounds->length() != 0)
+                    illegal(first, std::format("an actual of length {} for the port '{}' of a "
+                                               "null range",
+                                               bounds->length(), simpleName(tree_ident(port))));
+                continue;
+            }
+        }
+
         // An open port keeps its own storage and its default, so it needs no connection at all;
         // a whole signal is the port's storage itself.
         if (whole) {

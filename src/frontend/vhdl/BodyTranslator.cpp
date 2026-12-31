@@ -395,16 +395,17 @@ std::optional<BodyTranslator::Place> BodyTranslator::drivenPrefix(tree_t name) c
             const std::optional<Layout> element = elementLayout(array, folder());
             if (!index.has_value() || !element.has_value()) return outer;
             const std::int64_t position = index.value();
-            if (position < array.index.low() || position > array.index.high()) return outer;
+            // An assignment outside the array cannot succeed, so it drives nothing.
+            if (position < array.index.low() || position > array.index.high()) return std::nullopt;
             part.layout = element.value();
             part.staticOffset = outer->staticOffset + array.bitOffset(position);
             return part;
         }
         const std::optional<Folder::Range> bounds = folder().range(tree_range(name, 0));
         if (bounds && bounds->length() == 0) return std::nullopt;
-        if (!bounds || bounds->low() < array.index.low() || bounds->high() > array.index.high()
-            || bounds->ascending != array.index.ascending)
-            return outer;
+        if (!bounds || bounds->ascending != array.index.ascending) return outer;
+        if (bounds->low() < array.index.low() || bounds->high() > array.index.high())
+            return std::nullopt;
         const std::optional<Layout> slice = arrayLayout(*bounds, array.elementType, folder());
         if (!slice) return outer;
         part.layout = *slice;
@@ -427,6 +428,16 @@ std::optional<BodyTranslator::Place> BodyTranslator::drivenPrefix(tree_t name) c
 
     default: return std::nullopt;
     }
+}
+
+bool BodyTranslator::designatesNothing(tree_t name) const {
+    if (tree_kind(name) == T_REF || drivenPrefix(name)) return false;
+    tree_t root = name;
+    while (tree_kind(root) == T_ARRAY_REF || tree_kind(root) == T_ARRAY_SLICE
+           || tree_kind(root) == T_RECORD_REF)
+        root = tree_value(root);
+    return tree_kind(root) == T_REF && tree_has_ref(root)
+           && tree_kind(tree_ref(root)) == T_SIGNAL_DECL && objectOf(tree_ref(root)).has_value();
 }
 
 void BodyTranslator::noteWrite(const Place& place) {
@@ -454,6 +465,12 @@ BodyTranslator::Value BodyTranslator::constantArray(const eir::BitVector& bits,
     Value value{.reg = reg, .type = layout.storage, .vhdlType = vhdlType};
     value.layout = layout;
     return value;
+}
+
+BodyTranslator::Value BodyTranslator::zeros(const Layout& layout, type_t vhdlType) {
+    return constantArray(
+        eir::BitVector::filled(layout.isNull() ? 1 : layout.storage.bitWidth(), eir::Logic::Zero),
+        layout, vhdlType);
 }
 
 std::optional<Folder::Range> BodyTranslator::elementBoundsOf(type_t formalType,
@@ -1674,6 +1691,9 @@ bool BodyTranslator::waitStatement(tree_t statement) {
     std::vector<eir::SensitivityEntry> entries;
     for (unsigned index = 0; index < triggerCount; ++index) {
         tree_t trigger = tree_trigger(statement, index);
+        // An element outside its signal's bounds, which NVC lists for `when N = 0 or s(0) = '1'`
+        // of a null `s`, never changes.
+        if (designatesNothing(trigger)) continue;
         const std::optional<Place> watched = place(trigger);
         if (!watched) return false;
         if (watched->isVariable)
@@ -2827,7 +2847,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::expression(tree_t expressio
         if (designatesStorage(expression)) {
             const std::optional<Place> part = place(expression);
             if (!part) return std::nullopt;
-            if (part->empty && !part->layout.isNull()) {
+            if (part->empty && !part->outside && !part->layout.isNull()) {
                 fail(expression, "reading a null slice");
                 return std::nullopt;
             }
@@ -3128,6 +3148,45 @@ std::optional<BodyTranslator::Value> BodyTranslator::attribute(tree_t expression
         result.type = *storage;
         result.vhdlType = resultType;
         return result;
+    }
+
+    // Bounds that do not fold from the prefix's declaration are those its value has: a function's
+    // result, or a field of a parameter.
+    case ATTR_LEFT:
+    case ATTR_RIGHT:
+    case ATTR_LOW:
+    case ATTR_HIGH:
+    case ATTR_LENGTH:
+    case ATTR_ASCENDING: {
+        tree_t prefix = tree_name(expression);
+        const std::optional<std::int64_t> dimension =
+            tree_params(expression) == 0 ? std::optional<std::int64_t>(1)
+                                         : folder().integer(tree_value(tree_param(expression, 0)));
+        if (!storage || !dimension || !tree_has_type(prefix) || !type_is_array(tree_type(prefix)))
+            break;
+        Layout layout;
+        if (designatesStorage(prefix)) {
+            const std::optional<Place> named = place(prefix);
+            if (!named) return std::nullopt;
+            // Where such a slice lies only the run knows, and its layout says no more than its
+            // length.
+            if (named->slides && kind != ATTR_LENGTH) break;
+            layout = named->layout;
+        } else {
+            const std::optional<Value> value = this->expression(prefix);
+            if (!value) return std::nullopt;
+            layout = value->layout;
+        }
+        const auto inner = static_cast<std::size_t>(*dimension - 1);
+        if (!layout.isArray() || *dimension < 1 || inner > layout.inner.size()) break;
+        const Folder::Range bounds = inner == 0 ? layout.index : layout.inner[inner - 1];
+        std::int64_t result = bounds.length();
+        if (kind == ATTR_LEFT) result = bounds.left;
+        if (kind == ATTR_RIGHT) result = bounds.right;
+        if (kind == ATTR_LOW) result = bounds.low();
+        if (kind == ATTR_HIGH) result = bounds.high();
+        if (kind == ATTR_ASCENDING) result = bounds.ascending ? 1 : 0;
+        return constant(result, *storage, resultType);
     }
 
     default: break;
@@ -3781,17 +3840,22 @@ std::optional<BodyTranslator::Place> BodyTranslator::place(tree_t name) {
                 inner = sliding->first;
                 within = sliding->second;
             } else {
-                const std::optional<std::pair<Layout, std::int64_t>> part =
+                const std::optional<std::pair<Layout, Offset>> part =
                     sliceOf(outer->layout, tree_range(name, 0));
                 if (!part) return std::nullopt;
                 inner = part->first;
-                within.staticOffset = part->second;
+                within = part->second;
             }
         }
 
         Place result = *outer;
         result.layout = inner;
         result.whole = false;
+        if (within.outside) {
+            result.outside = true;
+            result.empty = true;
+            return result;
+        }
         result.slides = tree_kind(name) == T_ARRAY_SLICE && within.dynamic.has_value();
         result.staticOffset = outer->staticOffset + within.staticOffset;
         if (!outer->offset && within.dynamic && !outer->whole) {
@@ -3815,8 +3879,8 @@ std::optional<BodyTranslator::Place> BodyTranslator::place(tree_t name) {
 
 BodyTranslator::Value BodyTranslator::read(const Place& place, type_t vhdlType) {
     // A null array, which has only its bounds, reads as its placeholder.
-    if (place.empty && place.layout.isNull())
-        return constantArray(eir::BitVector::filled(1, eir::Logic::Zero), place.layout, vhdlType);
+    if (place.outside || (place.empty && place.layout.isNull()))
+        return zeros(place.layout, vhdlType);
 
     const eir::Type type = place.layout.storage;
     Value value{.reg = 0, .type = type, .vhdlType = vhdlType};
@@ -4072,9 +4136,10 @@ std::optional<BodyTranslator::Offset> BodyTranslator::elementOffset(const Layout
     const Folder::Range& bounds = layout.index;
     if (const std::optional<std::int64_t> folded = folder().integer(index)) {
         if (*folded < bounds.low() || *folded > bounds.high()) {
-            fail(index, std::format("the index {} outside the bounds {} {} {}", *folded,
-                                    bounds.left, bounds.ascending ? "to" : "downto", bounds.right));
-            return std::nullopt;
+            failAtRun(index,
+                      std::format("index {} is outside the bounds {} {} {}", *folded, bounds.left,
+                                  bounds.ascending ? "to" : "downto", bounds.right));
+            return Offset{.staticOffset = 0, .dynamic = std::nullopt, .outside = true};
         }
         return Offset{.staticOffset = layout.bitOffset(*folded), .dynamic = std::nullopt};
     }
@@ -4127,6 +4192,8 @@ std::optional<BodyTranslator::Offset> BodyTranslator::elementOffset(const Layout
 }
 
 BodyTranslator::Offset BodyTranslator::sum(const Offset& first, const Offset& second) {
+    if (first.outside || second.outside)
+        return Offset{.staticOffset = 0, .dynamic = std::nullopt, .outside = true};
     if (!first.dynamic && !second.dynamic)
         return Offset{.staticOffset = first.staticOffset + second.staticOffset, .dynamic = {}};
     // Adding nothing is not an instruction.
@@ -4170,6 +4237,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::element(const Value& array,
     if (!found) return std::nullopt;
     const std::optional<Offset> offset = found->first;
     const std::optional<Layout> layout = found->second;
+    if (offset->outside) return zeros(*layout, vhdlType);
     const std::uint32_t at =
         offset->dynamic
             ? offset->dynamic->reg
@@ -4181,8 +4249,8 @@ std::optional<BodyTranslator::Value> BodyTranslator::element(const Value& array,
     return value;
 }
 
-std::optional<std::pair<Layout, std::int64_t>> BodyTranslator::sliceOf(const Layout& layout,
-                                                                       tree_t range) {
+std::optional<std::pair<Layout, BodyTranslator::Offset>>
+BodyTranslator::sliceOf(const Layout& layout, tree_t range) {
     const std::optional<Folder::Range> bounds = folder().range(range);
     if (!bounds) {
         fail(range, "a slice whose bounds are not static");
@@ -4196,16 +4264,22 @@ std::optional<std::pair<Layout, std::int64_t>> BodyTranslator::sliceOf(const Lay
         fail(range, "a slice in the other direction than its array");
         return std::nullopt;
     }
+    bool outside = false;
     if (bounds->low() < layout.index.low() || bounds->high() > layout.index.high()) {
-        fail(range, "a slice outside the bounds of its array");
-        return std::nullopt;
+        failAtRun(range,
+                  std::format("the slice {} {} {} is outside the bounds {} {} {}", bounds->left,
+                              bounds->ascending ? "to" : "downto", bounds->right, layout.index.left,
+                              layout.index.ascending ? "to" : "downto", layout.index.right));
+        outside = true;
     }
     const std::optional<Layout> part = partLayout(layout, *bounds);
     if (!part) {
         fail(range, "a slice of this array");
         return std::nullopt;
     }
-    return std::pair(*part, layout.bitOffset(bounds->right));
+    return std::pair(*part, Offset{.staticOffset = outside ? 0 : layout.bitOffset(bounds->right),
+                                   .dynamic = std::nullopt,
+                                   .outside = outside});
 }
 
 std::optional<Layout> BodyTranslator::partLayout(const Layout& layout,
@@ -4265,9 +4339,11 @@ BodyTranslator::slidingSlice(const Layout& layout, tree_t range) {
 
 std::optional<BodyTranslator::Value> BodyTranslator::slice(const Value& array, tree_t range,
                                                            type_t vhdlType) {
-    const std::optional<std::pair<Layout, std::int64_t>> part = sliceOf(array.layout, range);
+    const std::optional<std::pair<Layout, Offset>> part = sliceOf(array.layout, range);
     if (!part) return std::nullopt;
-    const Value at = constant(part->second, eir::Type::bits(32, false, false), nullptr);
+    if (part->second.outside) return zeros(part->first, vhdlType);
+    const Value at =
+        constant(part->second.staticOffset, eir::Type::bits(32, false, false), nullptr);
     Value value{.reg = newRegister(part->first.storage),
                 .type = part->first.storage,
                 .vhdlType = vhdlType,
