@@ -270,6 +270,9 @@ if(ENZAN_VHDL_REFERENCE_SIMULATOR)
                                                                             "GHDL_FLAGS=-frelaxed")
 endif()
 
+# Signals of packages.
+enzan_add_vhdl_golden_test(package_signals)
+
 # Generics of record types, and their fields folded.
 enzan_add_vhdl_golden_test(record_generics)
 

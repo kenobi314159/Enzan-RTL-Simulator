@@ -62,7 +62,7 @@ Enzan reads VHDL of IEEE 1076-1993, 2000, 2002, 2008 and 2019, as `--std` says, 
 - Shared variables, of architectures and packages. One whose type is not protected gets a warning
   from VHDL-2000 on, which require a protected one, and works as it does in VHDL-93.
 - Processes and every sequential statement, signal assignments with inertial and transport delay,
-  resolved signals with any resolution function.
+  resolved signals with any resolution function, signals of packages among them.
 - Enumerations, integers, physical types, reals, a physical value scaled by a real, arrays of any
   number of dimensions and records.
 - Functions and procedures, of architectures and packages; `std_logic_1164`, `numeric_std`,

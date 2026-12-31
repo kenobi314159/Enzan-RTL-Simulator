@@ -196,10 +196,9 @@ private:
         return index;
     }
 
-    /// Allocates a slot for one object of one instance, or reuses an ancestor's.
-    std::uint32_t allocateSlot(std::uint32_t instanceIndex, std::uint32_t objectIndex) {
-        const Instance& instance = result->instanceList[instanceIndex];
-        const eir::ModuleDefinition& definition = design.module(instance.definitionIndex);
+    /// Allocates a slot for one object of `definition` at `path`, and names it.
+    std::uint32_t allocateSlot(const eir::ModuleDefinition& definition, std::uint32_t objectIndex,
+                               const std::string& path) {
         const eir::Object& object = definition.objects[objectIndex];
 
         const auto slotIndex = static_cast<std::uint32_t>(result->slotList.size());
@@ -212,7 +211,7 @@ private:
         slot.elementWidth = object.elementWidth;
         slot.holdsNothing = object.holdsNothing;
         slot.wordOffset = result->arenaSize;
-        slot.path = instance.path + '/' + object.name;
+        slot.path = path;
         slot.enumIndex = internEnum(definition, object.enumIndex);
         slot.encoding = object.encoding;
         slot.resolution = object.resolution;
@@ -220,6 +219,7 @@ private:
         result->arenaSize += object.type.storageWords();
 
         result->slotList.push_back(std::move(slot));
+        nameSlot(path, slotIndex);
         return slotIndex;
     }
 
@@ -274,20 +274,59 @@ private:
              ++objectIndex) {
             if (result->instanceList[instanceIndex].objectSlots[objectIndex] != NoSlot) continue;
             // A hierarchical reference has no storage of its own; it is bound once the whole
-            // tree exists, since what it names may be in a part not yet expanded.
+            // tree exists, since what it names may be in a part not yet expanded. A VHDL package's
+            // signal is the exception, below.
             if (!definition.objects[objectIndex].hierarchicalPath.empty()) continue;
 
-            const std::uint32_t slotIndex = allocateSlot(instanceIndex, objectIndex);
+            const std::string path = result->instanceList[instanceIndex].path + '/'
+                                     + definition.objects[objectIndex].name;
+            // A package's object may have had its slot since a reference to it was reached.
+            const auto known =
+                definition.isPackage ? result->slotsByPath.find(path) : result->slotsByPath.end();
+            const std::uint32_t slotIndex = known != result->slotsByPath.end()
+                                                ? known->second
+                                                : allocateSlot(definition, objectIndex, path);
             result->instanceList[instanceIndex].objectSlots[objectIndex] = slotIndex;
             result->instanceList[instanceIndex].objectDriveSlots[objectIndex] = slotIndex;
-            nameSlot(result->instanceList[instanceIndex].path + '/'
-                         + definition.objects[objectIndex].name,
-                     slotIndex);
+        }
+
+        if (definition.language == eir::Language::Vhdl) {
+            for (std::uint32_t objectIndex = 0; objectIndex < definition.objects.size();
+                 ++objectIndex)
+                bindPackageObject(instanceIndex, objectIndex);
         }
 
         return std::ranges::all_of(definition.instances, [&](const eir::Instance& child) {
             return expandChild(instanceIndex, child);
         });
+    }
+
+    /// Binds an object that refers to a VHDL package's to its slot, which it allocates the first
+    /// time: a child's port may be connected to a package's signal, and ports are bound as the tree
+    /// is made, before the package has its instance. One that is missing is reported with the other
+    /// references.
+    void bindPackageObject(std::uint32_t instanceIndex, std::uint32_t objectIndex) {
+        const eir::ModuleDefinition& referring =
+            design.module(result->instanceList[instanceIndex].definitionIndex);
+        const std::string& reference = referring.objects[objectIndex].hierarchicalPath;
+        if (!reference.starts_with('/')) return;
+        const auto known = result->slotsByPath.find(reference);
+        std::uint32_t slotIndex = known != result->slotsByPath.end() ? known->second : NoSlot;
+        if (slotIndex == NoSlot) {
+            const std::size_t slash = reference.find('/', 1);
+            const std::optional<std::uint32_t> package =
+                design.findModuleIndex(reference.substr(1, slash - 1) + "::");
+            if (!package) return;
+            const eir::ModuleDefinition& definition = design.module(*package);
+            const std::string_view name = std::string_view(reference).substr(slash + 1);
+            const auto object = std::ranges::find(definition.objects, name, &eir::Object::name);
+            if (object == definition.objects.end()) return;
+            slotIndex = allocateSlot(
+                definition, static_cast<std::uint32_t>(object - definition.objects.begin()),
+                reference);
+        }
+        result->instanceList[instanceIndex].objectSlots[objectIndex] = slotIndex;
+        result->instanceList[instanceIndex].objectDriveSlots[objectIndex] = slotIndex;
     }
 
     bool expandChild(std::uint32_t parentIndex, const eir::Instance& child) {

@@ -765,6 +765,10 @@ What a VHDL design becomes in EIR, in outline:
   refuse it: it is how a memory of two write ports is written, and commercial tools take it. It is
   the one rule of NVC's `--relaxed` that is relaxed, by lowering that error to a warning as NVC
   reports it.
+- **A package's signal is an object of the package's definition** too, one signal whichever units
+  drive it or wait for it. Elaboration gives it its slot at the first reference it reaches,
+  before the package's instance exists, since a port may be connected to the signal and ports are
+  bound as the tree is made.
 - **Arrays and records are flat** (4.3), and an index known only at run time is checked against the
   bounds, as VHDL's index check is.
 - **A function is a subprogram translated once per shape** it is called with (4.1); a procedure, a

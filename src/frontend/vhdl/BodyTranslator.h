@@ -72,8 +72,8 @@ public:
     virtual ~DefinitionScope() = default;
 
     /// The EIR object holding `declaration`, a signal, a port of this architecture's entity or a
-    /// shared variable, or nothing when it has none. A shared variable of a package, which is one
-    /// variable however many units use it, gets its object the first time it is asked for.
+    /// shared variable, or nothing when it has none. A signal or a shared variable of a package,
+    /// which is one however many units use it, gets its object the first time it is asked for.
     [[nodiscard]] virtual std::optional<std::uint32_t> objectFor(tree_t declaration) = 0;
 
     /// Static evaluation, with this instance's generics bound.

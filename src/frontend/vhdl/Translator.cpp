@@ -512,10 +512,42 @@ std::optional<eir::Object> sharedVariable(tree_t declaration, std::string name, 
     return object;
 }
 
-/// True when `declaration` is a shared variable a package declares, in itself or in its body.
-bool isPackageVariable(tree_t declaration) {
-    if (tree_kind(declaration) != T_VAR_DECL || (tree_flags(declaration) & TREE_F_SHARED) == 0)
-        return false;
+/// The object a signal or a port is, resolved as its type is.
+std::optional<eir::Object> signalObject(tree_t declaration, std::string name, TypeTables& types,
+                                        const Folder& folding, DefinitionScope& scope) {
+    type_t type = tree_type(declaration);
+    std::optional<Storage> storage = storageOf(declaration, folding, scope, "a signal");
+    if (!storage) return std::nullopt;
+    const auto unresolvable = [&] {
+        scope.unsupported(declaration,
+                          std::format("the resolution of a signal of type {}", type_pp(type)));
+        return std::nullopt;
+    };
+    // Left unresolved, its lone driver's value would be its value, which the function need not
+    // return.
+    if (resolutionNotHeld(type, folding)) return unresolvable();
+
+    const Layout layout = storage->layout;
+    const bool null = storage->null;
+    eir::Object object =
+        objectOf(declaration, std::move(name), std::move(*storage), types, folding, scope);
+    if (null) return object;
+    object.resolution = resolutionOf(type, folding).value_or(eir::Resolution{});
+    if (!object.resolution.resolved()) {
+        std::optional<std::vector<eir::ResolutionRange>> ranges =
+            resolutionRangesOf(type, layout, folding);
+        if (!ranges) return unresolvable();
+        object.resolutionRanges = std::move(*ranges);
+    }
+    return object;
+}
+
+/// True when `declaration` is a signal or a shared variable a package declares, in itself or in
+/// its body.
+bool isPackageObject(tree_t declaration) {
+    const bool shared =
+        tree_kind(declaration) == T_VAR_DECL && (tree_flags(declaration) & TREE_F_SHARED) != 0;
+    if (!shared && tree_kind(declaration) != T_SIGNAL_DECL) return false;
     const tree_kind_t unit = tree_kind(tree_container(declaration));
     return unit == T_PACKAGE || unit == T_PACK_BODY;
 }
@@ -532,7 +564,7 @@ public:
     [[nodiscard]] std::optional<std::uint32_t> objectFor(tree_t declaration) override {
         if (const auto found = objects.find(declaration); found != objects.end())
             return found->second;
-        if (isPackageVariable(declaration)) return packageVariable(declaration);
+        if (isPackageObject(declaration)) return packageObject(declaration);
         // An alias of a whole signal is that signal, so a port associated with one is collapsed
         // onto it as onto the signal.
         if (tree_kind(declaration) == T_ALIAS && tree_has_value(declaration)) {
@@ -600,8 +632,8 @@ private:
     /// Adds the object of a shared variable.
     void addSharedVariable(tree_t declaration);
 
-    /// Adds a reference to the shared variable `declaration` of a package.
-    std::optional<std::uint32_t> packageVariable(tree_t declaration);
+    /// Adds a reference to the signal or shared variable `declaration` of a package.
+    std::optional<std::uint32_t> packageObject(tree_t declaration);
 
     /// Records a constant the architecture declares, with its value folded, as a parameter local
     /// to the definition, which VHPI shows as a constant as it shows a generic. One whose value
@@ -696,14 +728,14 @@ private:
     [[nodiscard]] std::string region() const;
 };
 
-/// The definition a package's subprograms are translated into. Its objects are the shared
-/// variables something refers to, and a call into one with none needs no instance of it.
+/// The definition a package's subprograms are translated into. Its objects are the signals and
+/// shared variables something refers to, and a call into one with none needs no instance of it.
 class PackageScope final : public DefinitionScope {
 public:
     PackageScope(DesignTranslator& owner, eir::ModuleDefinition& package)
         : design(owner), module(package), types(package) {}
 
-    /// Only a shared variable has one: this package's own, or a reference to another's.
+    /// Only a signal or a shared variable has one: this package's own, or a reference to another's.
     [[nodiscard]] std::optional<std::uint32_t> objectFor(tree_t declaration) override;
 
     [[nodiscard]] std::optional<std::string> regionOf(tree_t /*declaration*/) const override {
@@ -737,7 +769,8 @@ private:
     TypeTables types;
     Folder folding;
 
-    /// The object of each shared variable, or nothing for one that could not be translated.
+    /// The object of each signal and shared variable, or nothing for one that could not be
+    /// translated.
     std::map<tree_t, std::optional<std::uint32_t>> objects;
 };
 
@@ -1549,9 +1582,10 @@ public:
         return *found->second.scope;
     }
 
-    /// A reference to the shared variable `declaration` of a package, which is one variable
-    /// however many units use it: `/<library>.<package>/<variable>`, an object of the instance
-    /// the package has at the root. Nothing, having reported why, when it cannot be translated.
+    /// A reference to the signal or shared variable `declaration` of a package, which is one
+    /// object however many units use it: `/<library>.<package>/<variable>`, an object of the
+    /// instance the package has at the root. Nothing, having reported why, when it cannot be
+    /// translated.
     std::optional<eir::Object> referenceTo(tree_t declaration) {
         PackageScope& package = packageScope(tree_container(declaration));
         const std::optional<std::uint32_t> index = package.objectFor(declaration);
@@ -1567,7 +1601,11 @@ public:
         reference.kind = variable.kind;
         reference.location = variable.location;
         reference.encoding = variable.encoding;
-        reference.subroutineStatic = true;
+        reference.initialValue = variable.initialValue;
+        reference.holdsNothing = variable.holdsNothing;
+        reference.resolution = variable.resolution;
+        reference.resolutionRanges = variable.resolutionRanges;
+        reference.subroutineStatic = variable.subroutineStatic;
         return reference;
     }
 
@@ -2151,7 +2189,7 @@ std::optional<Callee> ArchitectureTranslator::callee(tree_t declaration, const S
     return design.callee(declaration, shape, where, this);
 }
 
-std::optional<std::uint32_t> ArchitectureTranslator::packageVariable(tree_t declaration) {
+std::optional<std::uint32_t> ArchitectureTranslator::packageObject(tree_t declaration) {
     const std::optional<eir::Object> reference = design.referenceTo(declaration);
     if (!reference) return std::nullopt;
     const std::uint32_t index = result.addObject(*reference);
@@ -2161,12 +2199,14 @@ std::optional<std::uint32_t> ArchitectureTranslator::packageVariable(tree_t decl
 
 std::optional<std::uint32_t> PackageScope::objectFor(tree_t declaration) {
     if (const auto found = objects.find(declaration); found != objects.end()) return found->second;
-    if (!isPackageVariable(declaration)) return std::nullopt;
-    std::optional<eir::Object> object =
-        &design.packageScope(tree_container(declaration)) == this
-            ? sharedVariable(declaration, simpleName(tree_ident(declaration)), types, folding,
-                             *this)
-            : design.referenceTo(declaration);
+    if (!isPackageObject(declaration)) return std::nullopt;
+    std::optional<eir::Object> object;
+    if (&design.packageScope(tree_container(declaration)) != this) {
+        object = design.referenceTo(declaration);
+    } else {
+        const auto made = tree_kind(declaration) == T_SIGNAL_DECL ? signalObject : sharedVariable;
+        object = made(declaration, simpleName(tree_ident(declaration)), types, folding, *this);
+    }
     std::optional<std::uint32_t> index;
     if (object) index = module.addObject(std::move(*object));
     objects.emplace(declaration, index);
@@ -2202,34 +2242,10 @@ std::int8_t ArchitectureTranslator::timeUnitExponent() const {
 }
 
 bool ArchitectureTranslator::addObject(tree_t declaration) {
-    type_t type = tree_type(declaration);
-    std::optional<Storage> storage = storageOf(declaration, folding, *this, "a signal");
-    if (!storage) return false;
-    // Left unresolved, its lone driver's value would be its value, which the function need not
-    // return.
-    if (resolutionNotHeld(type, folding)) {
-        unsupported(declaration,
-                    std::format("the resolution of a signal of type {}", type_pp(type)));
-        return false;
-    }
-
-    const Layout layout = storage->layout;
-    const bool null = storage->null;
-    eir::Object object = objectOf(declaration, prefix + simpleName(tree_ident(declaration)),
-                                  std::move(*storage), types, folding, *this);
-    object.resolution =
-        null ? eir::Resolution{} : resolutionOf(type, folding).value_or(eir::Resolution{});
-    if (!null && !object.resolution.resolved()) {
-        std::optional<std::vector<eir::ResolutionRange>> ranges =
-            resolutionRangesOf(type, layout, folding);
-        if (!ranges) {
-            unsupported(declaration,
-                        std::format("the resolution of a signal of type {}", type_pp(type)));
-            return false;
-        }
-        object.resolutionRanges = std::move(*ranges);
-    }
-    objects.emplace(declaration, result.addObject(std::move(object)));
+    std::optional<eir::Object> object = signalObject(
+        declaration, prefix + simpleName(tree_ident(declaration)), types, folding, *this);
+    if (!object) return false;
+    objects.emplace(declaration, result.addObject(std::move(*object)));
     return true;
 }
 
