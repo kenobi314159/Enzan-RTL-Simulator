@@ -11,10 +11,12 @@
 #include "frontend/vhdl/BodyTranslator.h"
 #include "frontend/vhdl/Types.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace enzan::frontend::vhdl {
 
@@ -277,6 +279,7 @@ bool BodyTranslator::runTimeStringAssignment(tree_t name, const Value& string, t
 std::optional<BodyTranslator::Value> BodyTranslator::inScratch(tree_t expression) {
     if (const Value* string = runTimeString(expression)) return *string;
     if (isRunTimeSlice(expression)) return sliceToScratch(expression);
+    if (isComposedString(expression)) return composedToScratch(expression);
     const std::optional<Value> value = this->expression(expression);
     if (!value) return std::nullopt;
     const Layout& layout = value->layout;
@@ -332,7 +335,43 @@ bool BodyTranslator::isRunTimeSlice(tree_t expression) const {
 
 bool BodyTranslator::passesInScratch(tree_t actual, type_t formalType) const {
     return isStringType(formalType) && !layoutFor(formalType)
-           && (runTimeString(actual) != nullptr || isRunTimeSlice(actual));
+           && (runTimeString(actual) != nullptr || isRunTimeSlice(actual)
+               || isComposedString(actual));
+}
+
+bool BodyTranslator::isComposedString(tree_t expression) const {
+    const auto composes = [&](const auto& self, tree_t piece) -> bool {
+        while (tree_kind(piece) == T_QUALIFIED || tree_kind(piece) == T_TYPE_CONV)
+            piece = tree_value(piece);
+        if (runTimeString(piece) != nullptr || isRunTimeSlice(piece)) return true;
+        if (const std::vector<tree_t> operands = concatenated(piece); !operands.empty())
+            return std::ranges::any_of(operands,
+                                       [&](tree_t operand) { return self(self, operand); });
+        const bool image = (tree_kind(piece) == T_ATTR_REF && tree_subkind(piece) == ATTR_IMAGE)
+                           || (tree_kind(piece) == T_FCALL && tree_has_ref(piece)
+                               && tree_subkind(tree_ref(piece)) == S_TO_STRING);
+        return image && !constantBounds(piece, tree_type(piece), folder());
+    };
+    return isStringType(tree_type(expression)) && runTimeString(expression) == nullptr
+           && !isRunTimeSlice(expression) && composes(composes, expression);
+}
+
+std::optional<BodyTranslator::Value> BodyTranslator::composedToScratch(tree_t expression) {
+    // What its pieces copy into scratch stays there with it, until the caller's mark is released.
+    const std::optional<Value> held = std::exchange(messageScratch, scratchMark());
+    eir::SysTaskCall call;
+    call.kind = eir::SysTaskKind::StringFormat;
+    call.location = owner.locate(expression);
+    std::string format;
+    const bool made = messageParts(expression, format, call.arguments);
+    messageScratch = held;
+    if (!made) return std::nullopt;
+    call.formatIndex = addString(std::move(format));
+    type_t type = tree_type(expression);
+    return Value{.reg = systemFunction(std::move(call), Handle).reg,
+                 .type = Handle,
+                 .vhdlType = type,
+                 .layout = runTimeStringLayout(type, true)};
 }
 
 std::optional<BodyTranslator::Value> BodyTranslator::sliceToScratch(tree_t expression) {
@@ -395,7 +434,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::scratchActual(tree_t actual
                                                                    std::optional<Value>& mark) {
     if (const Value* string = runTimeString(actual)) return *string;
     if (!mark) mark = scratchMark();
-    return sliceToScratch(actual);
+    return isComposedString(actual) ? composedToScratch(actual) : sliceToScratch(actual);
 }
 
 BodyTranslator::Value BodyTranslator::stringComparison(const Value& left, const Value& right,

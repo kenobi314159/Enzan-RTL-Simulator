@@ -4540,7 +4540,8 @@ std::optional<BodyTranslator::Value> BodyTranslator::arrayOperator(tree_t expres
                           || kind == S_ARRAY_LE || kind == S_ARRAY_GT || kind == S_ARRAY_GE;
     for (unsigned index = 0; ordering && index < tree_params(expression); ++index) {
         tree_t operand = tree_value(tree_param(expression, index));
-        if (runTimeString(operand) != nullptr || isRunTimeSlice(operand))
+        if (runTimeString(operand) != nullptr || isRunTimeSlice(operand)
+            || isComposedString(operand))
             return runTimeStringComparison(expression, kind);
     }
     std::vector<Value> operands;

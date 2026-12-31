@@ -1789,6 +1789,7 @@ void Kernel::runSystemTask(std::uint32_t processIndex, const Activation& activat
     case eir::SysTaskKind::StringCompare:
     case eir::SysTaskKind::StringRead:
     case eir::SysTaskKind::StringMark:
+    case eir::SysTaskKind::StringFormat:
     case eir::SysTaskKind::PathName:
         ENZAN_ASSERT(false, "a system function run as a system task; run the EIR verifier");
         return;
@@ -1836,23 +1837,20 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
         return;
     }
 
-    std::uint64_t value = 0;
-    switch (descriptor.kind) {
-    // std.textio over the heap: the line `write` appends to, justified in its field.
-    case eir::SysTaskKind::LineWrite:
-    case eir::SysTaskKind::LineAppend: {
-        std::vector<FormatArgument> rest;
-        for (std::size_t index = 3; index < descriptor.arguments.size(); ++index) {
+    // What the format string makes of the arguments from `first` on.
+    const auto formatted = [&](std::size_t first) {
+        std::vector<FormatArgument> shown;
+        for (std::size_t index = first; index < descriptor.arguments.size(); ++index) {
             const codegen::SysTaskDescriptor::Argument& compiled = descriptor.arguments[index];
-            const eir::ConstBitRef shown =
+            const eir::ConstBitRef held =
                 compiled.isConstant
                     ? body.constant(compiled.location)
                     : frameAt(activation.frameOffset + compiled.location, compiled.bitWidth);
-            rest.push_back(FormatArgument{
-                .value = shown,
+            shown.push_back(FormatArgument{
+                .value = held,
                 .isSigned = compiled.isSigned,
                 .isReal = compiled.isReal,
-                .text = compiled.isString ? &scratchAt(shown.aval()[0]).text : nullptr});
+                .text = compiled.isString ? &scratchAt(held.aval()[0]).text : nullptr});
         }
         const elab::Instance& instance =
             designImage->elaboratedDesign().instances()[state.instanceIndex];
@@ -1861,14 +1859,28 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
                                     .timeScale = options.timeScale,
                                     .argumentUnit = argumentUnit(descriptor),
                                     .scopeName = scope};
+        return descriptor.hasFormat()
+                   ? formatSystemTask(body.strings[descriptor.formatIndex], shown, context)
+                   : formatDefault(shown);
+    };
+    const auto newString = [this](std::string text) -> std::uint64_t {
+        const auto length = static_cast<std::int64_t>(text.size());
+        scratch.push_back(
+            ScratchString{.left = 1, .right = length, .ascending = true, .text = std::move(text)});
+        return scratch.size();
+    };
+
+    std::uint64_t value = 0;
+    switch (descriptor.kind) {
+    // std.textio over the heap: the line `write` appends to, justified in its field.
+    case eir::SysTaskKind::LineWrite:
+    case eir::SysTaskKind::LineAppend: {
         std::string text;
         if (descriptor.kind == eir::SysTaskKind::LineAppend) {
             if (const std::string* source = lineAt(argument(3))) text = *source;
             freeLine(argument(3));
         } else {
-            text = descriptor.hasFormat()
-                       ? formatSystemTask(body.strings[descriptor.formatIndex], rest, context)
-                       : formatDefault(rest);
+            text = formatted(3);
         }
         const std::size_t field = argument(2);
         if (text.size() < field) {
@@ -2187,12 +2199,11 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
             vhdlPath(designImage->analysedDesign(), designImage->elaboratedDesign().instances(),
                      state.instanceIndex, argument(0) != 0);
         if (descriptor.hasFormat()) text += body.strings[descriptor.formatIndex];
-        const auto length = static_cast<std::int64_t>(text.size());
-        scratch.push_back(
-            ScratchString{.left = 1, .right = length, .ascending = true, .text = std::move(text)});
-        value = scratch.size();
+        value = newString(std::move(text));
         break;
     }
+
+    case eir::SysTaskKind::StringFormat: value = newString(formatted(0)); break;
 
     case eir::SysTaskKind::Random:
         if (descriptor.arguments.empty()) {

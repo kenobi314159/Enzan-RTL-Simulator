@@ -456,6 +456,10 @@ private:
     /// True when `name` is a slice of moving bounds whose length does not fold, or is none.
     [[nodiscard]] bool isMovingSlice(tree_t name) const;
 
+    /// What `expression` concatenates, from the left: the operands of `&`, or the elements of the
+    /// aggregate NVC makes of a chain of them. Empty for anything else.
+    static std::vector<tree_t> concatenated(tree_t expression);
+
     /// True when the length of `expression` is such a slice's, being one or made from one by
     /// concatenation, qualification or conversion.
     [[nodiscard]] bool hasMovingLength(tree_t expression) const;
@@ -553,8 +557,17 @@ private:
     /// length only the run knows, `m_string(1 to i)`, which a call takes as a string in scratch.
     [[nodiscard]] bool isRunTimeSlice(tree_t expression) const;
 
+    /// True when `expression` is a string made of pieces one of whose lengths only the run knows,
+    /// `"n is " & integer'image(n)`.
+    [[nodiscard]] bool isComposedString(tree_t expression) const;
+
+    /// The string `expression` is, as `isComposedString` says, made as a message is, as a new
+    /// string in scratch.
+    std::optional<Value> composedToScratch(tree_t expression);
+
     /// True when `actual`, of a parameter of `formalType`, is a string whose length only the run
-    /// knows, or a slice of one that `isRunTimeSlice` is, which the call passes in scratch.
+    /// knows, or a slice of one that `isRunTimeSlice` is, or is composed of such, which the call
+    /// passes in scratch.
     [[nodiscard]] bool passesInScratch(tree_t actual, type_t formalType) const;
 
     /// The slice `expression` is, as `isRunTimeSlice` says, copied into a new string in scratch.

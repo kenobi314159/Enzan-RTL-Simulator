@@ -35,9 +35,18 @@ std::string_view reductionOperator(tree_t declaration) {
     return {};
 }
 
-/// What `expression` concatenates, from the left: the operands of `&`, or the elements of the
-/// aggregate NVC makes of a chain of them. Empty for anything else.
-std::vector<tree_t> concatenated(tree_t expression) {
+/// The position of the character literal `literal`, `'0'` say, in the enumeration `type`.
+std::optional<unsigned> literalPosition(type_t type, std::string_view literal) {
+    type_t base = type_base_recur(type);
+    if (!type_is_enum(base)) return std::nullopt;
+    for (unsigned index = 0; index < type_enum_literals(base); ++index)
+        if (istr(tree_ident(type_enum_literal(base, index))) == literal) return index;
+    return std::nullopt;
+}
+
+} // namespace
+
+std::vector<tree_t> BodyTranslator::concatenated(tree_t expression) {
     std::vector<tree_t> operands;
     if (tree_kind(expression) == T_FCALL && tree_has_ref(expression) && tree_params(expression) == 2
         && tree_subkind(tree_ref(expression)) == S_CONCAT) {
@@ -52,17 +61,6 @@ std::vector<tree_t> concatenated(tree_t expression) {
     }
     return operands;
 }
-
-/// The position of the character literal `literal`, `'0'` say, in the enumeration `type`.
-std::optional<unsigned> literalPosition(type_t type, std::string_view literal) {
-    type_t base = type_base_recur(type);
-    if (!type_is_enum(base)) return std::nullopt;
-    for (unsigned index = 0; index < type_enum_literals(base); ++index)
-        if (istr(tree_ident(type_enum_literal(base, index))) == literal) return index;
-    return std::nullopt;
-}
-
-} // namespace
 
 BodyTranslator::Value BodyTranslator::binary(eir::Opcode opcode, const Value& left,
                                              const Value& right, eir::Type type) {

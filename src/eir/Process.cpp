@@ -67,6 +67,7 @@ bool isSystemFunction(SysTaskKind kind) noexcept {
     case SysTaskKind::StringCompare:
     case SysTaskKind::StringRead:
     case SysTaskKind::StringMark:
+    case SysTaskKind::StringFormat:
     case SysTaskKind::PathName: return true;
     default: return false;
     }
@@ -110,7 +111,8 @@ std::string_view toString(SysTaskKind kind) noexcept {
     case SysTaskKind::LineElement: return "an element of a line";
     case SysTaskKind::LineSlice: return "a slice of a line";
     case SysTaskKind::FileEnd: return "endfile";
-    case SysTaskKind::StringNew: return "a string of run-time length";
+    case SysTaskKind::StringNew:
+    case SysTaskKind::StringFormat: return "a string of run-time length";
     case SysTaskKind::StringBounds: return "the bounds of a string";
     case SysTaskKind::StringSlice: return "a part of a string";
     case SysTaskKind::StringSplice: return "an assignment to part of a string";
