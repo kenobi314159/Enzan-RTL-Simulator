@@ -822,8 +822,10 @@ the session links the two by port name.
   module it would otherwise not find, so that the instance type-checks. A generic the instance
   leaves alone is asked for as left alone, never as a value, since its default may be computed from
   the generics before it; that and arrays of any type are why a system function of that module, and
-  no expression in it, finds the widths of the ports for the instance's values. The architecture is the
-  entity's default one, since choosing another takes a `config`, which Enzan does not read.
+  no expression in it, finds the types of the ports for the instance's values. The function also gives
+  a port the type it is connected to when that holds as many bits in another shape, which other
+  simulators connect and the standard does not allow, so it comes with a warning. The architecture is
+  the entity's default one, since choosing another takes a `config`, which Enzan does not read.
 - VHDL instantiates a SystemVerilog module through a component of the module's name, bound to the
   module when no entity of that name exists — the default binding of IEEE 1076 extended to the other
   language, as commercial tools extend it. The component's generics are the module's parameters,

@@ -3423,6 +3423,36 @@ TEST_F(FrontendTest, AnUnpackedArrayParameterIsAskedForAsAnArrayOfItsElements) {
     EXPECT_EQ(asked[0].parameters[2].value, "3'b100") << "a vector's bits, its left one first";
 }
 
+TEST_F(FrontendTest, AnArrayOfAsManyBitsIsConnectedToAnotherLanguagesPortWithAWarning) {
+    // One of fewer bits is not, nor is either connected to a module's port.
+    using enzan::eir::PortDirection;
+    interfaces.push_back({.name = "sink",
+                          .parameters = {},
+                          .ports = {{.name = "Din",
+                                     .direction = PortDirection::Input,
+                                     .fourState = true,
+                                     .isSigned = false}},
+                          .widths = {{.values = {}, .ports = {{.bits = 4}}}}});
+    const std::unique_ptr<Design> design =
+        analyse("module top; logic bits [3:0]; sink u (.Din(bits)); endmodule");
+    ASSERT_NE(design, nullptr) << consumer.messages.front();
+    ASSERT_EQ(consumer.messages.size(), 1U);
+    EXPECT_NE(consumer.messages[0].find("the port 'Din' of the VHDL entity 'sink' is logic[3:0] in "
+                                        "SystemVerilog and is connected to logic$[3:0]"),
+              std::string::npos)
+        << consumer.messages[0];
+    const ModuleDefinition* top = design->findModule("top");
+    ASSERT_NE(top, nullptr);
+    ASSERT_EQ(top->instances.size(), 1U);
+    ASSERT_EQ(top->instances[0].connections.size(), 1U);
+    EXPECT_EQ(top->objects[top->instances[0].connections[0].objectIndex].name, "bits");
+
+    EXPECT_EQ(analyse("module top; logic bits [2:0]; sink u (.Din(bits)); endmodule"), nullptr);
+    EXPECT_EQ(analyse("module m (input logic [3:0] d); endmodule\n"
+                      "module top; logic bits [3:0]; m u (.d(bits)); endmodule"),
+              nullptr);
+}
+
 TEST_F(FrontendTest, AParameterNoGenericCanTakeIsRefusedByName) {
     // Of a record's generic, which no value of SystemVerilog sets; one left alone is no error.
     // What else would be said of an instance whose ports have no widths yet is not.

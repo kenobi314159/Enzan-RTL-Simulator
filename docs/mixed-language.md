@@ -101,6 +101,10 @@ outer signal, which resolves them with its other drivers by its own language's r
 signal's value is what the inner side reads. A port released to `'Z'` on one side therefore lets
 the other side's drivers through.
 
+A VHDL port takes an array or a structure of another shape than its own when it holds as many bits,
+`logic x [17:0]` for a `std_logic_vector(17 downto 0)`, bit by bit with the left element first. The
+standard does not allow it and other simulators do, so it comes with a warning (ENZ1015).
+
 A SystemVerilog input that a VHDL instance leaves open takes the default its component declares,
 and is not connected when the component declares none. A default for a port the module lacks is
 left out, as one of its generics is.
@@ -147,7 +151,9 @@ language's library with `--vpi` or `--vhpi` and names the other in `GPI_EXTRA`.
 
 | Code | Meaning |
 |---|---|
+| ENZ1004 | a parameter is set to what the VHDL generic of its name cannot take |
 | ENZ1011 | a module has no parameter for a generic the VHDL instance maps |
+| ENZ1015 | a VHDL port is connected to an array of as many bits in another shape |
 | ENZ2005 | a generic set from SystemVerilog, or a port of an unconstrained type, that is not supported yet |
 | ENZ3016 | a port of a type that cannot cross between the languages yet |
 | ENZ3017 | a module has no port of the name the instance of the other language connects |

@@ -9,6 +9,7 @@
 #include "eir/BitOps.h"
 #include "eir/Module.h"
 #include "eir/Verifier.h"
+#include "frontend/sv/ConnectedType.h"
 #include "frontend/sv/DeadCode.h"
 #include "frontend/sv/DefParams.h"
 #include "frontend/sv/FileNameArguments.h"
@@ -2966,6 +2967,31 @@ void addRequest(std::vector<eir::UnitRequest>& asked, eir::UnitRequest request) 
     if (!known) asked.push_back(std::move(request));
 }
 
+/// The type SystemVerilog has for the port `index` of `unit` in `body`, an instance's: as wide as
+/// the row of the unit's widths for the instance's values says, or one bit wide when there is
+/// none.
+const ast::Type& ownPortType(const eir::UnitInterface& unit, std::size_t index,
+                             const ast::InstanceBodySymbol& body) {
+    const eir::UnitInterface::Port& port = unit.ports[index];
+    ast::Compilation& compilation = body.getCompilation();
+    if (port.isReal) return compilation.getRealType();
+
+    eir::UnitInterface::PortWidth shape;
+    std::string refused;
+    if (const std::optional<eir::UnitRequest> request = requestOf(body, unit, refused)) {
+        const eir::UnitInterface::Widths* row = rowFor(unit, *request);
+        if (row != nullptr && index < row->ports.size()) shape = row->ports[index];
+    }
+    slang::bitmask<ast::IntegralFlags> flags;
+    if (port.fourState) flags |= ast::IntegralFlags::FourState;
+    if (port.isSigned) flags |= ast::IntegralFlags::Signed;
+    const ast::Type& element = compilation.getType(shape.bits, flags);
+    if (!port.unpacked) return element;
+    return ast::FixedSizeUnpackedArrayType::fromDim(
+        compilation, ast::ASTContext(body, ast::LookupLocation::max), element,
+        slang::ConstantRange(shape.left, shape.right), slang::SourceRange());
+}
+
 /// What every instance of one of `interfaces` in a design asks for, found without translating it.
 class StandInInstances : public ast::ASTVisitor<StandInInstances, ast::VisitFlags::Symbols> {
 public:
@@ -2978,8 +3004,10 @@ public:
             std::string refused;
             if (std::optional<eir::UnitRequest> request =
                     requestOf(instance.body, *unit, refused)) {
-                guessed = guessed || rowFor(*unit, *request) == nullptr;
+                const bool known = rowFor(*unit, *request) != nullptr;
+                guessed = guessed || !known;
                 addRequest(asked, std::move(*request));
+                if (known) compareShapes(instance, *unit);
             } else if (const ast::Symbol* parameter = instance.body.find(refused);
                        parameter != nullptr && parameter->kind == ast::SymbolKind::Parameter
                        && !parameter->as<ast::ParameterSymbol>().getValue().bad()) {
@@ -3007,64 +3035,74 @@ public:
 
     std::vector<Refusal> refusals;
 
+    /// A port an instance connects to a type that differs from its own in its shape only.
+    struct Mismatch {
+        slang::SourceLocation location;
+        std::string unit;
+        std::string port;
+        std::string own;
+        std::string actual;
+    };
+
+    std::vector<Mismatch> mismatches;
+
 private:
+    /// Adds to `mismatches` each port of `instance`, of `unit`, whose type is not its own.
+    void compareShapes(const ast::InstanceSymbol& instance, const eir::UnitInterface& unit) {
+        const std::span<const ast::Symbol* const> ports = instance.body.getPortList();
+        for (std::size_t index = 0; index < unit.ports.size() && index < ports.size(); ++index) {
+            const ast::Type& own = ownPortType(unit, index, instance.body);
+            const ast::Type& type = ports[index]->as<ast::PortSymbol>().getType();
+            if (!differsInShapeOnly(own, type)) continue;
+            mismatches.push_back({.location = instance.location,
+                                  .unit = unit.name,
+                                  .port = std::string(ports[index]->name),
+                                  .own = own.toString(),
+                                  .actual = type.toString()});
+        }
+    }
+
     const std::vector<eir::UnitInterface>* interfaces;
 };
 
-/// `$enzan$port(<port>, <what>)`, in a unit's module: the width of the port, or for `what` 1 or 2
-/// its left or its right bound, in the row of the unit's widths for the values the instance
-/// around the call has; or 1, 0 and 0 when there is none.
+/// `$enzan$port(<port>)`, in a unit's module: a value of the port's type in the instance around the
+/// call, which is `ownPortType`, or what the instance connects when that `differsInShapeOnly`.
 ///
-/// The values are compared here rather than by an expression in the module's text, since no
-/// expression tells a parameter left at its default from one set to the same value, nor compares
-/// arrays of any type.
-class PortShape final : public ast::SimpleSystemSubroutine {
+/// The type is found here rather than by expressions in the module's text, since no expression
+/// tells a parameter left at its default from one set to the same value, compares arrays of any
+/// type, or sees what a port is connected to.
+class PortType final : public ast::SystemSubroutine {
 public:
-    PortShape(const std::vector<eir::UnitInterface>& units, const ast::Type& integer)
-        : SimpleSystemSubroutine("$enzan$port", ast::SubroutineKind::Function, 2,
-                                 {&integer, &integer}, integer, false),
-          interfaces(&units) {}
+    explicit PortType(const std::vector<eir::UnitInterface>& units)
+        : SystemSubroutine("$enzan$port", ast::SubroutineKind::Function), interfaces(&units) {}
 
-    slang::ConstantValue eval(ast::EvalContext& context, const Args& args, slang::SourceRange,
-                              const ast::CallExpression::SystemCallInfo& call) const final {
-        const slang::ConstantValue port = args[0]->eval(context);
-        const slang::ConstantValue what = args[1]->eval(context);
+    const ast::Type& checkArguments(const ast::ASTContext& context, const Args& args,
+                                    slang::SourceRange, const ast::Expression*) const final {
+        ast::EvalContext evaluation(context);
+        const slang::ConstantValue port = args[0]->eval(evaluation);
         const auto index = static_cast<std::size_t>(port.integer().as<std::int32_t>().value_or(0));
-        const std::int32_t part = what.integer().as<std::int32_t>().value_or(0);
-
-        eir::UnitInterface::PortWidth shape;
-        const auto& body = call.scope->asSymbol().as<ast::InstanceBodySymbol>();
+        const auto& body = context.scope->asSymbol().as<ast::InstanceBodySymbol>();
         const auto unit =
             std::ranges::find(*interfaces, body.getDefinition().name, &eir::UnitInterface::name);
-        std::string refused;
-        if (const std::optional<eir::UnitRequest> request = requestOf(body, *unit, refused)) {
-            const eir::UnitInterface::Widths* row = rowFor(*unit, *request);
-            if (row != nullptr && index < row->ports.size()) shape = row->ports[index];
-        }
-        const std::int64_t value = part == 0   ? std::int64_t{shape.bits}
-                                   : part == 1 ? std::int64_t{shape.left}
-                                               : std::int64_t{shape.right};
-        return slang::SVInt(32, static_cast<std::uint64_t>(value), true);
+        const ast::Type& own = ownPortType(*unit, index, body);
+        const ast::Type* actual =
+            body.parentInstance == nullptr ? nullptr : connectedType(*body.parentInstance, index);
+        return actual != nullptr && differsInShapeOnly(own, *actual) ? *actual : own;
+    }
+
+    /// Only the type of a call is ever asked for.
+    slang::ConstantValue eval(ast::EvalContext&, const Args&, slang::SourceRange,
+                              const ast::CallExpression::SystemCallInfo&) const final {
+        return nullptr;
     }
 
 private:
     const std::vector<eir::UnitInterface>* interfaces;
 };
 
-/// The name of the local parameter of a unit's module that is its port `port`'s width.
-std::string widthParameterName(std::size_t port) {
-    return std::format("enzan$width${}", port);
-}
-
-/// The name of the local parameter of a unit's module that is its unpacked port `port`'s `which`
-/// bound, `left` or `right`.
-std::string boundParameterName(std::size_t port, std::string_view which) {
-    return std::format("enzan${}${}", which, port);
-}
-
-/// A module standing for each of `interfaces`, with its parameters and its ports, each port as wide
-/// as the row of its width table the instance's values select, or one bit wide when none does: what
-/// instances of the unit are checked against, which is never translated (`eir::UnitInterface`).
+/// A module standing for each of `interfaces`, with its parameters and its ports, each of the type
+/// `PortType` finds: what instances of the unit are checked against, which is never translated
+/// (`eir::UnitInterface`).
 std::string interfaceText(const std::vector<eir::UnitInterface>& interfaces) {
     using Kind = eir::UnitInterface::Kind;
     std::string text;
@@ -3095,38 +3133,14 @@ std::string interfaceText(const std::vector<eir::UnitInterface>& interfaces) {
                 parameter.value ? std::format("= {}", *parameter.value) : std::string()));
         }
 
-        // Each port's width, an unpacked one's element's, and an unpacked one's bounds.
-        for (std::size_t port = 0; port < unit.ports.size(); ++port) {
-            const auto shape = [&](const std::string& name, int what) {
-                declarations.push_back(std::format("localparam int {}= $enzan$port({}, {})",
-                                                   escapedName(name), port, what));
-            };
-            shape(widthParameterName(port), 0);
-            if (unit.ports[port].unpacked) {
-                shape(boundParameterName(port, "left"), 1);
-                shape(boundParameterName(port, "right"), 2);
-            }
-        }
-
         std::vector<std::string> ports;
         for (std::size_t index = 0; index < unit.ports.size(); ++index) {
             const eir::UnitInterface::Port& port = unit.ports[index];
-            const char* direction = "input";
-            if (port.direction == eir::PortDirection::Output) direction = "output";
-            if (port.direction == eir::PortDirection::InOut) direction = "inout";
-            const std::string dimension =
-                port.unpacked
-                    ? std::format(" [{}:{}]", escapedName(boundParameterName(index, "left")),
-                                  escapedName(boundParameterName(index, "right")))
-                    : std::string();
-            if (port.isReal) {
-                ports.push_back(std::format("{} real {}", direction, escapedName(port.name)));
-            } else {
-                ports.push_back(std::format(
-                    "{} {}{}[{}- 1:0] {}{}", direction, port.fourState ? "logic " : "bit ",
-                    port.isSigned ? "signed " : "", escapedName(widthParameterName(index)),
-                    escapedName(port.name), dimension));
-            }
+            const char* direction = "input var";
+            if (port.direction == eir::PortDirection::Output) direction = "output var";
+            if (port.direction == eir::PortDirection::InOut) direction = "inout wire";
+            ports.push_back(std::format("{} type($enzan$port({})) {}", direction, index,
+                                        escapedName(port.name)));
         }
 
         const auto joined = [](const std::vector<std::string>& parts) {
@@ -3351,8 +3365,7 @@ std::unique_ptr<eir::Design> analyse(const Options& options, SourceManager& sour
         compilation.addSyntaxTree(tree);
 
     if (!options.interfaces.empty()) {
-        compilation.addSystemSubroutine(
-            std::make_shared<PortShape>(options.interfaces, compilation.getIntType()));
+        compilation.addSystemSubroutine(std::make_shared<PortType>(options.interfaces));
     }
 
     // slang's diagnostics are dramatically better than most commercial tools', and
@@ -3401,6 +3414,10 @@ std::unique_ptr<eir::Design> analyse(const Options& options, SourceManager& sour
         for (const StandInInstances::Refusal& refusal : instances.refusals) {
             diagnostics.report(DiagCode::UnsupportedConstruct, locationOf(refusal.location),
                                refusalOf(refusal.unit, refusal.parameter));
+        }
+        for (const StandInInstances::Mismatch& mismatch : instances.mismatches) {
+            diagnostics.report(DiagCode::PortShapeDiffers, locationOf(mismatch.location),
+                               mismatch.port, mismatch.unit, mismatch.own, mismatch.actual);
         }
         refused = !instances.refusals.empty();
         hasError = refused;

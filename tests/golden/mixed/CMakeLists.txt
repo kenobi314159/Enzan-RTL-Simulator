@@ -115,6 +115,15 @@ set_tests_properties(
              FAIL_REGULAR_EXPRESSION ": (error|fatal|warning): "
              TIMEOUT 60)
 
+# VHDL ports connected to arrays and a structure of another shape and as many bits, each with a
+# warning. Without a differential run: the standard does not allow it, and Icarus Verilog refuses it.
+add_test(NAME golden.mixed.port_shapes
+         COMMAND enzan --top tb "${CMAKE_CURRENT_SOURCE_DIR}/port_shapes.sv"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/port_shapes.vhd")
+set_tests_properties(
+  golden.mixed.port_shapes PROPERTIES PASS_REGULAR_EXPRESSION "PASS port_shapes"
+                                      FAIL_REGULAR_EXPRESSION ": (error|fatal): " TIMEOUT 60)
+
 # What VHDL gives a SystemVerilog input from the start is an event there. Without a differential
 # run: VHDL has no such event of its own for a design all in VHDL to show.
 add_test(NAME golden.mixed.time_zero
