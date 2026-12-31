@@ -35,6 +35,24 @@ std::string_view reductionOperator(tree_t declaration) {
     return {};
 }
 
+/// How many elements a digit of the string `declaration`, a function of a vector, makes stands
+/// for: 4 for std_logic_1164's `to_hstring` and numeric_std's, 1 for `to_string`.
+std::optional<unsigned> digitWidth(tree_t declaration) {
+    switch (tree_subkind(declaration)) {
+    case S_TO_STRING: return 1;
+    case S_TO_OSTRING_BITVEC: return 3;
+    case S_TO_HSTRING_BITVEC: return 4;
+    default: break;
+    }
+    if (!tree_has_ident2(declaration)
+        || !std::string_view(istr(tree_ident2(declaration))).starts_with("IEEE."))
+        return std::nullopt;
+    const std::string_view name = istr(tree_ident(declaration));
+    if (name == "TO_OSTRING") return 3;
+    if (name == "TO_HSTRING") return 4;
+    return std::nullopt;
+}
+
 /// The position of the character literal `literal`, `'0'` say, in the enumeration `type`.
 std::optional<unsigned> literalPosition(type_t type, std::string_view literal) {
     type_t base = type_base_recur(type);
@@ -354,25 +372,26 @@ bool BodyTranslator::movingSignalAssignment(tree_t statement) {
     return true;
 }
 
-std::optional<BodyTranslator::Value> BodyTranslator::movingReduction(tree_t call, tree_t operand) {
-    tree_t declaration = tree_ref(call);
-    // The array the slice is of bounds what it can hold.
+std::optional<Layout> BodyTranslator::slicedArray(tree_t operand) {
     tree_t slice = operand;
     while (tree_kind(slice) == T_QUALIFIED || tree_kind(slice) == T_TYPE_CONV)
         slice = tree_value(slice);
+    if (tree_kind(slice) != T_ARRAY_SLICE) return std::nullopt;
+    if (const std::optional<Folder::Range> bounds = folder().boundsOf(tree_value(slice)))
+        return arrayLayout(*bounds, type_elem(tree_type(operand)), folder());
+    if (!designatesStorage(tree_value(slice))) return std::nullopt;
+    const std::optional<Place> whole = place(tree_value(slice));
+    return whole ? std::optional(whole->layout) : std::nullopt;
+}
+
+std::optional<BodyTranslator::Value> BodyTranslator::movingReduction(tree_t call, tree_t operand) {
+    tree_t declaration = tree_ref(call);
     const std::string_view name = reductionOperator(declaration);
     const bool conjunction = name == "and" || name == "nand";
     type_t elementType = type_elem(tree_type(operand));
     const std::optional<unsigned> neutral =
         literalPosition(elementType, conjunction ? "'1'" : "'0'");
-    std::optional<Layout> array;
-    if (tree_kind(slice) == T_ARRAY_SLICE) {
-        if (const std::optional<Folder::Range> bounds = folder().boundsOf(tree_value(slice)))
-            array = arrayLayout(*bounds, elementType, folder());
-        else if (designatesStorage(tree_value(slice))) {
-            if (const std::optional<Place> whole = place(tree_value(slice))) array = whole->layout;
-        }
-    }
+    const std::optional<Layout> array = slicedArray(operand);
     if (!neutral || !array || !array->isArray()) {
         fail(operand, "a reduction of a value of this length");
         return std::nullopt;
@@ -395,6 +414,135 @@ std::optional<BodyTranslator::Value> BodyTranslator::movingReduction(tree_t call
     std::optional<Value> result = this->call(call);
     standingFor.erase(operand);
     return result;
+}
+
+std::optional<unsigned> BodyTranslator::movingDigits(tree_t call) const {
+    if (tree_kind(call) != T_FCALL || !tree_has_ref(call) || tree_params(call) != 1)
+        return std::nullopt;
+    tree_t operand = tree_value(tree_param(call, 0));
+    if (standingFor.contains(operand) || !hasMovingLength(operand)) return std::nullopt;
+    return digitWidth(tree_ref(call));
+}
+
+std::optional<BodyTranslator::Value>
+BodyTranslator::movingDigitsToScratch(tree_t call, tree_t operand, unsigned digit) {
+    // The text of the whole array the slice is of, its elements in the lowest positions and zeros
+    // above them, ends in the slice's own; which is as many of its last digits as hold the slice.
+    type_t elementType = type_elem(tree_type(operand));
+    const std::optional<Layout> array = slicedArray(operand);
+    const std::optional<unsigned> zero = literalPosition(elementType, "'0'");
+    const std::optional<unsigned> open = literalPosition(elementType, "'Z'");
+    if (!array || !array->isArray() || !array->inner.empty() || array->elementBits != 8 || !zero) {
+        fail(operand, "the digits of a value of this length");
+        return std::nullopt;
+    }
+    const std::int64_t digits = (array->index.length() + digit - 1) / digit;
+    const std::optional<Layout> padded =
+        arrayLayout(Folder::Range{.left = (digits * digit) - 1, .right = 0, .ascending = false},
+                    elementType, folder());
+    if (!padded) return std::nullopt;
+    const eir::Type wide = padded->storage;
+    const std::optional<MovingValue> value = movingValue(operand, wide.bitWidth());
+    if (!value) return std::nullopt;
+
+    // A first digit of fewer elements is filled with zeros, or with 'Z' after a leading one, as
+    // std_logic_1164 fills it.
+    const auto filled = [&](unsigned position) {
+        eir::BitVector bits = eir::BitVector::filled(wide.bitWidth(), eir::Logic::Zero);
+        for (std::uint32_t bit = 0; bit < wide.bitWidth(); ++bit)
+            if (((position >> (bit % 8)) & 1U) != 0) bits.set(bit, eir::Logic::One);
+        return constantArray(bits, *padded, nullptr);
+    };
+    const Value filler = filled(*zero);
+    if (open) {
+        const eir::Type one = eir::Type::bits(8, false, false);
+        const Value first =
+            binary(eir::Opcode::Subtract, value->bits, constant(8, Count, nullptr), Count);
+        const Value leading{.reg = newRegister(one), .type = one, .vhdlType = nullptr};
+        emit(eir::Instruction::make(eir::Opcode::PartSelect, eir::Operand::reg(leading.reg),
+                                    eir::Operand::reg(value->aligned.reg),
+                                    eir::Operand::reg(first.reg)));
+        const std::uint32_t isOpen =
+            compare(eir::Opcode::Equal, leading, constant(*open, one, nullptr));
+        const std::uint32_t fill = newBlock("digits-open");
+        const std::uint32_t join = newBlock("digits-filled");
+        emit(eir::Instruction::make(eir::Opcode::BranchIf, {}, eir::Operand::reg(isOpen),
+                                    eir::Operand::block(fill), eir::Operand::block(join)));
+        selectBlock(fill);
+        emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(filler.reg),
+                                    eir::Operand::reg(filled(*open).reg)));
+        jump(join);
+        selectBlock(join);
+    }
+    const Value above = binary(eir::Opcode::ShiftLeft, filler, value->bits, wide);
+    Value whole = binary(eir::Opcode::Or, value->aligned, above, wide);
+    whole.layout = *padded;
+    whole.vhdlType = tree_type(operand);
+
+    tree_t named = call == nullptr ? operand : tree_value(tree_param(call, 0));
+    standingFor.insert_or_assign(named, whole);
+    const std::optional<Value> text =
+        digit == 1 ? characterString(named, std_type(nullptr, STD_STRING)) : this->call(call);
+    standingFor.erase(named);
+    if (!text) return std::nullopt;
+
+    // The last `(length + digit - 1) / digit` characters, `length` the slice's.
+    const Value elements =
+        binary(eir::Opcode::Divide, value->bits, constant(8, Count, nullptr), Count);
+    const Value rounded =
+        binary(eir::Opcode::Add, elements, constant(digit - 1, Count, nullptr), Count);
+    const Value shown =
+        binary(eir::Opcode::Divide, rounded, constant(digit, Count, nullptr), Count);
+    const Value before = constant(text->layout.index.left + digits, Count, nullptr);
+    const Value from = binary(eir::Opcode::Subtract, before, shown, Count);
+    return arrayToScratch(*text, from, constant(text->layout.index.right, Count, nullptr),
+                          call == nullptr ? operand : call);
+}
+
+std::optional<bool> BodyTranslator::movingWrite(tree_t statement, tree_t declaration,
+                                                const std::vector<tree_t>& actuals) {
+    const std::string_view full = istr(tree_ident2(declaration));
+    if (!full.starts_with("IEEE.") || actuals.size() != 4 || !hasMovingLength(actuals[1]))
+        return std::nullopt;
+    const std::string_view name = istr(tree_ident(declaration));
+    unsigned digit = 0;
+    if (name == "WRITE") digit = 1;
+    if (name == "OWRITE") digit = 3;
+    if (name == "HWRITE") digit = 4;
+    if (digit == 0) return std::nullopt;
+
+    // `write(l, to_hstring(value), justified, field)` is the whole of hwrite's body.
+    tree_t shown = nullptr;
+    if (digit != 1) {
+        tree_t body = subprogramBody(declaration);
+        if (body == nullptr || tree_stmts(body) != 1) return std::nullopt;
+        tree_t inner = tree_stmt(body, 0);
+        if (tree_kind(inner) != T_PCALL || tree_params(inner) < 2) return std::nullopt;
+        shown = tree_value(tree_param(inner, 1));
+        if (tree_kind(shown) != T_FCALL || !tree_has_ref(shown) || tree_params(shown) != 1
+            || digitWidth(tree_ref(shown)) != digit)
+            return std::nullopt;
+    }
+    const std::optional<Value> line = expression(actuals[0]);
+    const std::optional<Value> justified = expression(actuals[2]);
+    const std::optional<Value> field = expression(actuals[3]);
+    if (!line || !justified || !field) return false;
+    const Value mark = scratchMark();
+    const std::optional<Value> text = movingDigitsToScratch(shown, actuals[1], digit);
+    if (!text) return false;
+    const auto argument = [](const Value& from) {
+        return eir::SysTaskArgument{.value = eir::Operand::reg(from.reg), .type = from.type};
+    };
+    eir::SysTaskCall write;
+    write.kind = eir::SysTaskKind::LineWrite;
+    write.location = owner.locate(statement);
+    write.formatIndex = addString("%s");
+    write.arguments = {
+        argument(*line), argument(*justified), argument(*field),
+        eir::SysTaskArgument{.value = eir::Operand::reg(text->reg), .type = eir::Type::string()}};
+    const Value written = systemFunction(std::move(write), eir::Type::bits(64, false, false));
+    releaseScratch(mark);
+    return assignWhole(actuals[0], written);
 }
 
 bool BodyTranslator::isMovingReduction(tree_t call) const {

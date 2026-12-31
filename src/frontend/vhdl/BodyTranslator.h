@@ -517,6 +517,23 @@ private:
     /// that of a value of a fixed length, with elements that change nothing above.
     std::optional<Value> movingReduction(tree_t call, tree_t operand);
 
+    /// The array `operand`, a slice of run-time length, is of, which bounds what it can hold.
+    std::optional<Layout> slicedArray(tree_t operand);
+
+    /// How many elements of its operand a character of `call` stands for, when it is a call of
+    /// `to_string`, `to_ostring` or `to_hstring` with a value of run-time length; otherwise
+    /// nothing.
+    [[nodiscard]] std::optional<unsigned> movingDigits(tree_t call) const;
+
+    /// What `call`, one `movingDigits` says is, makes of `operand`, as a new string in scratch.
+    /// Each character stands for `digit` elements. For one, `call` may be null.
+    std::optional<Value> movingDigitsToScratch(tree_t call, tree_t operand, unsigned digit);
+
+    /// Runs `statement`, a call of one of ieee's `write`, `owrite` and `hwrite`, of a value of
+    /// run-time length; nothing when it is no such call.
+    std::optional<bool> movingWrite(tree_t statement, tree_t declaration,
+                                    const std::vector<tree_t>& actuals);
+
     /// True when `call` is such a reduction.
     [[nodiscard]] bool isMovingReduction(tree_t call) const;
 
@@ -596,6 +613,10 @@ private:
     /// The slice `expression` is, of a string in scratch or one composed there, as a new string in
     /// scratch.
     std::optional<Value> cutToScratch(tree_t expression);
+
+    /// The characters of `array`, an array of characters, from the index `left` to `right`, in the
+    /// array's direction, as a new string in scratch.
+    Value arrayToScratch(const Value& array, const Value& left, const Value& right, tree_t where);
 
     /// Writes `string` back into the slice `expression` is, an `out` or `inout` actual's.
     bool sliceFromScratch(tree_t expression, const Value& string);

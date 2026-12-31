@@ -2185,6 +2185,18 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
         }
     }
 
+    // `to_hstring` and its like of a slice of run-time length.
+    if (const std::optional<unsigned> digit = movingDigits(message)) {
+        if (!messageScratch) messageScratch = scratchMark();
+        const std::optional<Value> digits =
+            movingDigitsToScratch(message, tree_value(tree_param(message, 0)), *digit);
+        if (!digits) return false;
+        format += "%s";
+        arguments.push_back(eir::SysTaskArgument{.value = eir::Operand::reg(digits->reg),
+                                                 .type = eir::Type::string()});
+        return true;
+    }
+
     // The characters a line holds, `l.all`.
     if (isDereferencedLine(message)) {
         if (!messageScratch) messageScratch = scratchMark();
@@ -2388,6 +2400,12 @@ bool BodyTranslator::procedureCall(tree_t statement) {
         emit(eir::Instruction::make(eir::Opcode::SysTask, {},
                                     eir::Operand::sysCall(addSysCall(std::move(call)))));
         return true;
+    }
+    if (std::string_view(istr(tree_ident(declaration))).ends_with("WRITE")) {
+        const std::optional<std::vector<tree_t>> actuals = actualsOf(statement, declaration);
+        if (!actuals) return false;
+        if (const std::optional<bool> written = movingWrite(statement, declaration, *actuals))
+            return *written;
     }
     return callSubprogram(statement, declaration).has_value();
 }

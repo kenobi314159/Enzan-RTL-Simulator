@@ -345,6 +345,7 @@ bool BodyTranslator::isComposedString(tree_t expression) const {
             piece = tree_value(piece);
         if (runTimeString(piece) != nullptr || isRunTimeSlice(piece) || isDereferencedLine(piece))
             return true;
+        if (movingDigits(piece)) return true;
         if (const std::vector<tree_t> operands = concatenated(piece); !operands.empty())
             return std::ranges::any_of(operands,
                                        [&](tree_t operand) { return self(self, operand); });
@@ -399,20 +400,27 @@ std::optional<BodyTranslator::Value> BodyTranslator::sliceToScratch(tree_t expre
     const std::optional<Value> left = this->expression(tree_left(range));
     const std::optional<Value> right = this->expression(tree_right(range));
     if (!left || !right) return std::nullopt;
+    Value made = arrayToScratch(*array, *left, *right, expression);
+    made.vhdlType = tree_type(expression);
+    return made;
+}
 
+BodyTranslator::Value BodyTranslator::arrayToScratch(const Value& array, const Value& left,
+                                                     const Value& right, tree_t where) {
+    const Layout& layout = array.layout;
     eir::SysTaskCall call;
     call.kind = eir::SysTaskKind::StringFromArray;
-    call.location = owner.locate(expression);
+    call.location = owner.locate(where);
     const Value up =
         constant(layout.index.ascending ? 1 : 0, eir::Type::bits(1, false, false), nullptr);
-    call.arguments = {argumentOf(array->reg, array->type),
+    call.arguments = {argumentOf(array.reg, array.type),
                       argumentOf(constant(layout.index.left, Index, nullptr).reg, Index),
                       argumentOf(constant(layout.index.right, Index, nullptr).reg, Index),
-                      argumentOf(resize(*left, 64).reg, Index),
-                      argumentOf(resize(*right, 64).reg, Index),
+                      argumentOf(resize(left, 64).reg, Index),
+                      argumentOf(resize(right, 64).reg, Index),
                       argumentOf(up.reg, up.type)};
     const Value made = systemFunction(std::move(call), Handle);
-    type_t type = tree_type(expression);
+    type_t type = std_type(nullptr, STD_STRING);
     return Value{.reg = made.reg,
                  .type = Handle,
                  .vhdlType = type,
