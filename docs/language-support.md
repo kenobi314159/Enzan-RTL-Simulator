@@ -26,7 +26,7 @@ keyword, such as `logic`, `bit`, `int` or `final`, which then has to be renamed.
   `assign` and `deassign`; delayed writes to a whole signal or a selected part.
 - Immediate assertions, and concurrent assertions declared in a module: `assert`, `assume` and
   `cover property` of booleans joined by fixed delays (`a ##2 b`) and consecutive repetitions
-  (`b[*3]`), with one `|->` or `|=>`, `disable iff`, a default clocking block, named properties
+  (`b[*3]`), with one `|->` or `|=>`, `not` around the property or the consequent, `disable iff`, a default clocking block, named properties
   and sequences, and `$past`, `$rose`, `$fell`, `$stable`, `$changed` and `$sampled`.
 - `$display` and its family, files written and read, `$readmemh` and `$readmemb`, `$random`,
   `$urandom` and `$urandom_range`; `$time`, `$stime`, `$realtime`, `$bits`, `$clog2`,
@@ -41,7 +41,7 @@ keyword, such as `logic`, `bit`, `int` or `final`, which then has to be renamed.
   queues and unpacked unions.
 - `fork`, a recursive function, `ref` arguments and DPI.
 - Concurrent assertions beyond the subset above: a range of delays (`##[1:3]`), goto and
-  non-consecutive repetitions, the property operators (`not`, `and`, `until`, `s_eventually` and
+  non-consecutive repetitions, the property operators (`and`, `until`, `s_eventually` and
   the rest), local variables, `restrict`, and a concurrent assertion inside a procedure; deferred
   assertions (`assert #0`, `assert final`).
 - An event control whose expression reads a variable local to the process or subprogram, or has a

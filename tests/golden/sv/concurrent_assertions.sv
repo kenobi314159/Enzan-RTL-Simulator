@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Concurrent assertions (IEEE 1800 section 16): overlapped and non-overlapped implication,
-// sequences of booleans joined by fixed delays and repeated, a property with no implication, a
+// sequences of booleans joined by fixed delays and repeated, `not`, a property with no implication, a
 // named property with arguments and a named sequence, `disable iff` ending attempts in flight,
 // the sampled value functions, a default clocking block, `cover` and `assume`, an action block,
 // which runs after the time slot's non-blocking assignments, and a tick in the first time slot.
@@ -62,6 +62,16 @@ module tb;
     c10: cover property (a ##1 b) pass[10]++;
     m11: assume property ($changed(a) |-> !c) pass[11]++; else fail[11]++;
 
+    // `not` turns over a consequent, a sequence and an implication, whose vacuous success is then a
+    // failure, each the mirror of an assertion above.
+    int not_pass[6], not_fail[6];
+    n0: assert property (a |-> not b) not_pass[0]++; else not_fail[0]++;
+    n1: assert property (a |=> not b) not_pass[1]++; else not_fail[1]++;
+    n2: assert property (not (a ##1 b)) not_pass[2]++; else not_fail[2]++;
+    n3: assert property (not (a |-> b)) not_pass[3]++; else not_fail[3]++;
+    n4: assert property (not (not implies_next(a, b))) not_pass[4]++; else not_fail[4]++;
+    n5: cover property (a |-> not b) not_pass[5]++;
+
     // A failing action block sees what the slot's non-blocking assignments wrote.
     a12: assert property (a |-> c) else if (seen < 0) seen = tick_count;
 
@@ -79,8 +89,17 @@ module tb;
     initial begin
         static int expected_pass[12] = '{13, 15, 14, 14, 12, 14, 16, 13, 16, 14, 6, 13};
         static int expected_fail[12] = '{3, 1, 2, 2, 1, 2, 0, 3, 0, 2, 0, 3};
+        static int expected_not_pass[6] = '{12, 10, 10, 3, 15, 3};
+        static int expected_not_fail[6] = '{4, 6, 6, 13, 1, 0};
         repeat (Ticks) @(posedge clk);
         #1;
+        for (int i = 0; i < 6; i++) begin
+            if (not_pass[i] != expected_not_pass[i] || not_fail[i] != expected_not_fail[i]) begin
+                $display("FAIL not %0d: %0d passes and %0d failures, expected %0d and %0d", i,
+                         not_pass[i], not_fail[i], expected_not_pass[i], expected_not_fail[i]);
+                errors++;
+            end
+        end
         for (int i = 0; i < 12; i++) begin
             if (pass[i] != expected_pass[i] || (i != 10 && fail[i] != expected_fail[i])) begin
                 $display("FAIL assertion %0d: %0d passes and %0d failures, expected %0d and %0d",

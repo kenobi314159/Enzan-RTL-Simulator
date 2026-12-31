@@ -1101,7 +1101,7 @@ TEST_F(FrontendTest, RefusesAConcurrentAssertionOutsideItsSubset) {
         {"assert property (@(posedge clk) a |-> ##[1:3] b);", "a delay of a range of ticks"},
         {"assert property (@(posedge clk) a[->2] |-> b);", "a repetition other than"},
         {"assert property (a |-> b);", "a concurrent assertion with no clock"},
-        {"assert property (@(posedge clk) not (a |-> b));", "this property operator"},
+        {"assert property (@(posedge clk) nexttime b);", "this property operator"},
         {"always @(posedge clk) assert property (a);", "a concurrent assertion inside a procedure"},
         {"initial if ($rose(a)) $display(\"rose\");", "$rose outside a concurrent assertion"},
     };
