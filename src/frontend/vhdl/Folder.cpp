@@ -37,6 +37,30 @@ std::optional<std::int64_t> roundedReal(double value) {
     return static_cast<std::int64_t>(rounded);
 }
 
+/// The operators of a real and a value of another type: a physical value scaled by a real, which is
+/// the physical value nearest (IEEE 1076 section 9.2.7), and universal_real by universal_integer.
+bool isMixedReal(subprogram_kind_t kind) {
+    return kind == S_MUL_PR || kind == S_MUL_RP || kind == S_DIV_PR || kind == S_MUL_RI
+           || kind == S_MUL_IR || kind == S_DIV_RI;
+}
+
+std::optional<std::int64_t> mixedRealCall(subprogram_kind_t kind, std::int64_t left,
+                                          std::int64_t right) {
+    switch (kind) {
+    case S_MUL_PR: return roundedReal(static_cast<double>(left) * realOf(right));
+    case S_MUL_RP: return roundedReal(realOf(left) * static_cast<double>(right));
+    case S_DIV_PR:
+        if (realOf(right) == 0.0) return std::nullopt;
+        return roundedReal(static_cast<double>(left) / realOf(right));
+    case S_MUL_RI: return realCode(realOf(left) * static_cast<double>(right));
+    case S_MUL_IR: return realCode(static_cast<double>(left) * realOf(right));
+    case S_DIV_RI:
+        if (right == 0) return std::nullopt;
+        return realCode(realOf(left) / static_cast<double>(right));
+    default: return std::nullopt;
+    }
+}
+
 } // namespace
 
 bool isForeign(tree_t declaration) {
@@ -210,8 +234,7 @@ std::optional<std::int64_t> Folder::integer(tree_t expression) const {
 
 std::optional<std::int64_t> Folder::realCall(subprogram_kind_t kind,
                                              const std::vector<std::int64_t>& operands) {
-    // The predefined operators of a real type, on the doubles the codes are; a mixed one, a time
-    // scaled by a real, does not fold.
+    // The predefined operators of a real type, on the doubles the codes are.
     const auto real = [](double value) -> std::optional<std::int64_t> { return realCode(value); };
     const auto truth = [](bool value) -> std::optional<std::int64_t> { return value ? 1 : 0; };
     if (operands.size() == 1) {
@@ -322,6 +345,7 @@ std::optional<std::int64_t> Folder::call(tree_t expression) const {
         if (!operand) return std::nullopt;
         operands.push_back(*operand);
     }
+    if (count == 2 && isMixedReal(kind)) return mixedRealCall(kind, operands[0], operands[1]);
     if (count > 0 && type_is_real(tree_type(tree_value(tree_param(expression, 0)))))
         return realCall(kind, operands);
 

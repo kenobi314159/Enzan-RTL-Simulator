@@ -3482,8 +3482,8 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
     // VHDL division and remainder by zero are errors; the shared EIR operations instead
     // implement SystemVerilog's value for a zero divisor. Check before computing either result.
     if (binary
-        && (kind == S_DIV || kind == S_DIV_PI || kind == S_DIV_PP || kind == S_REM
-            || kind == S_MOD)) {
+        && (kind == S_DIV || kind == S_DIV_PI || kind == S_DIV_PP || kind == S_DIV_PR
+            || kind == S_REM || kind == S_MOD)) {
         const Value& divisor = operands[1];
         const Value zero = constant(0, divisor.type, nullptr);
         const std::uint32_t nonzero = compare(eir::Opcode::NotEqual, divisor, zero);
@@ -3534,6 +3534,36 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
     case S_DIV:
     case S_DIV_PI: result = arithmetic(eir::Opcode::Divide); break;
     case S_REM: result = arithmetic(eir::Opcode::Modulo); break;
+
+    // A physical value scaled by a real is computed in reals, and is the physical value nearest
+    // (IEEE 1076 section 9.2.7).
+    case S_MUL_PR:
+    case S_MUL_RP:
+    case S_DIV_PR:
+        if (binary && resultStorage) {
+            const auto converted = [this](const Value& value, eir::Type into) {
+                const std::uint32_t reg = newRegister(into);
+                eir::Instruction convert = eir::Instruction::make(
+                    eir::Opcode::Convert, eir::Operand::reg(reg), eir::Operand::reg(value.reg));
+                convert.isSigned = value.type.isSigned();
+                emit(convert);
+                return Value{.reg = reg, .type = into, .vhdlType = nullptr};
+            };
+            const auto asReal = [&converted](const Value& value) {
+                return value.type.isReal() ? value : converted(value, eir::Type::real());
+            };
+            const Value left = asReal(operands[0]);
+            const Value right = asReal(operands[1]);
+            const std::uint32_t scaled = newRegister(eir::Type::real());
+            emit(eir::Instruction::make(kind == S_DIV_PR ? eir::Opcode::Divide
+                                                         : eir::Opcode::Multiply,
+                                        eir::Operand::reg(scaled), eir::Operand::reg(left.reg),
+                                        eir::Operand::reg(right.reg)));
+            result = converted(Value{.reg = scaled, .type = eir::Type::real(), .vhdlType = nullptr},
+                               *resultStorage);
+            result->vhdlType = resultType;
+        }
+        break;
 
     // A time divided by a time is an integer, computed in the times' 64 bits.
     case S_DIV_PP:
