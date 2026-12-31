@@ -177,9 +177,13 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
     };
 
     std::vector<std::optional<eir::BitVector>> slots;
+    // False for an element given twice, which only a generic's value can show here and
+    // `BodyTranslator::aggregate` reports.
     const auto place = [&slots](std::size_t position, eir::BitVector value) {
         if (slots.size() <= position) slots.resize(position + 1);
+        if (slots[position]) return false;
         slots[position] = std::move(value);
+        return true;
     };
 
     std::size_t next = 0;
@@ -191,23 +195,23 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
         switch (tree_subkind(association)) {
         case A_POS: {
             std::optional<eir::BitVector> bits = constantBits(value, element.layout, folder);
-            if (!bits) return std::nullopt;
-            place(next++, std::move(*bits));
+            if (!bits || !place(next++, std::move(*bits))) return std::nullopt;
             break;
         }
         case A_CONCAT: {
             std::optional<std::vector<eir::BitVector>> pieces =
                 elementsOf(value, element, std::nullopt, folder);
             if (!pieces) return std::nullopt;
-            for (eir::BitVector& piece : *pieces) place(next++, std::move(piece));
+            for (eir::BitVector& piece : *pieces) {
+                if (!place(next++, std::move(piece))) return std::nullopt;
+            }
             break;
         }
         case A_NAMED: {
             const std::optional<std::int64_t> at = folder.integer(tree_name(association));
             const std::optional<std::size_t> position = at ? positionOf(*at) : std::nullopt;
             std::optional<eir::BitVector> bits = constantBits(value, element.layout, folder);
-            if (!position || !bits) return std::nullopt;
-            place(*position, std::move(*bits));
+            if (!position || !bits || !place(*position, std::move(*bits))) return std::nullopt;
             break;
         }
         case A_RANGE: {
@@ -218,8 +222,7 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
             const eir::BitVector& one = *bits;
             for (std::int64_t at = span.low(); at <= span.high(); ++at) {
                 const std::optional<std::size_t> position = positionOf(at);
-                if (!position) return std::nullopt;
-                place(*position, one);
+                if (!position || !place(*position, one)) return std::nullopt;
             }
             break;
         }
@@ -236,7 +239,9 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
             if (!low || !high) return std::nullopt;
             const std::size_t first = std::min(*low, *high);
             std::vector<eir::BitVector>& values = *pieces;
-            for (std::size_t i = 0; i < values.size(); ++i) place(first + i, std::move(values[i]));
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (!place(first + i, std::move(values[i]))) return std::nullopt;
+            }
             break;
         }
         case A_OTHERS: others = value; break;

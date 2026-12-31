@@ -127,20 +127,29 @@ MissingLibrary missingLibrary(std::string_view message) {
     return {};
 }
 
-/// The shared variable an NVC error says must have a protected type, as NVC names it, or an empty
-/// string.
+/// The warning Enzan gives in place of an NVC error about code the standard refuses and other
+/// simulators run, or an empty string for an error that stays one.
 ///
-/// VHDL-2000 and later require one (IEEE 1076 section 6.4.2.4), and every simulator still runs
-/// code written before, as commercial ones do with a warning: a memory of two write ports has no
-/// other way to be described that synthesises. NVC reports it and carries on with the variable as
-/// it is, so it is the error alone that would stop the design. Its own `--relaxed` lets a score of
-/// other rules go as well. NVC gives no more than its wording, so the wording is matched, and a
-/// unit test pins it.
-std::string unprotectedVariable(std::string_view message) {
+/// Only rules NVC checks last are here, after which it carries on with what it has, so that the
+/// error alone would stop the design. Its own `--relaxed` lets a score of others go as well. The
+/// two it does not carry on from are relaxed where they are checked
+/// (third_party/nvc-analysis/CMakeLists.txt).
+///
+/// - A shared variable not of a protected type, which VHDL-2000 and later require (IEEE 1076
+///   section 6.4.2.4): a memory of two write ports has no other way to be described that
+///   synthesises.
+/// - A file declared in a pure function (section 4.3): how a memory's initial contents are read.
+///
+/// NVC gives no more than its wording, so the wording is matched, and a unit test pins it.
+std::string acceptedWith(std::string_view message) {
+    if (message == "cannot declare a file object in a pure function")
+        return "a file is declared in a pure function, which the standard does not allow";
+
     constexpr std::string_view Prefix = "shared variable ";
     constexpr std::string_view Suffix = " must have protected type";
     if (!message.starts_with(Prefix) || !message.ends_with(Suffix)) return {};
-    return std::string(
+    return std::format(
+        "shared variable {} is not of a protected type, which VHDL-2000 and later require",
         message.substr(Prefix.size(), message.size() - Prefix.size() - Suffix.size()));
 }
 
@@ -257,15 +266,14 @@ void translate(diag_t* nvcDiagnostic, void* context) {
             std::vformat(formatString(DiagCode::VhdlVital), std::make_format_args(vital));
     }
 
-    if (const std::string variable = unprotectedVariable(diagnostic.message);
-        code == DiagCode::VhdlError && !variable.empty()) {
-        constexpr diag_level_t Warning = DIAG_WARN;
-        diag_level(nvcDiagnostic, &Warning);
-        diagnostic.code = DiagCode::VhdlWarning;
-        diagnostic.severity = defaultSeverity(DiagCode::VhdlWarning);
-        diagnostic.message = std::format(
-            "shared variable {} is not of a protected type, which VHDL-2000 and later require",
-            variable);
+    if (code == DiagCode::VhdlError) {
+        if (std::string accepted = acceptedWith(diagnostic.message); !accepted.empty()) {
+            constexpr diag_level_t Warning = DIAG_WARN;
+            diag_level(nvcDiagnostic, &Warning);
+            diagnostic.code = DiagCode::VhdlWarning;
+            diagnostic.severity = defaultSeverity(DiagCode::VhdlWarning);
+            diagnostic.message = std::move(accepted);
+        }
     }
 
     const loc_t* const location = diag_get_loc(nvcDiagnostic);

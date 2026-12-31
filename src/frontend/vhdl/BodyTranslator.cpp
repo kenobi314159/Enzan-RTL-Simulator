@@ -1294,6 +1294,36 @@ bool BodyTranslator::ifStatement(tree_t statement) {
     return true;
 }
 
+bool BodyTranslator::coverChoice(const Value& selector, tree_t choice, CoveredChoices& covered) {
+    const auto twice = [&] {
+        owner.illegal(choice, "an earlier choice of this case statement covers the same value");
+        return false;
+    };
+    if (selector.layout.isArray()) {
+        if (!tree_has_name(choice)) return true;
+        std::optional<eir::BitVector> bits =
+            constantBits(tree_name(choice), selector.layout, folder());
+        if (!bits) return true;
+        if (std::ranges::find(covered.arrays, *bits) != covered.arrays.end()) return twice();
+        covered.arrays.push_back(std::move(*bits));
+        return true;
+    }
+
+    std::optional<Folder::Range> span;
+    if (tree_has_name(choice)) {
+        if (const std::optional<std::int64_t> value = folder().integer(tree_name(choice)))
+            span = Folder::Range{.left = *value, .right = *value, .ascending = true};
+    } else if (tree_ranges(choice) == 1) {
+        span = folder().range(tree_range(choice, 0));
+    }
+    if (!span || span->length() == 0) return true;
+    for (const Folder::Range& earlier : covered.scalars) {
+        if (span->low() <= earlier.high() && earlier.low() <= span->high()) return twice();
+    }
+    covered.scalars.push_back(*span);
+    return true;
+}
+
 std::optional<BodyTranslator::Value> BodyTranslator::choiceTest(const Value& selector,
                                                                 tree_t choice) {
     if (tree_has_name(choice)) {
@@ -1343,7 +1373,9 @@ bool BodyTranslator::caseStatement(tree_t statement) {
 
     // A chain of tests in the order the alternatives are written. The choices of a case statement
     // cover every value once and only once (IEEE 1076 section 10.9), so the order changes nothing
-    // but how many tests a value passes on the way.
+    // but how many tests a value passes on the way. NVC checks that of the choices it knows, and
+    // this of those that take a generic's value.
+    CoveredChoices covered;
     const std::uint32_t join = newBlock("case-join");
     const KnownValues before = knownValues();
     std::optional<KnownValues> joined;
@@ -1364,6 +1396,7 @@ bool BodyTranslator::caseStatement(tree_t statement) {
                 jump(body);
                 break;
             }
+            if (!coverChoice(*selector, choice, covered)) return false;
             const std::optional<Value> test = choiceTest(*selector, choice);
             if (!test) return false;
             const std::uint32_t next = newBlock("case-test");
@@ -4272,6 +4305,13 @@ std::optional<BodyTranslator::Value> BodyTranslator::aggregate(tree_t expression
     const auto positionOf = [&bounds](std::int64_t index) {
         return bounds.ascending ? index - bounds.left : bounds.left - index;
     };
+    // NVC finds an element given twice among the choices it knows, and this among those that take
+    // a generic's value.
+    const auto isFree = [&](tree_t association, std::int64_t position) {
+        if (!placed[static_cast<std::size_t>(position)]) return true;
+        owner.illegal(association, "an earlier choice of this aggregate gives the same element");
+        return false;
+    };
 
     std::int64_t next = 0;
     tree_t others = nullptr;
@@ -4297,6 +4337,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::aggregate(tree_t expression
                      "a named element whose index is not static and inside the bounds");
                 return std::nullopt;
             }
+            if (!isFree(association, positionOf(*at))) return std::nullopt;
             const std::optional<Value> value = this->expression(valueTree, &*element);
             if (!value) return std::nullopt;
             splice(positionOf(*at), resize(*value, element->storage.bitWidth()));
@@ -4317,6 +4358,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::aggregate(tree_t expression
                     fail(association, "a choice outside the bounds of the aggregate");
                     return std::nullopt;
                 }
+                if (!isFree(association, positionOf(at))) return std::nullopt;
                 splice(positionOf(at), filled);
             }
             break;
@@ -4366,8 +4408,10 @@ std::optional<BodyTranslator::Value> BodyTranslator::aggregate(tree_t expression
                         eir::Opcode::SplicePart, eir::Operand::reg(result.reg),
                         eir::Operand::reg(value->reg), eir::Operand::reg(at.reg)));
                 }
-                for (std::int64_t offset = 0; offset < span.length(); ++offset)
+                for (std::int64_t offset = 0; offset < span.length(); ++offset) {
+                    if (!isFree(association, first + offset)) return std::nullopt;
                     placed[static_cast<std::size_t>(first + offset)] = true;
+                }
             }
             break;
         }

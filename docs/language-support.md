@@ -61,6 +61,9 @@ Enzan reads VHDL of IEEE 1076-1993, 2000, 2002, 2008 and 2019, as `--std` says, 
   configuration specification, generate statements and blocks.
 - Shared variables, of architectures and packages. One whose type is not protected gets a warning
   from VHDL-2000 on, which require a protected one, and works as it does in VHDL-93.
+- With a warning, two more things the standard refuses and other simulators run: a choice of a case
+  statement, or of an array aggregate with several, that is not locally static but has a value once
+  the generics do, and a file declared in a pure function.
 - Processes and every sequential statement, signal assignments with inertial and transport delay,
   resolved signals with any resolution function, signals of packages among them.
 - Enumerations, integers, physical types, reals, a physical value scaled by a real, arrays of any

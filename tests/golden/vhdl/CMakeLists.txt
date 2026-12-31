@@ -7,14 +7,15 @@
 # an assertion of severity error is reported and the run goes on, so the line alone would not.
 
 # ---------------------------------------------------------------------------
-# enzan_add_vhdl_golden_test(<name> [GENERICS <NAME=VALUE>...])
+# enzan_add_vhdl_golden_test(<name> [NO_REFERENCE] [GENERICS <NAME=VALUE>...])
 # ---------------------------------------------------------------------------
 #
 # Registers `golden.vhdl.<name>`, which runs <name>.vhd and requires the PASS line, and
 # `golden.vhdl.<name>.differential`, which compares the run against GHDL's. GENERICS sets the
-# top's generics, with -G for Enzan and -g for GHDL.
+# top's generics, with -G for Enzan and -g for GHDL. NO_REFERENCE leaves the comparison out, for
+# what GHDL refuses.
 function(enzan_add_vhdl_golden_test name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "GENERICS")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "NO_REFERENCE" "" "GENERICS")
   set(source "${CMAKE_CURRENT_SOURCE_DIR}/${name}.vhd")
   if(NOT EXISTS "${source}")
     message(FATAL_ERROR "golden test '${name}' has no source at ${source}")
@@ -31,7 +32,7 @@ function(enzan_add_vhdl_golden_test name)
                FAIL_REGULAR_EXPRESSION ": (error|fatal): "
                TIMEOUT 60)
 
-  if(NOT ENZAN_VHDL_REFERENCE_SIMULATOR)
+  if(arg_NO_REFERENCE OR NOT ENZAN_VHDL_REFERENCE_SIMULATOR)
     return()
   endif()
   add_test(
@@ -269,6 +270,9 @@ if(ENZAN_VHDL_REFERENCE_SIMULATOR)
   set_tests_properties(golden.vhdl.shared_variables.differential PROPERTIES ENVIRONMENT
                                                                             "GHDL_FLAGS=-frelaxed")
 endif()
+
+# Choices only elaboration knows and a file in a pure function, which the standard refuses.
+enzan_add_vhdl_golden_test(relaxed_rules NO_REFERENCE)
 
 # Slices whose length only the run knows.
 enzan_add_vhdl_golden_test(moving_slices)

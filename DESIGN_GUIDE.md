@@ -726,6 +726,9 @@ kinds. And NVC covers nearly all of VHDL-2008, with a maintainer responsive on f
 - **Its constant evaluator is replaced.** NVC folds locally static expressions by running them on
   its JIT; Enzan supplies the two functions the simplifier calls instead, so the trees keep those
   expressions and the adapter folds them as it translates.
+- **NVC's sources are never edited.** Where Enzan needs a statement of them to differ, the build
+  compiles a copy it makes from the pinned file with that statement replaced, and fails to
+  configure when the pin no longer holds it.
 
 Two costs follow, and neither is an API problem. NVC's runtime implements much of the standard
 packages as builtins and foreign functions, so **Enzan supplies its own implementation of whatever
@@ -762,9 +765,14 @@ What a VHDL design becomes in EIR, in outline:
   an object of the package's definition, as a SystemVerilog package's variable is (5.1), whose
   instance is `/<library>.<package>`, two libraries being free to have a package of one name.
   **One that is not of a protected type is accepted with a warning**, though VHDL-2000 and later
-  refuse it: it is how a memory of two write ports is written, and commercial tools take it. It is
-  the one rule of NVC's `--relaxed` that is relaxed, by lowering that error to a warning as NVC
-  reports it.
+  refuse it: it is how a memory of two write ports is written, and commercial tools take it.
+- **What the standard refuses is accepted with a warning where other simulators run it and agree on
+  what it means**, and only there: a shared variable that is not protected; a choice of a case
+  statement, or one of several of an array aggregate, that elaboration knows but that is not
+  locally static; a file declared in a pure function. What only elaboration can find wrong with
+  such choices, two covering one value, is an error then. NVC's own `--relaxed` lets a score of
+  rules go, so it is not used: an error NVC carries on from is lowered as it reports it, and the
+  checks of choices, which it does not carry on from, are relaxed where it makes them.
 - **A package's signal is an object of the package's definition** too, one signal whichever units
   drive it or wait for it. Elaboration gives it its slot at the first reference it reaches,
   before the package's instance exists, since a port may be connected to the signal and ports are

@@ -613,6 +613,8 @@ public:
 
     void unsupported(tree_t where, std::string_view what) override;
 
+    void illegal(tree_t where, std::string_view what) override;
+
     /// Reports that computing `what` is not supported, as `DesignTranslator::uncomputed` does.
     void uncomputed(tree_t where, std::string_view what, const FoldTrace& trace);
 
@@ -755,6 +757,8 @@ public:
     [[nodiscard]] SourceLocation locate(tree_t where) const override;
 
     void unsupported(tree_t where, std::string_view what) override;
+
+    void illegal(tree_t where, std::string_view what) override;
 
     void warn(tree_t where, std::string_view what) override;
 
@@ -2184,6 +2188,10 @@ void ArchitectureTranslator::uncomputed(tree_t where, std::string_view what,
     design.uncomputed(where, what, trace);
 }
 
+void ArchitectureTranslator::illegal(tree_t where, std::string_view what) {
+    design.diagnostics().report(DiagCode::VhdlError, locate(where), what);
+}
+
 void ArchitectureTranslator::warn(tree_t where, std::string_view what) {
     design.diagnostics().report(DiagCode::VhdlWarning, locate(where), what);
 }
@@ -2227,6 +2235,10 @@ SourceLocation PackageScope::locate(tree_t where) const {
 
 void PackageScope::unsupported(tree_t where, std::string_view what) {
     design.unsupported(where, what);
+}
+
+void PackageScope::illegal(tree_t where, std::string_view what) {
+    design.diagnostics().report(DiagCode::VhdlError, locate(where), what);
 }
 
 void PackageScope::warn(tree_t where, std::string_view what) {

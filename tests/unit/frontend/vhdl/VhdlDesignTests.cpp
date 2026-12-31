@@ -379,6 +379,36 @@ end architecture;
     EXPECT_EQ(reported, std::vector<std::string>({":tb(test):cg:", ":tb:ig:"}));
 }
 
+TEST_F(VhdlDesignTest, ChoicesThatGenericsMakeEqualAreRefused) {
+    // NVC compares the choices it knows; those that take a generic's value only translation does.
+    const auto refused = [this](const std::string& statement, std::string_view message) {
+        consumer.received.clear();
+        translate("entity tb is generic (A : natural := 2; B : natural := 2); end entity;\n"
+                  "architecture test of tb is\n"
+                  "  constant P : bit_vector(A downto 0) := \"010\";\n"
+                  "  constant Q : bit_vector(B downto 0) := \"010\";\n"
+                  "  signal n : natural;\n"
+                  "  signal v : bit_vector(A downto 0);\n"
+                  "begin\n"
+                  "  process begin\n"
+                      + statement + "\n    wait;\n  end process;\nend architecture;\n",
+                  "tb");
+        const Diagnostic* error = first(DiagCode::VhdlError);
+        ASSERT_NE(error, nullptr) << statement << transcript();
+        EXPECT_EQ(error->message, message);
+    };
+    constexpr std::string_view Covered =
+        "an earlier choice of this case statement covers the same value";
+    refused("case n is when A => null; when B => null; when others => null; end case;", Covered);
+    refused("case n is when 1 to 3 => null; when B => null; when others => null; end case;",
+            Covered);
+    refused("case v is when P => null; when Q => null; when others => null; end case;", Covered);
+
+    constexpr std::string_view Given = "an earlier choice of this aggregate gives the same element";
+    refused("v <= (A => '1', B => '0', others => '0');", Given);
+    refused("v <= (A downto 1 => '1', B => '0', others => '0');", Given);
+}
+
 TEST_F(VhdlDesignTest, ASharedVariableIsAnObjectNothingDrives) {
     // An architecture's is an object of its definition; a package's is the package's, which
     // whatever uses it refers to by its path from the root.

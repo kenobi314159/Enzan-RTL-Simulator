@@ -84,6 +84,10 @@ public:
     /// Reports a construct the adapter does not translate yet.
     virtual void unsupported(tree_t where, std::string_view what) = 0;
 
+    /// Reports `what`, an error the standard says a design may not have, that only the generics'
+    /// values show.
+    virtual void illegal(tree_t where, std::string_view what) = 0;
+
     /// Reports what translating `where` changed of what the design says, as a warning.
     virtual void warn(tree_t where, std::string_view what) = 0;
 
@@ -820,6 +824,16 @@ private:
 
     /// A register holding `delay`, a value of `time` in femtoseconds, as a count of EIR's unit.
     std::optional<Value> delay(tree_t delay);
+
+    /// The values the choices of a `case` have covered so far, of those known here.
+    struct CoveredChoices {
+        std::vector<Folder::Range> scalars;
+        std::vector<eir::BitVector> arrays;
+    };
+
+    /// Adds what `choice` covers to `covered`. False, having reported it, when some of it was
+    /// covered already.
+    bool coverChoice(const Value& selector, tree_t choice, CoveredChoices& covered);
 
     /// The test of one choice of a `case` against `selector`.
     std::optional<Value> choiceTest(const Value& selector, tree_t choice);
