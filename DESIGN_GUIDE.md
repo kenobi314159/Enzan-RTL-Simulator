@@ -302,8 +302,13 @@ disagree with commercial tools on real designs, this section is what gets update
   a net it drives still resolves its drivers. Elaboration makes it from what the VHDL side's type is
   made of, so neither frontend converts anything. The delta is observable and will surprise people,
   so it MUST be documented for users. Each boundary's initial effective value comes from its
-  connected, initialized signal in that particular instance, not the default in its declaration;
-  this initialization creates no event. A real value entering VHDL is checked against the
+  connected, initialized signal in that particular instance, not the default in its declaration.
+  Into VHDL this initialization creates no event, a VHDL port having its actual's initial value
+  before anything runs. **Into SystemVerilog it is an event of time zero, with its edge**, once every
+  process has started: a SystemVerilog net has no initial value but takes one, vendors' models
+  copy a port with `always @(port)` and hold `x` for ever without the event, and commercial
+  simulators give it. A `tri0`, a `tri1` or a supply that nothing drives has the same event in
+  SystemVerilog alone. A real value entering VHDL is checked against the
   destination's subtype before it is assigned, including at initialization; values outside that
   range, including infinities and NaNs, are reported at the boundary.
 - Values convert as 3.6 maps them: `std_ulogic` to four-state bits and back, `bit` and `boolean` to

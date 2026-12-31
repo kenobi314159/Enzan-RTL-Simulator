@@ -349,6 +349,12 @@ private:
                 // reads it, so there is nothing to say of it.
                 if (port.direction == eir::PortDirection::Output) return true;
 
+                // A net pulled or tied to a value, `tri0 stall`, is a port made to be left open.
+                const eir::Object& object = childDefinition.objects[port.objectIndex];
+                if (object.kind == eir::ObjectKind::Net
+                    && eir::undrivenValue(object.netKind) != eir::Logic::HighZ)
+                    return true;
+
                 // Left to read as X rather than tied off. A silently tied-off input is
                 // how a missing connection turns into a design that appears to work. A VHDL
                 // port has a default, which its object starts with, and keeps it.

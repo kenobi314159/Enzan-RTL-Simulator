@@ -534,7 +534,8 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
     // The port's own representation, which the port reads: written by the inward conversion
     // alone, so one VHDL driver or a SystemVerilog variable. It starts as the outer object does,
     // converted, as a VHDL port takes its actual's initial value, so that the first conversion is
-    // no event: an edge at time zero from a value nothing ever held.
+    // no event of VHDL's. Into SystemVerilog it is one, which the kernel gives it
+    // (runtime::Image::initialEvents).
     const auto effective = [&](std::string name) {
         eir::Object object = standIn(inner, std::move(name), instance.location);
         object.resolution = {};
@@ -556,11 +557,26 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
         return index;
     };
 
+    // What the port reads of the outer object. A SystemVerilog net that pulls what drives it, as a
+    // `tri1` makes a 1 of the `z` a VHDL 'Z' is, stays a net, which the conversion's result drives.
+    const auto readThrough = [&](const std::string& name) {
+        if (vhdlInside || inner.kind != eir::ObjectKind::Net
+            || !eir::resolvesSingleDrivers(inner.netKind)) {
+            const std::uint32_t read = effective(name);
+            inward(read);
+            return read;
+        }
+        const std::uint32_t shown = effective(name + "$shown");
+        inward(shown);
+        const std::uint32_t net = add(standIn(inner, name, instance.location));
+        addProcess(assignment(base + "$pulled", instance.location, shown, innerType, net));
+        return net;
+    };
+
     switch (port.direction) {
     case eir::PortDirection::Input: {
-        connection.objectIndex = effective(base);
+        connection.objectIndex = readThrough(base);
         connection.driveObjectIndex = eir::PortConnection::Unconnected;
-        inward(connection.objectIndex);
         return true;
     }
     case eir::PortDirection::Output: {
@@ -572,12 +588,11 @@ bool bridge(eir::ModuleDefinition& parent, const eir::Instance& instance,
     }
     case eir::PortDirection::InOut: {
         // Read as the outer signal brought back, driven as one source of it.
-        const std::uint32_t read = effective(base);
+        const std::uint32_t read = readThrough(base);
         const std::uint32_t driven = add(standIn(inner, base + "$driving", instance.location));
         connection.objectIndex = read;
         connection.driveObjectIndex = driven;
         outward(driven);
-        inward(read);
         return true;
     }
     }

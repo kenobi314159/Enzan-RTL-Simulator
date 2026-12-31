@@ -848,6 +848,16 @@ private:
     std::vector<std::vector<Transaction>> projectedWaveforms;
     std::vector<std::uint32_t> driverBase;
 
+    /// Announces the changes `initialEvents` holds, to what waits for them, and empties it.
+    void announceInitialEvents();
+
+    /// The signals whose first value is an event of time zero yet to happen (Image::initialEvents).
+    ///
+    /// SystemVerilog has no initial value for a net: it takes one when its drivers first do, and
+    /// models rely on the event, as `always @(port) port_dly <= port;` does. It happens once every
+    /// process has started and so is waiting, with the slot's first updates.
+    std::vector<std::uint32_t> initialEvents;
+
     /// The transactions due in the next delta cycle, in the order they were made.
     struct DeltaTransaction {
         std::uint32_t processIndex = 0;

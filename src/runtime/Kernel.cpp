@@ -345,6 +345,7 @@ void Kernel::initialize() {
     }
     scheduler.clear();
     for (ProcessState& state : processes) state.queued = false;
+    initialEvents = designImage->initialEvents();
 
     // Before its first change, a signal's 'last_value is its value.
     std::ranges::fill(lastChange, NeverChanged);
@@ -455,8 +456,9 @@ bool Kernel::runTimeSlot() {
         // updates: either way, after every process of this iteration has run. The processes
         // waiting no time resume after them, in the cycle they begin.
         if (scheduler.hasNonBlockingUpdates() || !deltaTransactions.empty()
-            || !nextCycleResumes.empty()) {
+            || !nextCycleResumes.empty() || !initialEvents.empty()) {
             ++cycle;
+            announceInitialEvents();
             applyNonBlockingUpdates();
             if (halted()) return false;
             applyDeltaTransactions();
@@ -754,6 +756,22 @@ void Kernel::changeSignal(std::uint32_t signalIndex, eir::ConstBitRef value) {
     // before that can happen, so a second write is a second change rather than one that
     // rewrites the first behind its back.
     if (pliHooks != nullptr) pliHooks->valueChanged(signalIndex);
+}
+
+void Kernel::announceInitialEvents() {
+    const std::span<const elab::Slot> slots = designImage->elaboratedDesign().slots();
+    for (const std::uint32_t signalIndex : std::exchange(initialEvents, {})) {
+        if (isOverridden(signalIndex)) continue;
+        const Signal& signal = designImage->signals()[signalIndex];
+        const eir::ConstBitRef current = stateArena.at(signal.wordOffset, signal.bitWidth);
+
+        // What a variable of its type holds before anything assigns it is what it changes from.
+        const eir::Logic start =
+            slots[signalIndex].type.isFourState() ? eir::Logic::Unknown : eir::Logic::Zero;
+        const eir::BitVector before = eir::BitVector::filled(signal.bitWidth, start);
+        if (current.identicalTo(before.ref())) continue;
+        notifyChange(signalIndex, start, lowestBit(current), before.ref(), current);
+    }
 }
 
 void Kernel::recordEvent(std::uint32_t signalIndex, eir::ConstBitRef current) {

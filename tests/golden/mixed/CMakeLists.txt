@@ -104,6 +104,17 @@ enzan_add_mixed_sv_golden_test(nesting)
 # A scalar IEEE-754 double crossing into VHDL, through a SystemVerilog component, and back.
 enzan_add_mixed_sv_golden_test(real_ports)
 
+# What VHDL gives a SystemVerilog input from the start is an event there. Without a differential
+# run: VHDL has no such event of its own for a design all in VHDL to show.
+add_test(NAME golden.mixed.time_zero
+         COMMAND enzan --top tb "${CMAKE_CURRENT_SOURCE_DIR}/time_zero.vhd"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/time_zero.sv")
+set_tests_properties(
+  golden.mixed.time_zero
+  PROPERTIES PASS_REGULAR_EXPRESSION "PASS time_zero"
+             FAIL_REGULAR_EXPRESSION ": (error|fatal|warning): "
+             TIMEOUT 60)
+
 # A real crossing into VHDL must fit its destination subtype even when it is never read.
 add_test(NAME golden.mixed.real_range
          COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run-real-range.sh" $<TARGET_FILE:enzan>

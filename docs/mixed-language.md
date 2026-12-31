@@ -64,6 +64,11 @@ has just taken, a cycle early. It is the hazard of a VHDL clock passed through a
 assignment. Clock every register from the same side of the boundary, or give a clock that has to
 come back a delay.
 
+**The first value is an event in SystemVerilog.** What a VHDL signal, literal or default gives a
+SystemVerilog input from the start reaches it at time zero as a change from `x`, so an
+`always @(port)` runs for it, and one waiting for the edge does too: a VHDL clock that starts at
+`'1'` is a `posedge` there. An `initial` block already reads the value.
+
 **Values** convert as follows:
 
 | VHDL | SystemVerilog |
