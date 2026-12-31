@@ -273,6 +273,9 @@ enzan_add_vhdl_golden_test(null_ports)
 # Constants, generics and bounds that functions compute before the run.
 enzan_add_vhdl_golden_test(computed_constants)
 
+# Constants of a package that build on each other, each computed once.
+enzan_add_vhdl_golden_test(package_constants)
+
 # Ports of unconstrained types, which take their bounds from their actuals.
 enzan_add_vhdl_golden_test(unconstrained)
 

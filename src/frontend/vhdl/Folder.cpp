@@ -188,6 +188,33 @@ std::vector<tree_t> takeOverflows() {
     return std::exchange(overflowed, {});
 }
 
+std::size_t overflowCount() noexcept {
+    return overflowed.size();
+}
+
+bool isPackageConstant(tree_t declaration) {
+    if (tree_kind(declaration) != T_CONST_DECL) return false;
+    tree_t unit = tree_container(declaration);
+    if (unit == nullptr) return false;
+    tree_t package = nullptr;
+    if (tree_kind(unit) == T_PACKAGE) {
+        package = unit;
+    } else if (tree_kind(unit) == T_PACK_BODY && tree_has_primary(unit)) {
+        package = tree_primary(unit);
+    }
+    if (package == nullptr || tree_generics(package) != 0) return false;
+
+    // The container is the design unit even of a constant that one of its subprograms or nested
+    // packages declares, whose value may depend on a parameter.
+    static std::map<tree_t, std::set<tree_t>> constants;
+    const auto [found, isNew] = constants.try_emplace(unit);
+    if (isNew) {
+        for (unsigned index = 0; index < tree_decls(unit); ++index)
+            found->second.insert(tree_decl(unit, index));
+    }
+    return found->second.contains(declaration);
+}
+
 std::optional<std::int64_t> Folder::integer(tree_t expression) const {
     switch (tree_kind(expression)) {
     case T_LITERAL:
@@ -292,11 +319,20 @@ std::optional<std::int64_t> Folder::reference(tree_t expression) const {
     // A deferred constant has its value in the package body, but for one that NVC's runtime
     // computes there, whose value Enzan supplies in its stead.
     case T_CONST_DECL: {
-        if (tree_has_value(declaration)) return integer(tree_value(declaration));
-        if (const std::optional<std::int64_t> foreign = foreignConstant(declaration))
-            return foreign;
+        if (!tree_has_value(declaration)) {
+            if (const std::optional<std::int64_t> foreign = foreignConstant(declaration))
+                return foreign;
+        }
         tree_t value = constantValue(declaration);
-        return value == nullptr ? std::nullopt : integer(value);
+        if (value == nullptr) return std::nullopt;
+        if (!isPackageConstant(declaration)) return integer(value);
+
+        static std::map<tree_t, std::int64_t> known;
+        if (const auto found = known.find(declaration); found != known.end()) return found->second;
+        const std::size_t overflows = overflowCount();
+        const std::optional<std::int64_t> folded = integer(value);
+        if (folded && overflowCount() == overflows) known.emplace(declaration, *folded);
+        return folded;
     }
 
     // A constant function's parameters and variables are bound while it runs, and a signal where
@@ -1497,6 +1533,8 @@ std::optional<std::int64_t> Folder::element(tree_t expression) const {
     std::optional<eir::BitVector> value;
     tree_t constant = constantValue(declaration);
     if (bits == nullptr && folded && folded->length() > 0 && constant != nullptr) {
+        // By its name, since that is what a package constant's bits are kept by.
+        if (tree_kind(declaration) == T_CONST_DECL) constant = prefix;
         type_t type = tree_type(declaration);
         if (const std::optional<Layout> layout =
                 arrayLayout(*folded, type_elem(type), *this, {}, elementBoundsOf(prefix)))

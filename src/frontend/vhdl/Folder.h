@@ -5,6 +5,7 @@
 #include "eir/BitVector.h"
 #include "frontend/vhdl/NvcApi.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -43,6 +44,17 @@ void setIeeeWarnings(bool reported) noexcept;
 /// constant's in its full declaration in the package body (IEEE 1076 section 6.4.2.2). Null for
 /// anything else, and for a deferred constant whose package body has not been analysed.
 [[nodiscard]] tree_t constantValue(tree_t declaration);
+
+/// True when `declaration` is a constant declared directly in a package, or in its body, that has
+/// no generics. Its value is then the same wherever it is folded, whatever is bound there, so it is
+/// computed once and kept for the rest of the process, which translates one design. Computing it at
+/// every use would take time exponential in how deep the constants of a package build on each other
+/// through functions.
+[[nodiscard]] bool isPackageConstant(tree_t declaration);
+
+/// How many overflows `takeOverflows` would return. A value whose folding raises it is not kept,
+/// so that each use of it is still warned of.
+[[nodiscard]] std::size_t overflowCount() noexcept;
 
 /// Evaluates VHDL's static expressions: the values of generics, constants, bounds and delays that
 /// the adapter has to know rather than compute at run time.

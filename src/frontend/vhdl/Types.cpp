@@ -938,10 +938,9 @@ std::optional<eir::BitVector> recordBits(tree_t expression, const Layout& layout
     return bits;
 }
 
-} // namespace
-
-std::optional<eir::BitVector> constantBits(tree_t expression, const Layout& layout,
-                                           const Folder& folder) {
+/// `constantBits` of anything but a constant whose bits are kept.
+std::optional<eir::BitVector> foldedBits(tree_t expression, const Layout& layout,
+                                         const Folder& folder) {
     if (tree_kind(expression) == T_RECORD_REF && layout.isComposite()) {
         std::optional<eir::BitVector> bits = fieldBits(expression, folder);
         if (!bits || bits->width() != layout.storage.bitWidth()) return std::nullopt;
@@ -968,6 +967,25 @@ std::optional<eir::BitVector> constantBits(tree_t expression, const Layout& layo
         layout.index.length(), folder);
     if (!elements) return std::nullopt;
     return pack(*elements, layout);
+}
+
+} // namespace
+
+std::optional<eir::BitVector> constantBits(tree_t expression, const Layout& layout,
+                                           const Folder& folder) {
+    if (!layout.isComposite() || tree_kind(expression) != T_REF || !tree_has_ref(expression)
+        || !isPackageConstant(tree_ref(expression)))
+        return foldedBits(expression, layout, folder);
+
+    // An array's elements match those of `layout` by position, so where its indexes start does not
+    // change its bits.
+    static std::map<std::pair<tree_t, std::uint32_t>, eir::BitVector> known;
+    const std::pair key(tree_ref(expression), layout.storage.bitWidth());
+    if (const auto found = known.find(key); found != known.end()) return found->second;
+    const std::size_t overflows = overflowCount();
+    std::optional<eir::BitVector> bits = foldedBits(expression, layout, folder);
+    if (bits && overflowCount() == overflows) known.emplace(key, *bits);
+    return bits;
 }
 
 std::optional<eir::BitVector> fieldBits(tree_t expression, const Folder& folder) {
