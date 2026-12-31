@@ -436,7 +436,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::fixedString(tree_t expressi
     const std::uint32_t right = newBlock("string-length-fits");
     const std::uint32_t join = newBlock("string-fixed");
     const std::uint32_t same = compare(eir::Opcode::Equal, bounds.length, length);
-    const Value result = zeros(layout, tree_type(expression));
+    Value result = zeros(layout, tree_type(expression));
     emit(eir::Instruction::make(eir::Opcode::BranchIf, {}, eir::Operand::reg(same),
                                 eir::Operand::block(right), eir::Operand::block(wrong)));
     selectBlock(wrong);

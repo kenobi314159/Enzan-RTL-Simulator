@@ -104,9 +104,12 @@ std::optional<std::string> formattedReal(double value, std::string_view format) 
     if (format.size() != 1
         || std::string_view("eEfFgG").find(format.front()) == std::string_view::npos)
         return std::nullopt;
+    // Zeros are written only where no alignment is asked for
+    std::string_view alignment = zeros ? "" : ">";
+    if (left) alignment = "<";
     const std::string spec =
-        std::format("{{:{}{}{}{}{}.{}{}}}", left ? "<" : (zeros ? "" : ">"), sign,
-                    alternate ? "#" : "", zeros && !left ? "0" : "", width, precision, format);
+        std::format("{{:{}{}{}{}{}.{}{}}}", alignment, sign, alternate ? "#" : "",
+                    zeros && !left ? "0" : "", width, precision, format);
     return std::vformat(spec, std::make_format_args(value));
 }
 

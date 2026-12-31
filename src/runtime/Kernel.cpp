@@ -2362,7 +2362,7 @@ void Kernel::reportNotOpened(const std::string& name, const std::string& mode,
 std::uint64_t Kernel::openFileWithStatus(const std::string& name, const std::string& mode,
                                          std::uint32_t held) {
     // The positions of std.standard's `file_open_status` (IEEE 1076 section 5.5.2).
-    enum Status : std::uint64_t { OpenOk, StatusError, NameError, ModeError };
+    enum Status : std::uint8_t { OpenOk, StatusError, NameError, ModeError };
 
     const auto outcome = [](Status status, std::uint32_t descriptor) {
         return (static_cast<std::uint64_t>(status) << 32) | descriptor;

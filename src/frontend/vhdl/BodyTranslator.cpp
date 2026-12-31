@@ -997,8 +997,9 @@ bool BodyTranslator::signalAssignment(tree_t statement) {
     const unsigned count = tree_waveforms(statement);
     if (count == 0) return fail(statement, "an assignment with no waveform");
 
-    const std::optional<bool> inertial = isInertial(statement);
-    if (!inertial) return false;
+    const std::optional<bool> mechanism = isInertial(statement);
+    if (!mechanism) return false;
+    const bool inertial = *mechanism;
 
     // Each element of the waveform is a transaction of this process's driver of the signal. The
     // first replaces what the driver had pending from its time on; the rest are appended after
@@ -1036,7 +1037,7 @@ bool BodyTranslator::signalAssignment(tree_t statement) {
             const Value piece =
                 aggregate ? bitsOf(stored, part.offset, part.place.layout.storage.bitWidth())
                           : stored;
-            driveTarget(part.place, piece, after, *inertial && index == 0);
+            driveTarget(part.place, piece, after, inertial && index == 0);
         }
     }
     for (const AggregatePart& part : parts) {
@@ -1937,7 +1938,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::characterString(tree_t oper
         fail(operand, "a to_string of this array");
         return std::nullopt;
     }
-    const Layout stringLayout = *held;
+    const Layout& stringLayout = *held;
     Value result =
         constantArray(eir::BitVector::filled(length * 8, eir::Logic::Zero), stringLayout, string);
     const eir::Type byte = eir::Type::bits(8, false, false);
@@ -2112,9 +2113,9 @@ std::optional<std::string> BodyTranslator::staticText(tree_t expression) const {
     if (!bounds) return std::nullopt;
     if (bounds->length() == 0) return std::string();
     const std::optional<Layout> layout = arrayLayout(*bounds, type_elem(type), folder());
-    const std::optional<eir::BitVector> bits =
-        layout ? constantBits(expression, *layout, folder()) : std::nullopt;
-    if (!bits || layout->elementBits != 8) return std::nullopt;
+    if (!layout || layout->elementBits != 8) return std::nullopt;
+    const std::optional<eir::BitVector> bits = constantBits(expression, *layout, folder());
+    if (!bits) return std::nullopt;
     std::string text;
     for (std::uint32_t at = bits->width(); at >= 8; at -= 8) {
         eir::BitVector one(8);
@@ -4796,7 +4797,7 @@ std::optional<Layout> BodyTranslator::nullAggregate(tree_t aggregate) {
     if (!range || range->length() != 0 || !type_is_array(type) || dimension_of(type) != 1)
         return std::nullopt;
     type_t elementType = type_elem(type);
-    Folder::Ranges elementIndex = folder().elementBoundsOf(aggregate);
+    const Folder::Ranges elementIndex = folder().elementBoundsOf(aggregate);
     return nullLayout(*range, elementType, folder(), elementIndex);
 }
 

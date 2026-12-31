@@ -3095,10 +3095,11 @@ void ArchitectureTranslator::instance(tree_t statement) {
 
         // A port of a null range has nothing for its actual to be, only a length to agree with.
         if (declaredNullLayout(port, childGenerics)) {
-            if (whole && tree_kind(tree_value(first)) != T_OPEN
-                && !(tree_kind(tree_value(first)) == T_REF && tree_has_ref(tree_value(first))
-                     && objectFor(tree_ref(tree_value(first))))) {
-                const std::optional<Folder::Range> bounds = folding.boundsOf(tree_value(first));
+            tree_t actual = tree_value(first);
+            const bool isObject =
+                tree_kind(actual) == T_REF && tree_has_ref(actual) && objectFor(tree_ref(actual));
+            if (whole && !isObject && tree_kind(actual) != T_OPEN) {
+                const std::optional<Folder::Range> bounds = folding.boundsOf(actual);
                 if (bounds && bounds->length() != 0)
                     illegal(first, std::format("an actual of length {} for the port '{}' of a "
                                                "null range",

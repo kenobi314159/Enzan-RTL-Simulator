@@ -483,7 +483,7 @@ std::optional<bool> BodyTranslator::nativeProcedure(tree_t call, tree_t declarat
         const std::optional<Value> name = fileName((*actuals)[2], mark);
         if (!name) return false;
         if (!mode) return fail(call, "a file opened with a mode that is not static");
-        const Value opened = openFile(*name, *mode, call, *file);
+        const Value opened = openFile(*name, *mode, call, file);
         if (mark) releaseScratch(*mark);
         return assignWhole((*actuals)[1], bitsOf(opened, 0, 32))
                && assignWhole((*actuals)[0], bitsOf(opened, 32, 2));
@@ -620,10 +620,15 @@ std::optional<bool> BodyTranslator::nativeProcedure(tree_t call, tree_t declarat
             native.kind = eir::SysTaskKind::LineWrite;
             native.arguments = {argument(*line), argument(*justified), argument(*field)};
             tree_t detail = actuals->size() == 5 ? (*actuals)[4] : nullptr;
-            const bool made = measured ? measuredImage(written, detail, type_is_physical(type),
-                                                       format, native.arguments)
-                              : path   ? messageParts(written, format, native.arguments)
-                                       : enumerationImage(written, format, native.arguments, false);
+            bool made = false;
+            if (measured) {
+                made = measuredImage(written, detail, type_is_physical(type), format,
+                                     native.arguments);
+            } else if (path) {
+                made = messageParts(written, format, native.arguments);
+            } else {
+                made = enumerationImage(written, format, native.arguments, false);
+            }
             if (!made) return false;
             native.formatIndex = addString(std::move(format));
             const Value appended = systemFunction(std::move(native), handle);

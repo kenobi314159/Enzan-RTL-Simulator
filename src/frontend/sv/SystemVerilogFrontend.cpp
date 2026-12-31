@@ -3077,7 +3077,8 @@ public:
         : SystemSubroutine("$enzan$port", ast::SubroutineKind::Function), interfaces(&units) {}
 
     const ast::Type& checkArguments(const ast::ASTContext& context, const Args& args,
-                                    slang::SourceRange, const ast::Expression*) const final {
+                                    slang::SourceRange /*range*/,
+                                    const ast::Expression* /*iterator*/) const final {
         ast::EvalContext evaluation(context);
         const slang::ConstantValue port = args[0]->eval(evaluation);
         const auto index = static_cast<std::size_t>(port.integer().as<std::int32_t>().value_or(0));
@@ -3091,8 +3092,9 @@ public:
     }
 
     /// Only the type of a call is ever asked for.
-    slang::ConstantValue eval(ast::EvalContext&, const Args&, slang::SourceRange,
-                              const ast::CallExpression::SystemCallInfo&) const final {
+    slang::ConstantValue eval(ast::EvalContext& /*context*/, const Args& /*args*/,
+                              slang::SourceRange /*range*/,
+                              const ast::CallExpression::SystemCallInfo& /*call*/) const final {
         return nullptr;
     }
 

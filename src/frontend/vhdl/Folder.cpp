@@ -668,7 +668,7 @@ std::optional<Folder::Linear> Folder::linear(tree_t expression) const {
         if (!tree_has_ref(expression)) return std::nullopt;
         const auto kind = static_cast<subprogram_kind_t>(tree_subkind(tree_ref(expression)));
         const unsigned count = tree_params(expression);
-        const Linear itself{.constant = 0, .multiples = {{expression, 1}}};
+        Linear itself{.constant = 0, .multiples = {{expression, 1}}};
         if (count == 1 && (kind == S_IDENTITY || kind == S_NEGATE)) {
             const std::optional<Linear> operand = linear(tree_value(tree_param(expression, 0)));
             if (!operand) return std::nullopt;

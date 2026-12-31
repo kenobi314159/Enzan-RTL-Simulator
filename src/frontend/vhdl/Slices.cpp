@@ -134,10 +134,10 @@ std::optional<BodyTranslator::MovingSlice> BodyTranslator::movingSlice(tree_t ra
 
     // Whichever way the array runs, the slice's right element is in its lowest bits, at the
     // offset that element would have in the whole.
-    const Value arrayRight = constant(layout.index.right, Count, nullptr);
-    const Value fromRight = ascending ? binary(eir::Opcode::Subtract, arrayRight, last, Count)
-                                      : binary(eir::Opcode::Subtract, last, arrayRight, Count);
-    return MovingSlice{.lowBit = binary(eir::Opcode::Multiply, fromRight, elementBits, Count),
+    const Value lowest = constant(layout.index.right, Count, nullptr);
+    const Value distance = ascending ? binary(eir::Opcode::Subtract, lowest, last, Count)
+                                     : binary(eir::Opcode::Subtract, last, lowest, Count);
+    return MovingSlice{.lowBit = binary(eir::Opcode::Multiply, distance, elementBits, Count),
                        .bits = bits};
 }
 
