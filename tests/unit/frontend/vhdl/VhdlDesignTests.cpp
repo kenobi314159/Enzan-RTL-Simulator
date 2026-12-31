@@ -2012,19 +2012,18 @@ end architecture;
 }
 
 TEST_F(VhdlDesignTest, APredefinedFunctionNotTranslatedIsNamedByWhatItIsAppliedTo) {
-    // Every `to_string` returns a string, so naming the result would not tell one overload from
-    // another; what it is applied to does.
+    // Every type has a `minimum`; what it is applied to tells which.
     const std::unique_ptr<enzan::eir::Design> design = translate(R"(
 entity tb is
 end entity;
 
 architecture test of tb is
-  signal r : real := 1.5;
+  signal a : bit_vector(1 to 4);
+  signal b : bit_vector(1 to 3);
 begin
   process
-    constant shown : string(1 to 5) := to_string(r, "%.3f");
   begin
-    report shown;
+    report to_string(minimum(a, b));
     wait;
   end process;
 end architecture;
@@ -2033,7 +2032,8 @@ end architecture;
     EXPECT_EQ(design, nullptr);
     const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
     ASSERT_NE(refused, nullptr) << transcript();
-    EXPECT_NE(refused->message.find("the predefined TO_STRING of REAL, STRING"), std::string::npos)
+    EXPECT_NE(refused->message.find("the predefined MINIMUM of BIT_VECTOR, BIT_VECTOR"),
+              std::string::npos)
         << refused->message;
 }
 
@@ -2091,6 +2091,34 @@ end architecture;
     EXPECT_EQ(simulation.run(), RunStatus::Error);
     EXPECT_EQ(simulation.messages(),
               std::vector<std::string>{"2 to 5 is outside the bounds 1 to 3"});
+}
+
+TEST_F(VhdlDesignTest, AStringOfAnotherLengthThanItsTargetEndsTheRun) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is
+end entity;
+
+architecture test of tb is
+begin
+  process
+    variable n : integer := 99;
+    variable s : string(1 to 2);
+  begin
+    s := integer'image(n);
+    n := n + 1;
+    s := integer'image(n);
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    EXPECT_EQ(simulation.messages(),
+              std::vector<std::string>{"a string of length 3 is used where one of length 2 is"});
 }
 
 TEST_F(VhdlDesignTest, AFormatOfARealThatIsNotOneIsRefused) {

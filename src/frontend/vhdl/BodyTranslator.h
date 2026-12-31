@@ -614,6 +614,17 @@ private:
     /// scratch.
     std::optional<Value> cutToScratch(tree_t expression);
 
+    /// The characters of `string`, one in scratch, from the index `left` to `right`, as a new one.
+    Value cutString(const Value& string, const Value& left, const Value& right, tree_t where);
+
+    /// The mark of the subprogram being translated, taken now if it has none, which what it holds
+    /// in scratch is released to as it returns.
+    std::optional<Value>& holdScratch();
+
+    /// The string `expression`, one `passesInScratch` says is, as a value of `layout`, one of a
+    /// fixed length: a string of another length ends the run with a failure.
+    std::optional<Value> fixedString(tree_t expression, const Layout& layout);
+
     /// The characters of `array`, an array of characters, from the index `left` to `right`, in the
     /// array's direction, as a new string in scratch.
     Value arrayToScratch(const Value& array, const Value& left, const Value& right, tree_t where);
@@ -680,7 +691,15 @@ private:
 
     /// True when `expression` is a call of a function whose string result has a length only the
     /// run shows.
-    bool isBuiltString(tree_t expression);
+    [[nodiscard]] bool isBuiltString(tree_t expression) const;
+
+    /// True when `expression` is such a call, of a function that makes its result of images,
+    /// lines or other strings whose lengths only the run shows, rather than returning a variable of
+    /// a length its specialisation knows.
+    [[nodiscard]] bool buildsString(tree_t expression) const;
+
+    /// What the call `expression`, one `buildsString` says is, returns, as a new string in scratch.
+    std::optional<Value> builtToScratch(tree_t expression);
 
     /// Appends the string `expression` makes to the line in the register `sink`: its pieces as a
     /// message's are, and a call among them of a function whose result has a length only the run

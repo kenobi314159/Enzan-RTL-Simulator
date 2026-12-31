@@ -171,7 +171,7 @@ BodyTranslator::writeBuiltString(tree_t built, const Value& line, const Value& j
     return systemFunction(std::move(append), handle);
 }
 
-bool BodyTranslator::isBuiltString(tree_t expression) {
+bool BodyTranslator::isBuiltString(tree_t expression) const {
     while (tree_kind(expression) == T_QUALIFIED || tree_kind(expression) == T_TYPE_CONV)
         expression = tree_value(expression);
     type_t type = tree_type(expression);
@@ -179,6 +179,84 @@ bool BodyTranslator::isBuiltString(tree_t expression) {
            && hasVhdlBody(static_cast<subprogram_kind_t>(tree_subkind(tree_ref(expression))))
            && type_is_array(type) && isCharacters(type) && !layoutFor(type)
            && !folder().boundsOf(expression);
+}
+
+bool BodyTranslator::buildsString(tree_t expression) const {
+    if (!isBuiltString(expression)) return false;
+    // By how its `return`s are written, since what they name is the function's own.
+    std::vector<tree_t> searched;
+    const auto builds = [&](const auto& self, tree_t value) -> bool {
+        while (tree_kind(value) == T_QUALIFIED || tree_kind(value) == T_TYPE_CONV)
+            value = tree_value(value);
+        if (isDereferencedLine(value)) return true;
+        if (tree_kind(value) == T_ATTR_REF) return tree_subkind(value) == ATTR_IMAGE;
+        if (const std::vector<tree_t> operands = concatenated(value); !operands.empty())
+            return std::ranges::any_of(operands,
+                                       [&](tree_t operand) { return self(self, operand); });
+        if (tree_kind(value) != T_FCALL || !tree_has_ref(value)) return false;
+        const auto kind = static_cast<subprogram_kind_t>(tree_subkind(tree_ref(value)));
+        if (!hasVhdlBody(kind))
+            return kind == S_TO_STRING
+                   && !type_is_array(tree_type(tree_value(tree_param(value, 0))));
+        tree_t body = subprogramBody(tree_ref(value));
+        if (body == nullptr || !isStringType(tree_type(value))
+            || std::ranges::find(searched, body) != searched.end())
+            return false;
+        searched.push_back(body);
+        std::vector<tree_t> returns;
+        tree_visit_only(
+            body,
+            [](tree_t statement, void* into) {
+                static_cast<std::vector<tree_t>*>(into)->push_back(statement);
+            },
+            &returns, T_RETURN);
+        return std::ranges::any_of(returns, [&](tree_t statement) {
+            return tree_has_value(statement) && self(self, tree_value(statement));
+        });
+    };
+    return builds(builds, expression);
+}
+
+std::optional<BodyTranslator::Value> BodyTranslator::builtToScratch(tree_t expression) {
+    const eir::Type handle = eir::Type::bits(64, false, false);
+    const std::uint32_t line = newRegister(handle);
+    emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(line),
+                                eir::Operand::reg(constant(0, handle, nullptr).reg)));
+    // Its own arguments are messages of their own.
+    const std::optional<Value> held = std::exchange(messageScratch, std::nullopt);
+    // An empty piece makes the line, which a function that returns no characters would not.
+    eir::SysTaskCall empty;
+    empty.kind = eir::SysTaskKind::LineWrite;
+    empty.location = owner.locate(expression);
+    const Value zero = constant(0, eir::Type::bits(32, false, false), nullptr);
+    empty.arguments = {
+        eir::SysTaskArgument{.value = eir::Operand::reg(line), .type = handle},
+        eir::SysTaskArgument{.value = eir::Operand::reg(zero.reg), .type = zero.type},
+        eir::SysTaskArgument{.value = eir::Operand::reg(zero.reg), .type = zero.type}};
+    empty.formatIndex = addString("");
+    emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(line),
+                                eir::Operand::reg(systemFunction(std::move(empty), handle).reg)));
+    const bool made = appendToLine(expression, line);
+    messageScratch = held;
+    if (!made) return std::nullopt;
+
+    const auto onLine = [&](eir::SysTaskKind kind) {
+        eir::SysTaskCall call;
+        call.kind = kind;
+        call.location = owner.locate(expression);
+        call.arguments.push_back(
+            eir::SysTaskArgument{.value = eir::Operand::reg(line), .type = handle});
+        return call;
+    };
+    const Value text = systemFunction(onLine(eir::SysTaskKind::LineText), handle);
+    emit(eir::Instruction::make(
+        eir::Opcode::SysTask, {},
+        eir::Operand::sysCall(addSysCall(onLine(eir::SysTaskKind::LineDeallocate)))));
+    type_t type = tree_type(expression);
+    return Value{.reg = text.reg,
+                 .type = handle,
+                 .vhdlType = type,
+                 .layout = runTimeStringLayout(type, true)};
 }
 
 bool BodyTranslator::appendToLine(tree_t expression, std::uint32_t sink) {

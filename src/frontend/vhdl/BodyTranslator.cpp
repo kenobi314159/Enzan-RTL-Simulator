@@ -2185,6 +2185,18 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
         }
     }
 
+    // What a function of the design makes of the images of its arguments, built in a line of its
+    // own.
+    if (buildsString(message)) {
+        if (!messageScratch) messageScratch = scratchMark();
+        const std::optional<Value> built = builtToScratch(message);
+        if (!built) return false;
+        format += "%s";
+        arguments.push_back(eir::SysTaskArgument{.value = eir::Operand::reg(built->reg),
+                                                 .type = eir::Type::string()});
+        return true;
+    }
+
     // `to_hstring` and its like of a slice of run-time length.
     if (const std::optional<unsigned> digit = movingDigits(message)) {
         if (!messageScratch) messageScratch = scratchMark();
@@ -2662,6 +2674,8 @@ BodyTranslator::emitCallSite(tree_t call, tree_t declaration, const std::vector<
 std::optional<BodyTranslator::Value>
 BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
                            const std::vector<tree_t>& actuals) {
+    // Taken before the actuals, whose own calls may be inlined.
+    const std::optional<std::uint32_t> sinkOfThis = std::exchange(nextLineSink, std::nullopt);
     for (const Inlined& frame : inlined) {
         if (frame.body == calleeBody) {
             fail(call, "a recursive call of a subprogram that has to be inlined");
@@ -2790,10 +2804,8 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
 
     const auto savedScalarBounds = dynamicScalarBounds;
     folders.push_back(std::move(bindings));
-    inlined.push_back(Inlined{.body = calleeBody,
-                              .exitBlock = newBlock("return"),
-                              .result = {},
-                              .lineSink = std::exchange(nextLineSink, std::nullopt)});
+    inlined.push_back(Inlined{
+        .body = calleeBody, .exitBlock = newBlock("return"), .result = {}, .lineSink = sinkOfThis});
     bool translated = true;
     for (unsigned index = 0; index < tree_decls(calleeBody) && translated; ++index)
         translated = declare(tree_decl(calleeBody, index));
@@ -2944,6 +2956,9 @@ std::optional<BodyTranslator::Value> BodyTranslator::expression(tree_t expressio
                     constantBits(expression, *layout, folder()))
                 return constantArray(*bits, *layout, type);
         }
+        // A string whose length only the run knows, where one of a fixed length goes.
+        if (layout && layout->isArray() && !layout->isNull() && passesInScratch(expression, type))
+            return fixedString(expression, *layout);
     }
 
     switch (tree_kind(expression)) {
@@ -2995,6 +3010,15 @@ std::optional<BodyTranslator::Value> BodyTranslator::expression(tree_t expressio
         if (isDereferencedLine(prefix)) return linePart(expression, type);
         if (const Value* string = runTimeString(prefix))
             return runTimeStringPart(expression, *string, type);
+        // A part of one made here, `integer'image(n)(1)`.
+        if (passesInScratch(prefix, tree_type(prefix))) {
+            std::optional<Value> mark;
+            const std::optional<Value> string = scratchActual(prefix, mark);
+            if (!string) return std::nullopt;
+            const std::optional<Value> part = runTimeStringPart(expression, *string, type);
+            if (mark) releaseScratch(*mark);
+            return part;
+        }
         if (designatesStorage(expression)) {
             const std::optional<Place> part = place(expression);
             if (!part) return std::nullopt;

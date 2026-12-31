@@ -147,6 +147,9 @@ enzan_add_vhdl_golden_test(images)
 # characters as a string.
 enzan_add_vhdl_golden_test(computed_lengths)
 
+# Functions whose string result has a length only the run knows.
+enzan_add_vhdl_golden_test(string_functions)
+
 # Vectors of run-time length written and shown in binary, octal and hexadecimal.
 enzan_add_vhdl_golden_test(moving_digits)
 
