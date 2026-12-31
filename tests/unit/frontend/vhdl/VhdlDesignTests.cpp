@@ -1307,7 +1307,7 @@ architecture test of tb is
   function count(n : integer) return integer is
     variable k : integer := n;
   begin
-    bump(k);
+    report "counting";
     return k;
   end function;
 begin
@@ -1324,9 +1324,78 @@ end architecture;
     EXPECT_EQ(refused->message.find("not static"), std::string::npos) << refused->message;
     ASSERT_EQ(refused->notes.size(), 1U);
     EXPECT_EQ(refused->notes[0].message,
-              "computing 'count' stopped at this procedure call, which cannot be computed before "
-              "the simulation yet");
+              "computing 'count' stopped at this report, which cannot be computed before the "
+              "simulation yet");
     EXPECT_EQ(sources.lineNumber(refused->notes[0].location), 14U);
+}
+
+TEST_F(VhdlDesignTest, AFunctionThatChangesWhatOutlivesItIsNotComputedBeforeTheRun) {
+    // Folding the call would lose what it does to the counter, so the call stays in the run.
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is
+end entity;
+
+architecture test of tb is
+begin
+  process
+    variable calls : integer := 0;
+    impure function next_call return integer is
+    begin
+      calls := 5;
+      return 3;
+    end function;
+    variable k : integer;
+  begin
+    k := next_call;
+    report integer'image(k) & " " & integer'image(calls);
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    simulation.run();
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"3 5"});
+}
+
+TEST_F(VhdlDesignTest, StaticArithmeticThatOverflowsWrapsWithOneWarning) {
+    // ModelSim wraps it, and the standard, GHDL and Vivado make it an error. An integer is 32 bits
+    // wide, so 2**32 is 0; the arithmetic of a branch not taken is not computed.
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is
+end entity;
+
+architecture test of tb is
+  function top(w : integer) return integer is
+  begin
+    if w > 64 then
+      return 2 ** w - 7;
+    end if;
+    return 2 ** w - 1;
+  end function;
+  constant a : integer := top(32);
+  constant b : integer := top(32) + top(4);
+begin
+  process
+  begin
+    report integer'image(a) & " " & integer'image(b);
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    const auto warnings = std::ranges::count_if(consumer.received, [](const Diagnostic& reported) {
+        return reported.code == DiagCode::VhdlWarning
+               && reported.message.starts_with("this integer arithmetic overflows");
+    });
+    EXPECT_EQ(warnings, 1) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    simulation.run();
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"-1 14"});
 }
 
 TEST_F(VhdlDesignTest, AnElementOutsideItsArrayIsAnErrorOnlyWhereItRuns) {
@@ -1923,7 +1992,7 @@ architecture test of tb is
   function base return integer is
     variable x : integer;
   begin
-    pick(x);
+    report "picking";
     return x;
   end function;
 begin
@@ -1937,8 +2006,7 @@ end architecture;
     EXPECT_NE(refused->message.find("computing the value of the generic 'base'"), std::string::npos)
         << refused->message;
     ASSERT_EQ(refused->notes.size(), 1U);
-    EXPECT_NE(refused->notes[0].message.find("'base' stopped at this procedure call"),
-              std::string::npos)
+    EXPECT_NE(refused->notes[0].message.find("'base' stopped at this report"), std::string::npos)
         << refused->notes[0].message;
     EXPECT_EQ(sources.lineNumber(refused->notes[0].location), 22U);
 }

@@ -37,7 +37,7 @@ struct Shape {
     std::vector<std::optional<std::int64_t>> values;
 
     /// For a parameter whose type's element is an unconstrained array, its elements' bounds.
-    std::vector<std::optional<Folder::Range>> elementBounds;
+    std::vector<Folder::Ranges> elementBounds;
 
     /// For a string parameter whose actual's length only the run knows, the direction it runs:
     /// the body is made for any length, and takes a string in the kernel's scratch.
@@ -352,8 +352,7 @@ private:
     /// The bounds each element of an actual laid out as `actual` has, for a formal of
     /// `formalType`, whose element type is an unconstrained array that takes them from it; nothing
     /// for any other formal.
-    [[nodiscard]] std::optional<Folder::Range> elementBoundsOf(type_t formalType,
-                                                               const Layout& actual) const;
+    [[nodiscard]] Folder::Ranges elementBoundsOf(type_t formalType, const Layout& actual) const;
 
     /// The body being built: the process's, or the subprogram's.
     eir::Body& body() { return isProcess ? static_cast<eir::Body&>(process) : subprogram; }

@@ -257,6 +257,9 @@ enzan_add_vhdl_golden_test(nulls)
 # Ports and signals a generic makes null, and what is computed of them.
 enzan_add_vhdl_golden_test(null_ports)
 
+# Constants, generics and bounds that functions compute before the run.
+enzan_add_vhdl_golden_test(computed_constants)
+
 # Ports of unconstrained types, which take their bounds from their actuals.
 enzan_add_vhdl_golden_test(unconstrained)
 

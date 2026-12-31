@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -146,6 +147,9 @@ std::int64_t modulo(std::int64_t left, std::int64_t right) {
 /// Whether the IEEE packages' warnings are reported, for the one translation this process runs.
 bool ieeeWarningsReported = true;
 
+/// The arithmetic that has overflowed since `takeOverflows` was last called.
+std::vector<tree_t> overflowed;
+
 /// The value of a deferred constant whose full declaration computes it with one of NVC's foreign
 /// functions, which Enzan supplies, or nothing for any other.
 std::optional<std::int64_t> foreignConstant(tree_t declaration) {
@@ -160,19 +164,28 @@ std::optional<std::int64_t> foreignConstant(tree_t declaration) {
     return std::nullopt;
 }
 
-std::optional<std::int64_t> power(std::int64_t base, std::int64_t exponent) {
-    if (exponent < 0) return std::nullopt;
-    std::int64_t result = 1;
-    for (std::int64_t step = 0; step < exponent; ++step) {
-        if (__builtin_mul_overflow(result, base, &result)) return std::nullopt;
+/// `base` to the power `exponent` in 64 bits, which it leaves modulo 2**64 in `result` and returns
+/// true when it does not fit them.
+bool powerOverflows(std::int64_t base, std::int64_t exponent, std::int64_t& result) {
+    bool overflows = false;
+    result = 1;
+    for (; exponent > 0; --exponent) {
+        // 0, 1 and -1 repeat themselves for ever, and a power of 0 modulo 2**64 stays there.
+        if (result == 0 || base == 1) break;
+        if (base == -1) return result = exponent % 2 == 0 ? 1 : -1, false;
+        overflows = __builtin_mul_overflow(result, base, &result) || overflows;
     }
-    return result;
+    return overflows;
 }
 
 } // namespace
 
 void setIeeeWarnings(bool reported) noexcept {
     ieeeWarningsReported = reported;
+}
+
+std::vector<tree_t> takeOverflows() {
+    return std::exchange(overflowed, {});
 }
 
 std::optional<std::int64_t> Folder::integer(tree_t expression) const {
@@ -325,10 +338,10 @@ std::optional<std::int64_t> Folder::call(tree_t expression) const {
         type_t element = type_elem(tree_type(leftValue));
         while (type_is_array(element)) element = type_elem(element);
         if (!type_is_discrete(element) && !type_is_physical(element)) return std::nullopt;
-        const std::optional<Layout> leftLayout =
-            arrayLayout(*left, type_elem(tree_type(leftValue)), *this);
-        const std::optional<Layout> rightLayout =
-            arrayLayout(*right, type_elem(tree_type(rightValue)), *this);
+        const std::optional<Layout> leftLayout = arrayLayout(*left, type_elem(tree_type(leftValue)),
+                                                             *this, {}, elementBoundsOf(leftValue));
+        const std::optional<Layout> rightLayout = arrayLayout(
+            *right, type_elem(tree_type(rightValue)), *this, {}, elementBoundsOf(rightValue));
         if (!leftLayout || !rightLayout) return std::nullopt;
         const std::optional<eir::BitVector> leftBits = constantBits(leftValue, *leftLayout, *this);
         const std::optional<eir::BitVector> rightBits =
@@ -349,24 +362,35 @@ std::optional<std::int64_t> Folder::call(tree_t expression) const {
     if (count > 0 && type_is_real(tree_type(tree_value(tree_param(expression, 0)))))
         return realCall(kind, operands);
 
+    // What arithmetic on an integer type gives. One of 32 bits that overflows keeps its low 32, as
+    // it does in the run, and as ModelSim has it, where the standard makes it an error, so the
+    // translation warns of it (`takeOverflows`).
     std::int64_t result = 0;
+    const auto arithmetic = [&result, expression](bool wide) -> std::optional<std::int64_t> {
+        if (!wide && result == static_cast<std::int32_t>(result)) return result;
+        type_t type = tree_type(expression);
+        const std::optional<eir::Type> storage =
+            type_is_integer(type) ? scalarStorage(type) : std::nullopt;
+        if (!storage || storage->bitWidth() != 32)
+            return wide ? std::nullopt : std::optional(result);
+        if (std::ranges::find(overflowed, expression) == overflowed.end())
+            overflowed.push_back(expression);
+        return static_cast<std::int32_t>(result);
+    };
     const auto unary = [&operands] { return operands.size() == 1; };
     const auto binary = [&operands] { return operands.size() == 2; };
     switch (kind) {
     case S_ADD:
-        if (!binary() || __builtin_add_overflow(operands[0], operands[1], &result))
-            return std::nullopt;
-        return result;
+        if (!binary()) return std::nullopt;
+        return arithmetic(__builtin_add_overflow(operands[0], operands[1], &result));
     case S_SUB:
-        if (!binary() || __builtin_sub_overflow(operands[0], operands[1], &result))
-            return std::nullopt;
-        return result;
+        if (!binary()) return std::nullopt;
+        return arithmetic(__builtin_sub_overflow(operands[0], operands[1], &result));
     case S_MUL:
     case S_MUL_PI:
     case S_MUL_IP:
-        if (!binary() || __builtin_mul_overflow(operands[0], operands[1], &result))
-            return std::nullopt;
-        return result;
+        if (!binary()) return std::nullopt;
+        return arithmetic(__builtin_mul_overflow(operands[0], operands[1], &result));
     case S_DIV:
     case S_DIV_PI:
     case S_DIV_PP:
@@ -379,12 +403,11 @@ std::optional<std::int64_t> Folder::call(tree_t expression) const {
         if (!binary() || operands[1] == 0) return std::nullopt;
         return operands[0] % operands[1];
     case S_EXP:
-        if (!binary()) return std::nullopt;
-        return power(operands[0], operands[1]);
+        if (!binary() || operands[1] < 0) return std::nullopt;
+        return arithmetic(powerOverflows(operands[0], operands[1], result));
     case S_NEGATE:
-        if (!unary() || __builtin_sub_overflow(std::int64_t{0}, operands[0], &result))
-            return std::nullopt;
-        return result;
+        if (!unary()) return std::nullopt;
+        return arithmetic(__builtin_sub_overflow(std::int64_t{0}, operands[0], &result));
     case S_IDENTITY:
         if (!unary()) return std::nullopt;
         return operands[0];
@@ -636,23 +659,33 @@ std::optional<Folder::Range> Folder::boundsOf(tree_t name, unsigned dimension) c
     // An element of an object whose elements take their bounds from its context, `a(i)`.
     if (dimension == 0 && tree_kind(name) == T_ARRAY_REF && tree_params(name) == 1) {
         tree_t prefix = tree_value(name);
+        std::size_t level = 0;
+        while (tree_kind(prefix) == T_ARRAY_REF && tree_params(prefix) == 1) {
+            prefix = tree_value(prefix);
+            ++level;
+        }
         if (tree_kind(prefix) == T_REF && tree_has_ref(prefix)) {
             const auto bound = elementBounds.find(tree_ref(prefix));
-            if (bound != elementBounds.end()) return bound->second;
+            if (bound != elementBounds.end() && level < bound->second.size())
+                return bound->second[level];
         }
     }
     if (std::optional<Range> own =
             tree_has_type(name) ? rangeOf(tree_type(name), dimension) : std::nullopt)
         return own;
 
-    // A constant of an unconstrained type has its value's bounds, and a function's result those
-    // of what it returns.
+    // A constant of an unconstrained type has its value's bounds, an alias what it names has, and a
+    // function's result those of what it returns.
     if (tree_kind(name) == T_REF && tree_has_ref(name)) {
         tree_t declaration = tree_ref(name);
-        if (tree_kind(declaration) != T_CONST_DECL) return std::nullopt;
         if (tree_t value = constantValue(declaration)) return boundsOf(value, dimension);
         return std::nullopt;
     }
+    // A conversion to an unconstrained type keeps its operand's (IEEE 1076 section 9.3.6), when
+    // their index types are as good as the same.
+    if (dimension == 0 && (tree_kind(name) == T_TYPE_CONV || tree_kind(name) == T_QUALIFIED)
+        && tree_has_type(name) && type_is_array(tree_type(name)))
+        return boundsOf(tree_value(name));
     std::optional<Range> result;
     if (tree_kind(name) == T_FCALL) {
         returned(name, [&result, dimension](tree_t value, const Folder& frame) {
@@ -661,6 +694,70 @@ std::optional<Folder::Range> Folder::boundsOf(tree_t name, unsigned dimension) c
         });
     }
     return result;
+}
+
+Folder::Ranges Folder::elementBoundsOf(tree_t expression) const {
+    if (!tree_has_type(expression) || !type_is_array(tree_type(expression))) return {};
+    type_t element = type_elem(tree_type(expression));
+    if (!type_is_array(element) || dimension_of(element) != 1) return {};
+
+    // The bounds the type gives, as far in as it gives them.
+    Ranges given;
+    type_t level = element;
+    while (type_is_array(level) && dimension_of(level) == 1) {
+        const std::optional<Range> bounds = rangeOf(level);
+        if (!bounds) break;
+        given.push_back(*bounds);
+        level = type_elem(level);
+    }
+    if (!given.empty()) return given;
+    switch (tree_kind(expression)) {
+    case T_REF: {
+        if (!tree_has_ref(expression)) return {};
+        tree_t declaration = tree_ref(expression);
+        if (Ranges bound = elementBoundOf(declaration); !bound.empty()) return bound;
+        tree_t value = constantValue(declaration);
+        return value == nullptr ? Ranges{} : elementBoundsOf(value);
+    }
+    case T_ARRAY_REF: {
+        Ranges outer = elementBoundsOf(tree_value(expression));
+        if (!outer.empty()) outer.erase(outer.begin());
+        return outer;
+    }
+    case T_ARRAY_SLICE:
+    case T_QUALIFIED:
+    case T_TYPE_CONV: return elementBoundsOf(tree_value(expression));
+    case T_FCALL: {
+        Ranges result;
+        returned(expression, [&result](tree_t value, const Folder& frame) {
+            result = frame.elementBoundsOf(value);
+            return !result.empty();
+        });
+        return result;
+    }
+    // Every element has the same bounds, so any says them all.
+    case T_AGGREGATE: {
+        for (unsigned index = 0; index < tree_assocs(expression); ++index) {
+            tree_t association = tree_assoc(expression, index);
+            tree_t value = tree_value(association);
+            const auto kind = tree_subkind(association);
+            if (kind == A_CONCAT || kind == A_SLICE) {
+                if (Ranges inner = elementBoundsOf(value); !inner.empty()) return inner;
+                continue;
+            }
+            const std::optional<Range> bounds = boundsOf(value);
+            const std::optional<Range> counted =
+                bounds ? bounds : constantBounds(value, element, *this);
+            if (!counted) continue;
+            Ranges result{*counted};
+            const Ranges inner = elementBoundsOf(value);
+            result.insert(result.end(), inner.begin(), inner.end());
+            return result;
+        }
+        return {};
+    }
+    default: return {};
+    }
 }
 
 std::optional<Folder::Range> Folder::rangeOf(type_t type, unsigned dimension) const {
@@ -739,6 +836,19 @@ FoldStop::Reason stoppedAt(tree_t statement) {
     }
 }
 
+/// Keeps count of how deep constant calls are nested while one runs.
+class Nested {
+public:
+    Nested() noexcept { ++depth; }
+
+    Nested(const Nested&) = delete;
+    Nested& operator=(const Nested&) = delete;
+    Nested(Nested&&) = delete;
+    Nested& operator=(Nested&&) = delete;
+
+    ~Nested() { --depth; }
+};
+
 /// Runs the body of a function whose value folds: its statements over its parameters' and its
 /// variables' values, held as a Folder's bindings, which is how its expressions fold too.
 class ConstantRun {
@@ -762,6 +872,7 @@ public:
             tree_t declaration = tree_decl(container, index);
             switch (tree_kind(declaration)) {
             case T_VAR_DECL: {
+                own.insert(declaration);
                 type_t type = tree_type(declaration);
                 if (type_is_array(type) || type_is_record(type)) {
                     // A composite variable is its bits, bound as an array generic's are.
@@ -799,12 +910,15 @@ public:
                 }
                 break;
             case T_CONST_DECL:
+            case T_ALIAS:
             case T_TYPE_DECL:
             case T_SUBTYPE_DECL:
             case T_USE:
             case T_ATTR_SPEC:
             case T_FUNC_DECL:
-            case T_FUNC_BODY: break;
+            case T_FUNC_BODY:
+            case T_PROC_DECL:
+            case T_PROC_BODY: break;
             default: return stopsAt(declaration, FoldStop::Reason::Declaration);
             }
         }
@@ -841,10 +955,12 @@ private:
 
         case T_VAR_ASSIGN: return assignment(tree_target(statement), tree_value(statement));
 
+        // A procedure's names no value.
         case T_RETURN:
-            if (!tree_has_value(statement)) return Flow::Failed;
-            result = tree_value(statement);
+            result = tree_has_value(statement) ? tree_value(statement) : nullptr;
             return Flow::Return;
+
+        case T_PCALL: return procedureCall(statement);
 
         case T_IF:
             for (unsigned index = 0; index < tree_conds(statement); ++index) {
@@ -920,69 +1036,168 @@ private:
         }
     }
 
-    /// `target := value`, of a scalar variable, a composite one, or an element or a slice of an
-    /// array one.
-    Flow assignment(tree_t target, tree_t value) {
-        const tree_kind_t targetKind = tree_kind(target);
-        tree_t name =
-            targetKind == T_ARRAY_REF || targetKind == T_ARRAY_SLICE ? tree_value(target) : target;
-        if (tree_kind(name) != T_REF || !tree_has_ref(name)
-            || tree_kind(tree_ref(name)) != T_VAR_DECL)
-            return Flow::Failed;
-        tree_t variable = tree_ref(name);
-        type_t type = tree_type(variable);
+    /// The part of a composite variable a target designates: how it is laid out, and the offset of
+    /// its bits in the whole.
+    struct Part {
+        tree_t variable = nullptr;
+        Layout layout;
+        std::uint64_t offset = 0;
+    };
 
-        if (!type_is_array(type) && !type_is_record(type)) {
-            const std::optional<std::int64_t> scalar = frame.integer(value);
-            if (!scalar) return Flow::Failed;
-            frame.bind(variable, *scalar);
-            return Flow::Continue;
+    /// What `target` designates: a composite variable, or a field, an element or a slice of one,
+    /// and so on inward. Nothing for one outside its array, or whose indices do not fold.
+    std::optional<Part> designated(tree_t target) const {
+        switch (tree_kind(target)) {
+        case T_REF: {
+            if (!tree_has_ref(target)) return std::nullopt;
+            tree_t variable = tree_ref(target);
+            if (tree_kind(variable) == T_ALIAS) {
+                std::optional<Part> part = designated(tree_value(variable));
+                const std::optional<Folder::Range> bounds = frame.boundsOf(target);
+                if (!part || !part->layout.isArray() || !part->layout.inner.empty() || !bounds
+                    || bounds->length() != part->layout.index.length())
+                    return std::nullopt;
+                part->layout.index = *bounds;
+                return part;
+            }
+            if (!own.contains(variable)) return std::nullopt;
+            const std::optional<Layout> layout = declaredLayout(variable, frame);
+            if (!layout || !layout->isComposite()) return std::nullopt;
+            return Part{.variable = variable, .layout = *layout, .offset = 0};
         }
-        const std::optional<Layout> layout = layoutOf(type, frame);
-        const eir::BitVector* current = frame.compositeOf(variable);
-        if (!layout || current == nullptr) return Flow::Failed;
 
-        if (target == name) {
-            std::optional<eir::BitVector> bits = constantBits(value, *layout, frame);
-            if (!bits) return Flow::Failed;
-            frame.bindComposite(variable, std::move(*bits));
-            return Flow::Continue;
+        case T_RECORD_REF: {
+            std::optional<Part> part = designated(tree_value(target));
+            if (!part || !part->layout.isRecord() || !tree_has_ref(target)) return std::nullopt;
+            const unsigned position = tree_pos(tree_ref(target));
+            if (position >= part->layout.fields.size()) return std::nullopt;
+            part->offset += part->layout.fieldOffsets[position];
+            Layout field = part->layout.fields[position];
+            part->layout = std::move(field);
+            return part;
+        }
+
+        // An element, at the offset its index has in the whole.
+        case T_ARRAY_REF: {
+            std::optional<Part> part = designated(tree_value(target));
+            if (!part) return std::nullopt;
+            for (unsigned index = 0; index < tree_params(target); ++index) {
+                if (!part->layout.isArray()) return std::nullopt;
+                const std::optional<std::int64_t> at =
+                    frame.integer(tree_value(tree_param(target, index)));
+                std::optional<Layout> element = elementLayout(part->layout, frame);
+                if (!at || !element || *at < part->layout.index.low()
+                    || *at > part->layout.index.high())
+                    return std::nullopt;
+                part->offset += static_cast<std::uint64_t>(part->layout.bitOffset(*at));
+                part->layout = std::move(*element);
+            }
+            return part;
         }
 
         // A slice, at the offset its right bound has in the whole, as wide as it is.
-        if (targetKind == T_ARRAY_SLICE) {
+        case T_ARRAY_SLICE: {
+            std::optional<Part> part = designated(tree_value(target));
             const std::optional<Folder::Range> slice = frame.range(tree_range(target, 0));
-            if (!layout->isArray() || !layout->inner.empty() || !slice || slice->length() == 0
-                || slice->ascending != layout->index.ascending || slice->low() < layout->index.low()
-                || slice->high() > layout->index.high())
-                return Flow::Failed;
-            Layout part = *layout;
-            part.index = *slice;
-            part.storage = eir::Type::bits(
-                static_cast<std::uint32_t>(slice->length()) * layout->elementBits, false, false);
-            const std::optional<eir::BitVector> bits = constantBits(value, part, frame);
-            if (!bits) return Flow::Failed;
-            eir::BitVector updated = *current;
-            eir::bitops::assignPartAt(updated.mutableRef(), bits->ref(),
-                                      static_cast<std::uint64_t>(layout->bitOffset(slice->right)));
-            frame.bindComposite(variable, std::move(updated));
-            return Flow::Continue;
+            if (!part || !part->layout.isArray() || !part->layout.inner.empty() || !slice
+                || slice->length() == 0 || slice->ascending != part->layout.index.ascending
+                || slice->low() < part->layout.index.low()
+                || slice->high() > part->layout.index.high())
+                return std::nullopt;
+            part->offset += static_cast<std::uint64_t>(part->layout.bitOffset(slice->right));
+            part->layout.index = *slice;
+            part->layout.storage = eir::Type::bits(static_cast<std::uint32_t>(slice->length())
+                                                       * part->layout.elementBits,
+                                                   false, false);
+            return part;
         }
 
-        // One element, at the offset its index has in the whole.
-        if (!layout->isArray() || !layout->inner.empty() || tree_params(target) != 1)
-            return Flow::Failed;
-        const std::optional<std::int64_t> index = frame.integer(tree_value(tree_param(target, 0)));
-        const std::optional<Layout> element = elementLayout(*layout, frame);
-        if (!index || !element || *index < layout->index.low() || *index > layout->index.high())
-            return Flow::Failed;
-        const std::optional<eir::BitVector> bits = constantBits(value, *element, frame);
-        if (!bits) return Flow::Failed;
+        default: return std::nullopt;
+        }
+    }
+
+    /// The scalar variable `target` names whole, or null when it is anything else.
+    [[nodiscard]] static tree_t scalarVariable(tree_t target) {
+        if (tree_kind(target) != T_REF || !tree_has_ref(target)) return nullptr;
+        tree_t declaration = tree_ref(target);
+        if (tree_kind(declaration) == T_ALIAS) return scalarVariable(tree_value(declaration));
+        return type_is_scalar(tree_type(declaration)) ? declaration : nullptr;
+    }
+
+    /// `target := value`, of a scalar variable, a composite one or a part of one.
+    Flow assignment(tree_t target, tree_t value) {
+        if (tree_t variable = scalarVariable(target)) {
+            const std::optional<std::int64_t> scalar = frame.integer(value);
+            if (!scalar || !own.contains(variable)) return Flow::Failed;
+            frame.bind(variable, *scalar);
+            return Flow::Continue;
+        }
+        // Assigning a null slice does nothing.
+        if (tree_kind(target) == T_ARRAY_SLICE) {
+            const std::optional<Folder::Range> slice = frame.range(tree_range(target, 0));
+            const std::optional<Folder::Range> given = frame.boundsOf(value);
+            if (slice && slice->length() == 0 && given && given->length() == 0)
+                return Flow::Continue;
+        }
+        const std::optional<Part> part = designated(target);
+        if (!part) return Flow::Failed;
+        const std::optional<eir::BitVector> bits = constantBits(value, part->layout, frame);
+        return bits && store(*part, *bits) ? Flow::Continue : Flow::Failed;
+    }
+
+    /// Gives `part` of a composite variable the value `bits`.
+    bool store(const Part& part, const eir::BitVector& bits) {
+        const eir::BitVector* current = frame.compositeOf(part.variable);
+        if (current == nullptr || bits.width() != part.layout.storage.bitWidth()) return false;
         eir::BitVector updated = *current;
-        eir::bitops::assignPartAt(updated.mutableRef(), bits->ref(),
-                                  static_cast<std::uint64_t>(layout->bitOffset(*index)));
-        frame.bindComposite(variable, std::move(updated));
+        eir::bitops::assignPartAt(updated.mutableRef(), bits.ref(), part.offset);
+        frame.bindComposite(part.variable, std::move(updated));
+        return true;
+    }
+
+    /// Runs the body of the procedure `statement` calls, over a copy of its parameters, and then
+    /// gives the actuals of those it may change what it left in them (IEEE 1076 section 4.2.2.2).
+    Flow procedureCall(tree_t statement) {
+        if (!tree_has_ref(statement)) return Flow::Failed;
+        tree_t declaration = tree_ref(statement);
+        if (!hasVhdlBody(static_cast<subprogram_kind_t>(tree_subkind(declaration)))
+            || depth >= MaxDepth)
+            return Flow::Failed;
+        tree_t body = subprogramBody(declaration);
+        if (body == nullptr || tree_ports(body) != tree_ports(declaration)) return Flow::Failed;
+        Folder bound = frame;
+        if (!frame.bindParameters(statement, declaration, body, bound)) return Flow::Failed;
+
+        const Nested nested;
+        ConstantRun run(statement, std::move(bound));
+        run.steps = steps;
+        for (unsigned index = 0; index < tree_ports(body); ++index)
+            run.own.insert(tree_port(body, index));
+        if (!run.declare(body) || run.statements(body) == Flow::Failed) return Flow::Failed;
+        steps = run.steps;
+
+        for (unsigned index = 0; index < tree_ports(body); ++index) {
+            tree_t parameter = tree_port(body, index);
+            if (tree_subkind(parameter) == PORT_IN) continue;
+            tree_t actual = Folder::actualOf(statement, declaration, index);
+            if (actual != nullptr && !copyBack(run.frame, parameter, actual)) return Flow::Failed;
+        }
         return Flow::Continue;
+    }
+
+    /// Gives `actual` the value `parameter` has in `left`, what a procedure left its bindings as.
+    bool copyBack(const Folder& left, tree_t parameter, tree_t actual) {
+        const std::optional<std::int64_t> scalar = left.boundValue(parameter);
+        if (tree_t variable = scalarVariable(actual)) {
+            if (!scalar || !own.contains(variable)) return false;
+            frame.bind(variable, *scalar);
+            return true;
+        }
+        const std::optional<Part> part = designated(actual);
+        if (!part) return false;
+        if (scalar) return store(*part, encode(*scalar, part->layout.storage));
+        const eir::BitVector* bits = left.compositeOf(parameter);
+        return bits != nullptr && store(*part, *bits);
     }
 
     Flow caseStatement(tree_t statement) {
@@ -1020,23 +1235,15 @@ private:
     }
 
     Folder frame;
+
+    /// The variables the run may change: those the body declares, and a procedure's parameters.
+    /// Changing any other would have an effect that outlives the call, which folding it would lose.
+    std::set<tree_t> own;
+
     tree_t running;
     tree_t result = nullptr;
     ident_t label = nullptr;
     std::uint64_t steps = 0;
-};
-
-/// Keeps count of how deep constant calls are nested while one runs.
-class Nested {
-public:
-    Nested() noexcept { ++depth; }
-
-    Nested(const Nested&) = delete;
-    Nested& operator=(const Nested&) = delete;
-    Nested(Nested&&) = delete;
-    Nested& operator=(Nested&&) = delete;
-
-    ~Nested() { --depth; }
 };
 
 } // namespace
@@ -1052,6 +1259,75 @@ std::optional<std::int64_t> Folder::constantCall(tree_t expression, tree_t decla
     return value;
 }
 
+tree_t Folder::actualOf(tree_t call, tree_t declaration, unsigned index) {
+    for (unsigned param = 0; param < tree_params(call); ++param) {
+        tree_t association = tree_param(call, param);
+        bool associated = false;
+        if (tree_subkind(association) == P_POS) {
+            associated = tree_pos(association) == index;
+        } else {
+            tree_t name = tree_name(association);
+            associated = tree_kind(name) == T_REF && tree_has_ref(name)
+                         && tree_ref(name) == tree_port(declaration, index);
+        }
+        if (associated && tree_kind(tree_value(association)) != T_OPEN)
+            return tree_value(association);
+    }
+    return nullptr;
+}
+
+bool Folder::bindParameters(tree_t call, tree_t declaration, tree_t body, Folder& frame) const {
+    // The declaration's parameters are what a named association names, and the body's are in the
+    // same order.
+    for (unsigned index = 0; index < tree_ports(declaration); ++index) {
+        tree_t formal = tree_port(declaration, index);
+        tree_t actual = actualOf(call, declaration, index);
+        if (actual == nullptr && tree_has_value(formal)) actual = tree_value(formal);
+        if (actual == nullptr) return false;
+
+        tree_t parameter = tree_port(body, index);
+        type_t type = tree_type(parameter);
+        const bool in = tree_subkind(parameter) != PORT_OUT;
+        const bool held =
+            tree_class(parameter) == C_CONSTANT || tree_class(parameter) == C_VARIABLE;
+        if (held && type_is_scalar(type)) {
+            const std::optional<std::int64_t> value = in ? integer(actual) : left(type);
+            if (!value) return false;
+            frame.bind(parameter, *value);
+        } else if (held && type_is_array(type)) {
+            // A parameter of a constrained type has its type's bounds, whatever its actual's are.
+            const std::optional<Range> given = constantBounds(actual, type, *this);
+            const std::optional<Range> own = frame.rangeOf(type);
+            const std::optional<Range> bounds = own ? own : given;
+            if (!bounds || (given && given->length() != bounds->length())) return false;
+            frame.bindBounds(parameter, *bounds);
+            const Ranges elements = elementBoundsOf(actual);
+            if (!elements.empty()) frame.bindElementBounds(parameter, elements);
+            const std::optional<Layout> layout =
+                bounds->length() == 0 ? std::nullopt
+                                      : arrayLayout(*bounds, type_elem(type), *this, {}, elements);
+            if (!layout) continue;
+            std::optional<eir::BitVector> bits =
+                in ? constantBits(actual, *layout, *this) : defaultBits(type, *layout, *this);
+            if (!bits) return false;
+            frame.bindComposite(parameter, std::move(*bits));
+        } else if (held && type_is_record(type)) {
+            const std::optional<Layout> layout = layoutOf(type, frame);
+            if (!layout) return false;
+            std::optional<eir::BitVector> bits =
+                in ? constantBits(actual, *layout, *this) : defaultBits(type, *layout, *this);
+            if (!bits) return false;
+            frame.bindComposite(parameter, std::move(*bits));
+        } else {
+            // Of a procedure's, its call is what the run stops at.
+            if (tree_kind(call) == T_FCALL)
+                FoldTrace::record(call, nullptr, FoldStop::Reason::ParameterType);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool Folder::returned(tree_t call,
                       const std::function<bool(tree_t value, const Folder& frame)>& use) const {
     if (tree_kind(call) != T_FCALL || !tree_has_ref(call)) return false;
@@ -1064,10 +1340,6 @@ bool Folder::returned(tree_t call,
         FoldTrace::record(call, nullptr, reason);
         return false;
     };
-    // At elaboration an impure function folds too when what it runs is static: one that would read
-    // a file only when given a name, and is given none. Opening the file does not fold.
-    if ((tree_flags(declaration) & TREE_F_IMPURE) != 0 && !impureAllowed)
-        return stops(FoldStop::Reason::Impure);
     if (depth >= MaxDepth) return stops(FoldStop::Reason::TooDeep);
     tree_t body = subprogramBody(declaration);
     if (body == nullptr || tree_ports(body) != tree_ports(declaration))
@@ -1075,46 +1347,9 @@ bool Folder::returned(tree_t call,
     const bool outermost = depth == 0;
 
     // The body sees what the caller sees, an architecture's generics among it, and its own
-    // parameters, each its actual's value or its default. The declaration's parameters are what
-    // a named association names, and the body's are in the same order.
+    // parameters.
     Folder frame = *this;
-    for (unsigned index = 0; index < tree_ports(declaration); ++index) {
-        tree_t formal = tree_port(declaration, index);
-        tree_t actual = tree_has_value(formal) ? tree_value(formal) : nullptr;
-        for (unsigned param = 0; param < tree_params(call); ++param) {
-            tree_t association = tree_param(call, param);
-            const bool positional =
-                tree_subkind(association) == P_POS && tree_pos(association) == index;
-            const bool named = tree_subkind(association) == P_NAMED
-                               && tree_kind(tree_name(association)) == T_REF
-                               && tree_has_ref(tree_name(association))
-                               && tree_ref(tree_name(association)) == formal;
-            if ((positional || named) && tree_kind(tree_value(association)) != T_OPEN)
-                actual = tree_value(association);
-        }
-        if (actual == nullptr) return false;
-
-        tree_t parameter = tree_port(body, index);
-        type_t type = tree_type(parameter);
-        if (type_is_scalar(type)) {
-            const std::optional<std::int64_t> value = integer(actual);
-            if (!value) return false;
-            frame.bind(parameter, *value);
-        } else if (type_is_array(type)) {
-            const std::optional<Range> bounds = boundsOf(actual);
-            if (!bounds) return false;
-            frame.bindBounds(parameter, *bounds);
-            const std::optional<Layout> layout =
-                bounds->length() == 0 ? std::nullopt : arrayLayout(*bounds, type_elem(type), *this);
-            if (layout) {
-                std::optional<eir::BitVector> bits = constantBits(actual, *layout, *this);
-                if (!bits) return false;
-                frame.bindComposite(parameter, std::move(*bits));
-            }
-        } else {
-            return stops(FoldStop::Reason::ParameterType);
-        }
-    }
+    if (!bindParameters(call, declaration, body, frame)) return false;
 
     const Nested nested;
     ConstantRun run(call, std::move(frame));
@@ -1147,10 +1382,26 @@ std::optional<std::int64_t> Folder::applyToArray(tree_t declaration, const eir::
     return run.bindings().integer(run.value());
 }
 
+namespace {
+
+/// The value `bits`, at most 64 of them, hold as a scalar of `type`, as `encode` made them.
+std::int64_t decoded(const eir::BitVector& bits, type_t type) {
+    const std::uint64_t raw = bits.ref().toUInt64();
+    if (!isSignedScalar(type) || bits.width() == 64) return static_cast<std::int64_t>(raw);
+    const std::uint64_t sign = std::uint64_t{1} << (bits.width() - 1);
+    return static_cast<std::int64_t>((raw ^ sign) - sign);
+}
+
+} // namespace
+
 std::optional<std::int64_t> Folder::element(tree_t expression) const {
     tree_t prefix = tree_value(expression);
-    if (tree_kind(prefix) != T_REF || !tree_has_ref(prefix) || tree_params(expression) != 1)
-        return std::nullopt;
+    // An element of anything else that is static: `a(i)(j)`, `m(i, j)`, `r.f(i)` or `f(x)(i)`.
+    if (tree_kind(prefix) != T_REF || !tree_has_ref(prefix) || tree_params(expression) != 1) {
+        const std::optional<StaticValue> value = staticValue(expression, *this);
+        if (!value || value->layout.isComposite()) return std::nullopt;
+        return decoded(value->bits, tree_type(expression));
+    }
     // An array bound here, or a constant's value, the array of a generate statement's conditions
     // say.
     tree_t declaration = tree_ref(prefix);
@@ -1160,7 +1411,8 @@ std::optional<std::int64_t> Folder::element(tree_t expression) const {
     tree_t constant = constantValue(declaration);
     if (bits == nullptr && folded && folded->length() > 0 && constant != nullptr) {
         type_t type = tree_type(declaration);
-        if (const std::optional<Layout> layout = arrayLayout(*folded, type_elem(type), *this))
+        if (const std::optional<Layout> layout =
+                arrayLayout(*folded, type_elem(type), *this, {}, elementBoundsOf(prefix)))
             value = constantBits(constant, *layout, *this);
         if (value) bits = &*value;
     }
@@ -1180,11 +1432,7 @@ std::optional<std::int64_t> Folder::element(tree_t expression) const {
     eir::BitVector one(static_cast<std::uint32_t>(elementBits));
     eir::bitops::partSelectAt(one.mutableRef(), bits->ref(),
                               static_cast<std::uint32_t>(fromRight * elementBits));
-    const std::uint64_t raw = one.ref().toUInt64();
-    if (!isSignedScalar(tree_type(expression)) || elementBits == 64)
-        return static_cast<std::int64_t>(raw);
-    const std::uint64_t sign = std::uint64_t{1} << (elementBits - 1);
-    return static_cast<std::int64_t>((raw ^ sign) - sign);
+    return decoded(one, tree_type(expression));
 }
 
 // --- why a constant call did not fold ------------------------------------------

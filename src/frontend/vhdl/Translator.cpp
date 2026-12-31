@@ -476,7 +476,7 @@ std::optional<Storage> storageOf(tree_t declaration, const Folder& folding, Defi
     if (null) {
         initial = eir::BitVector::filled(layout->storage.bitWidth(), eir::Logic::Zero);
     } else if (tree_has_value(declaration)) {
-        initial = constantBits(tree_value(declaration), *layout, folding.elaborating());
+        initial = constantBits(tree_value(declaration), *layout, folding);
         if (!initial) {
             scope.unsupported(tree_value(declaration), "an initial value that is not static");
             return std::nullopt;
@@ -827,10 +827,13 @@ public:
         // What SystemVerilog asks of the design: an entity it instantiates for its values, and the
         // interface of each it may.
         for (const eir::UnitRequest& asked : request.requests) answered.push_back(answer(asked));
+        warnOfOverflows();
         for (const std::string& name : request.described) {
             if (std::optional<eir::UnitInterface> unit = describe(name))
                 described.push_back(std::move(*unit));
         }
+        // A described entity's defaults are folded whether or not anything takes them.
+        static_cast<void>(takeOverflows());
 
         // Breadth first, so that a deep hierarchy does not recurse as deep, and in the order
         // instances are met, so that names and diagnostics come out the same on every run.
@@ -839,8 +842,19 @@ public:
             pending.pop_front();
             ArchitectureTranslator translator(*this, next);
             modules.push_back(translator.translate());
+            warnOfOverflows();
         }
         return takePackages();
+    }
+
+    /// Warns of the integer arithmetic folded so far that overflowed, each once.
+    void warnOfOverflows() {
+        for (tree_t expression : takeOverflows()) {
+            if (overflows.insert(expression).second)
+                engine.report(DiagCode::VhdlWarning, locate(expression),
+                              "this integer arithmetic overflows, which the standard makes an "
+                              "error, and its result wraps around");
+        }
     }
 
     /// Each requested resolution function, specialised to its driver count: an array parameter
@@ -1007,8 +1021,11 @@ public:
         for (unsigned index = 0; index < tree_ports(body); ++index) {
             key.bounds.push_back(
                 asKey(index < shape.bounds.size() ? shape.bounds[index] : std::nullopt));
-            key.elementBounds.push_back(asKey(
-                index < shape.elementBounds.size() ? shape.elementBounds[index] : std::nullopt));
+            key.elementBounds.emplace_back();
+            if (index < shape.elementBounds.size()) {
+                for (const Folder::Range& range : shape.elementBounds[index])
+                    key.elementBounds.back().emplace_back(range.left, range.right, range.ascending);
+            }
             key.runTimeStrings.push_back(
                 index < shape.runTimeStrings.size() ? shape.runTimeStrings[index] : std::nullopt);
             const std::optional<std::int64_t> value =
@@ -1054,12 +1071,10 @@ public:
                 const Folder::Range bounds{.left = left, .right = right, .ascending = ascending};
                 bindings.folder.bindBounds(parameter, bounds);
                 // Each element's bounds too, where the element type leaves them to the actual.
-                std::optional<Folder::Range> elements;
-                if (const auto& element = key.elementBounds[index]) {
-                    const auto& [low, high, up] = *element;
-                    elements = Folder::Range{.left = low, .right = high, .ascending = up};
-                    bindings.folder.bindElementBounds(parameter, *elements);
-                }
+                Folder::Ranges elements;
+                for (const auto& [low, high, up] : key.elementBounds[index])
+                    elements.push_back({.left = low, .right = high, .ascending = up});
+                if (!elements.empty()) bindings.folder.bindElementBounds(parameter, elements);
                 layout = arrayLayout(bounds, type_elem(type), bindings.folder, {}, elements);
             }
             if (!layout) {
@@ -1358,8 +1373,10 @@ public:
                 if (const std::optional<Folder::Range> bounds =
                         constantBounds(actual, type, scope)) {
                     bound.bindBounds(generic, *bounds);
+                    const Folder::Ranges elements = scope.elementBoundsOf(actual);
+                    if (!elements.empty()) bound.bindElementBounds(generic, elements);
                     if (bounds->length() == 0) return true;
-                    layout = arrayLayout(*bounds, type_elem(type), bound);
+                    layout = arrayLayout(*bounds, type_elem(type), bound, {}, elements);
                 }
             }
             if (layout) {
@@ -1449,9 +1466,6 @@ public:
                                called);
         case FoldStop::Reason::TooLong:
             return std::format("computing '{}' ran a million statements without returning", called);
-        case FoldStop::Reason::Impure:
-            return std::format("'{}' is impure, so it is not computed before the simulation",
-                               called);
         case FoldStop::Reason::TooDeep:
             return std::format("computing '{}' nests calls more than 64 deep", called);
         case FoldStop::Reason::NoBody:
@@ -2099,7 +2113,7 @@ private:
         /// iteration of a generate loop declares it again, over its own signals and parameter.
         std::string region;
         std::vector<std::optional<std::tuple<std::int64_t, std::int64_t, bool>>> bounds;
-        std::vector<std::optional<std::tuple<std::int64_t, std::int64_t, bool>>> elementBounds;
+        std::vector<std::vector<std::tuple<std::int64_t, std::int64_t, bool>>> elementBounds;
         std::vector<std::optional<std::int64_t>> values;
         std::vector<std::optional<bool>> runTimeStrings;
 
@@ -2125,10 +2139,8 @@ private:
             if (const auto& bounds = key.bounds[index]) {
                 const auto& [left, right, ascending] = *bounds;
                 name += std::format("{}{}{}", left, ascending ? "to" : "downto", right);
-                if (const auto& element = key.elementBounds[index]) {
-                    const auto& [low, high, up] = *element;
+                for (const auto& [low, high, up] : key.elementBounds[index])
                     name += std::format("({}{}{})", low, up ? "to" : "downto", high);
-                }
             } else if (const std::optional<bool>& runTime = key.runTimeStrings[index]) {
                 name += *runTime ? "*to*" : "*downto*";
             } else if (const std::optional<std::int64_t>& value = key.values[index]) {
@@ -2165,6 +2177,8 @@ private:
     std::vector<eir::ModuleDefinition> modules;
     std::vector<eir::UnitRequest> moduleRequests;
     std::vector<std::string> answered;
+    /// The overflowing arithmetic warned of already.
+    std::set<tree_t> overflows;
     std::vector<eir::UnitInterface> described;
     std::map<std::pair<tree_t, std::vector<std::string>>, std::string> names;
     std::map<std::string, tree_t> baseOwners;
@@ -2283,7 +2297,8 @@ void ArchitectureTranslator::addConstant(tree_t declaration) {
     if (!layout && type_is_array(type) && dimension_of(type) == 1) {
         if (const std::optional<Folder::Range> bounds = constantBounds(value, type, folding);
             bounds && bounds->length() > 0)
-            layout = arrayLayout(*bounds, type_elem(type), folding);
+            layout =
+                arrayLayout(*bounds, type_elem(type), folding, {}, folding.elementBoundsOf(value));
     }
     if (!layout) return;
     std::optional<eir::BitVector> bits = constantBits(value, *layout, folding);
@@ -2326,11 +2341,7 @@ eir::ModuleDefinition ArchitectureTranslator::translate() {
         }
         if (!value) continue;
         // A generic of an unconstrained array type, `string`, has its value's bounds.
-        std::optional<Layout> layout = layoutOf(tree_type(generic), folding);
-        if (!layout && type_is_array(tree_type(generic))) {
-            if (const std::optional<Folder::Range> bounds = folding.boundOf(generic))
-                layout = arrayLayout(*bounds, type_elem(tree_type(generic)), folding);
-        }
+        const std::optional<Layout> layout = declaredLayout(generic, folding);
         result.parameters.push_back(eir::Parameter{
             .name = simpleName(tree_ident(generic)),
             .value = std::move(*value),

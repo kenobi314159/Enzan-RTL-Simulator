@@ -794,7 +794,12 @@ What a VHDL design becomes in EIR, in outline:
   and of what the unit declares; a SystemVerilog module above a VHDL instance is named by its
   instance alone, having no architecture.
 - **Constant functions run in the adapter.** A call that does not fold where a static value is
-  needed is refused, naming the call and the statement its run stopped at.
+  needed is refused, naming the call and the statement its run stopped at. An impure function folds
+  as a pure one does, and so does a procedure a function calls: a run stops at anything that reads
+  the simulation or changes more than its own variables, so what folds used neither.
+- **Static integer arithmetic that overflows wraps, with a warning.** The standard makes it an
+  error, as GHDL and Vivado do; ModelSim wraps, and so does Enzan's own arithmetic in the run, which
+  is not checked.
 - **An index outside its array is an error where it runs**, not where it is translated, even when
   both are static: a generic may make a vector shorter than code it guards indexes.
 - **The IEEE packages are translated from their own bodies.** `report` and a failed `assert` report

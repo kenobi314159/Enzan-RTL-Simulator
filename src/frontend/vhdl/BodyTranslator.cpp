@@ -473,14 +473,17 @@ BodyTranslator::Value BodyTranslator::zeros(const Layout& layout, type_t vhdlTyp
         layout, vhdlType);
 }
 
-std::optional<Folder::Range> BodyTranslator::elementBoundsOf(type_t formalType,
-                                                             const Layout& actual) const {
+Folder::Ranges BodyTranslator::elementBoundsOf(type_t formalType, const Layout& actual) const {
     type_t element = type_elem(formalType);
-    if (!type_is_array(element) || layoutFor(element) || !actual.isArray() || !actual.inner.empty())
-        return std::nullopt;
-    const std::optional<Layout> each = elementLayout(actual, folder());
-    if (!each || !each->isArray()) return std::nullopt;
-    return each->index;
+    if (!type_is_array(element) || layoutFor(element)) return {};
+    Folder::Ranges bounds;
+    std::optional<Layout> each = actual;
+    while (each->isArray() && each->inner.empty()) {
+        each = elementLayout(*each, folder());
+        if (!each || !each->isArray()) break;
+        bounds.push_back(each->index);
+    }
+    return bounds;
 }
 
 std::optional<Layout> BodyTranslator::layoutFor(type_t type) const {
@@ -2458,7 +2461,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::callSubprogram(tree_t call,
                                    : std::nullopt);
         shape.elementBounds.push_back(type_is_array(formalType) && !constrained
                                           ? elementBoundsOf(formalType, value->layout)
-                                          : std::nullopt);
+                                          : Folder::Ranges{});
         shape.values.push_back(type_is_array(formalType) ? std::nullopt
                                                          : folder().integer((*actuals)[index]));
         values.push_back(*value);
@@ -2610,9 +2613,9 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
                 return std::nullopt;
             }
             bindings.bindBounds(formal, initial->layout.index);
-            if (const std::optional<Folder::Range> elements =
-                    elementBoundsOf(formalType, initial->layout))
-                bindings.bindElementBounds(formal, *elements);
+            if (const Folder::Ranges elements = elementBoundsOf(formalType, initial->layout);
+                !elements.empty())
+                bindings.bindElementBounds(formal, elements);
         }
         // Only an `in` parameter keeps its actual's value: the subprogram may assign another.
         if (!type_is_array(formalType) && mode == eir::ParameterMode::In) {
@@ -4596,9 +4599,7 @@ std::optional<Layout> BodyTranslator::nullAggregate(tree_t aggregate) {
     if (!range || range->length() != 0 || !type_is_array(type) || dimension_of(type) != 1)
         return std::nullopt;
     type_t elementType = type_elem(type);
-    std::optional<Folder::Range> elementIndex;
-    if (type_is_array(elementType) && !layoutFor(elementType))
-        elementIndex = constantBounds(tree_value(association), elementType, folder());
+    Folder::Ranges elementIndex = folder().elementBoundsOf(aggregate);
     return nullLayout(*range, elementType, folder(), elementIndex);
 }
 
