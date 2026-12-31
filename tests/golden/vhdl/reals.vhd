@@ -51,6 +51,12 @@ begin
     assert i = -4 report "integer(-3.5) is " & integer'image(i) severity failure;
     r := 2.0 ** 10;
     assert r = 1024.0 report "power" severity failure;
+    -- Powers of what only the run knows.
+    i := 3;
+    assert 2 ** i = 8 and i ** 2 = 9 and (-i) ** i = -27 and i ** 0 = 1 report "integer powers"
+      severity failure;
+    assert scale ** 2 = 6.25 and scale ** (i - 1) = 6.25 and 2.0 ** (-i) = 0.125 report "real powers"
+      severity failure;
     assert abs (-1.5) = 1.5 and floor(2.7) = 2.0 and ceil(2.2) = 3.0 report "math_real"
       severity failure;
     -- A time scaled by a real is the time nearest, folded (IEEE 1076 section 9.2.7) or not.

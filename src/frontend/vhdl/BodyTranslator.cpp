@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -3458,6 +3459,42 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
             result = converted(Value{.reg = scaled, .type = eir::Type::real(), .vhdlType = nullptr},
                                *resultStorage);
             result->vhdlType = resultType;
+        }
+        break;
+
+    // An integer or a real to an integer power, which an integer may not be when it is negative
+    // (IEEE 1076 section 9.2.8).
+    case S_EXP:
+        if (binary && resultStorage) {
+            const Value raised{
+                .reg = newRegister(*resultStorage), .type = *resultStorage, .vhdlType = resultType};
+            if (resultStorage->isReal()) {
+                const Value exponent{.reg = newRegister(*resultStorage),
+                                     .type = *resultStorage,
+                                     .vhdlType = nullptr};
+                eir::Instruction convert =
+                    eir::Instruction::make(eir::Opcode::Convert, eir::Operand::reg(exponent.reg),
+                                           eir::Operand::reg(operands[1].reg));
+                convert.isSigned = operands[1].type.isSigned();
+                emit(convert);
+                emit(eir::Instruction::make(eir::Opcode::RealPower, eir::Operand::reg(raised.reg),
+                                            eir::Operand::reg(operands[0].reg),
+                                            eir::Operand::reg(exponent.reg)));
+            } else {
+                checkWithin(operands[1],
+                            Folder::Range{.left = 0,
+                                          .right = std::numeric_limits<std::int32_t>::max(),
+                                          .ascending = true},
+                            tree_value(tree_param(expression, 1)),
+                            "an integer to the negative power %0d");
+                eir::Instruction power = eir::Instruction::make(
+                    eir::Opcode::Power, eir::Operand::reg(raised.reg),
+                    eir::Operand::reg(resize(operands[0], resultStorage->bitWidth()).reg),
+                    eir::Operand::reg(operands[1].reg), eir::Operand::immediate(1U));
+                power.isSigned = true;
+                emit(power);
+            }
+            result = raised;
         }
         break;
 

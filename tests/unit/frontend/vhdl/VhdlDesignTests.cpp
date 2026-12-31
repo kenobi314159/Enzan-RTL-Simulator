@@ -4770,10 +4770,11 @@ end entity;
 
 architecture test of tb is
   function squared (n : integer) return integer is
-    variable result : integer;
+    type pointer is access integer;
+    variable result : pointer;
   begin
-    result := n ** 2;
-    return result;
+    result := new integer'(n * n);
+    return result.all;
   end function;
   signal a, b, x, y : integer := 3;
 begin
