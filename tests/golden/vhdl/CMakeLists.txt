@@ -143,6 +143,10 @@ enzan_add_vhdl_golden_test(textio)
 # What write and 'image make of values of each type.
 enzan_add_vhdl_golden_test(images)
 
+# Slices bounded by calls, rotations by a count the run gives, recursive functions, and a line's
+# characters as a string.
+enzan_add_vhdl_golden_test(computed_lengths)
+
 # Strings whose lengths only the run knows, held in the kernel's scratch, as a file is parsed.
 enzan_add_vhdl_golden_test(strings)
 

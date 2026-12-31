@@ -343,7 +343,8 @@ bool BodyTranslator::isComposedString(tree_t expression) const {
     const auto composes = [&](const auto& self, tree_t piece) -> bool {
         while (tree_kind(piece) == T_QUALIFIED || tree_kind(piece) == T_TYPE_CONV)
             piece = tree_value(piece);
-        if (runTimeString(piece) != nullptr || isRunTimeSlice(piece)) return true;
+        if (runTimeString(piece) != nullptr || isRunTimeSlice(piece) || isDereferencedLine(piece))
+            return true;
         if (const std::vector<tree_t> operands = concatenated(piece); !operands.empty())
             return std::ranges::any_of(operands,
                                        [&](tree_t operand) { return self(self, operand); });
@@ -379,7 +380,10 @@ std::optional<BodyTranslator::Value> BodyTranslator::composedToScratch(tree_t ex
 
 std::optional<BodyTranslator::Value> BodyTranslator::sliceToScratch(tree_t expression) {
     tree_t range = tree_range(expression, 0);
-    const std::optional<Value> array = this->expression(tree_value(expression));
+    tree_t prefix = tree_value(expression);
+    if (runTimeString(prefix) != nullptr || isComposedString(prefix))
+        return cutToScratch(expression);
+    const std::optional<Value> array = this->expression(prefix);
     if (!array) return std::nullopt;
     const Layout& layout = array->layout;
     if (!layout.isArray() || !layout.inner.empty() || layout.elementBits != 8) {
@@ -413,6 +417,30 @@ std::optional<BodyTranslator::Value> BodyTranslator::sliceToScratch(tree_t expre
                  .type = Handle,
                  .vhdlType = type,
                  .layout = runTimeStringLayout(type, layout.index.ascending)};
+}
+
+std::optional<BodyTranslator::Value> BodyTranslator::cutToScratch(tree_t expression) {
+    tree_t range = tree_range(expression, 0);
+    const std::optional<Value> string = inScratch(tree_value(expression));
+    if (!string) return std::nullopt;
+    const bool ascending = string->layout.index.ascending;
+    if (tree_subkind(range) != (ascending ? RANGE_TO : RANGE_DOWNTO)) {
+        fail(range, "a slice whose bounds are not static and run the other way than its array's");
+        return std::nullopt;
+    }
+    const std::optional<Value> left = this->expression(tree_left(range));
+    const std::optional<Value> right = this->expression(tree_right(range));
+    if (!left || !right) return std::nullopt;
+    eir::SysTaskCall call;
+    call.kind = eir::SysTaskKind::StringCut;
+    call.location = owner.locate(expression);
+    call.arguments = {argumentOf(string->reg, Handle), argumentOf(resize(*left, 64).reg, Index),
+                      argumentOf(resize(*right, 64).reg, Index)};
+    type_t type = tree_type(expression);
+    return Value{.reg = systemFunction(std::move(call), Handle).reg,
+                 .type = Handle,
+                 .vhdlType = type,
+                 .layout = runTimeStringLayout(type, ascending)};
 }
 
 bool BodyTranslator::sliceFromScratch(tree_t expression, const Value& string) {

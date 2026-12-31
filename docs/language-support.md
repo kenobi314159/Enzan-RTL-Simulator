@@ -69,9 +69,10 @@ Enzan reads VHDL of IEEE 1076-1993, 2000, 2002, 2008 and 2019, as `--std` says, 
   resolved signals with any resolution function, signals of packages among them.
 - Enumerations, integers, physical types, reals, a physical value scaled by a real, arrays of any
   number of dimensions and records.
-- Functions and procedures, of architectures and packages; `std_logic_1164`, `numeric_std`,
+- Functions and procedures, of architectures and packages, recursive ones among them; `std_logic_1164`, `numeric_std`,
   `numeric_bit`, `math_real` and `std.env`.
-- `std.textio` and files of text and of other types, opened with or without a status.
+- `std.textio`, with a line's characters as a string, `l.all`, and files of text and of other
+  types, opened with or without a status.
 - `'image`, `'path_name` and `'instance_name` in a report, an assertion's message or a `write`;
   `'image` in a subprogram's string argument and a comparison as well.
 - VHPI, as cocotb uses it.

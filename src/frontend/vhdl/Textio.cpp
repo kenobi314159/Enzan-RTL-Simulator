@@ -84,12 +84,19 @@ BodyTranslator::Value BodyTranslator::openFile(const Value& name, std::int64_t m
     const Value modeText =
         constant(static_cast<unsigned char>(letter), eir::Type::bits(8, false, false), nullptr);
     call.arguments = {
-        eir::SysTaskArgument{.value = eir::Operand::reg(name.reg), .type = name.type},
+        eir::SysTaskArgument{.value = eir::Operand::reg(name.reg),
+                             .type = name.layout.runTimeString ? eir::Type::string() : name.type},
         eir::SysTaskArgument{.value = eir::Operand::reg(modeText.reg), .type = modeText.type}};
     if (held)
         call.arguments.push_back(
             eir::SysTaskArgument{.value = eir::Operand::reg(held->reg), .type = held->type});
     return systemFunction(std::move(call), eir::Type::bits(held ? 34 : 32, false, false));
+}
+
+std::optional<BodyTranslator::Value> BodyTranslator::fileName(tree_t name,
+                                                              std::optional<Value>& mark) {
+    if (passesInScratch(name, tree_type(name))) return scratchActual(name, mark);
+    return expression(name);
 }
 
 bool BodyTranslator::declareFile(tree_t declaration) {
@@ -105,9 +112,11 @@ bool BodyTranslator::declareFile(tree_t declaration) {
     std::optional<std::int64_t> mode = std::int64_t{0};
     if (tree_t given = tree_file_mode(declaration); given != nullptr)
         mode = folder().integer(given);
-    const std::optional<Value> name = expression(tree_value(declaration));
+    std::optional<Value> mark;
+    const std::optional<Value> name = fileName(tree_value(declaration), mark);
     if (!mode || !name) return fail(declaration, "a file opened with a mode that is not static");
     const Value opened = openFile(*name, *mode, declaration);
+    if (mark) releaseScratch(*mark);
     emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(file.reg),
                                 eir::Operand::reg(opened.reg)));
     return true;
@@ -378,10 +387,13 @@ std::optional<bool> BodyTranslator::nativeProcedure(tree_t call, tree_t declarat
     case S_FILE_OPEN1: {
         const std::optional<std::int64_t> mode =
             actuals->size() > 2 ? folder().integer((*actuals)[2]) : std::optional(std::int64_t{0});
-        const std::optional<Value> name = value(1);
+        std::optional<Value> mark;
+        const std::optional<Value> name = fileName((*actuals)[1], mark);
         if (!name) return false;
         if (!mode) return fail(call, "a file opened with a mode that is not static");
-        return assignWhole((*actuals)[0], openFile(*name, *mode, call));
+        const Value opened = openFile(*name, *mode, call);
+        if (mark) releaseScratch(*mark);
+        return assignWhole((*actuals)[0], opened);
     }
     // `file_open(status, f, name, mode)`: the file is what it was unless the status is open_ok.
     case S_FILE_OPEN2: {
@@ -389,10 +401,12 @@ std::optional<bool> BodyTranslator::nativeProcedure(tree_t call, tree_t declarat
             actuals->size() > 3 ? folder().integer((*actuals)[3]) : std::optional(std::int64_t{0});
         const std::optional<Value> file = fileDescriptor((*actuals)[1]);
         if (!file) return false;
-        const std::optional<Value> name = value(2);
+        std::optional<Value> mark;
+        const std::optional<Value> name = fileName((*actuals)[2], mark);
         if (!name) return false;
         if (!mode) return fail(call, "a file opened with a mode that is not static");
         const Value opened = openFile(*name, *mode, call, *file);
+        if (mark) releaseScratch(*mark);
         return assignWhole((*actuals)[1], bitsOf(opened, 0, 32))
                && assignWhole((*actuals)[0], bitsOf(opened, 32, 2));
     }

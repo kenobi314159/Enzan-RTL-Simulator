@@ -132,6 +132,9 @@ enum class SysTaskKind : std::uint8_t {
     /// as many as fill the result, the leftmost in its highest bits; a slice reaching outside the
     /// line ends the run with a failure.
     LineSlice,
+    /// A new string, ascending from 1, of the characters of the line the argument designates, its
+    /// `.all`; a null line ends the run with a failure. The result is its handle.
+    LineText,
     /// `endfile`: whether the file the argument names has nothing left to read.
     FileEnd,
     /// `write` of a string whose length only the run shows, built in a line of its own: appends
@@ -161,6 +164,11 @@ enum class SysTaskKind : std::uint8_t {
     /// direction the sixth says, ascending where it is not 0. A slice reaching outside the array
     /// ends the run with a failure. The result is its handle.
     StringFromArray,
+    /// A new string holding the characters of the string the first argument designates from the
+    /// index the second holds to the one the third does, in that string's direction, none where
+    /// they run the other way. A slice reaching outside the string ends the run with a failure.
+    /// The result is its handle.
+    StringCut,
     /// The array the first argument holds, of the bounds the second and third give, with the
     /// elements at the indices of the string the fourth designates replaced by its characters.
     StringIntoArray,

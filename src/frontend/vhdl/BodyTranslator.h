@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -123,12 +124,14 @@ struct SubprogramBindings {
 
 /// The parameters of a subprogram whose values its specialisations are made for.
 struct ShapeParameters {
-    /// Those its bounds depend on: named in the constraints of what it declares, or in the values
-    /// of its constants, which such a constraint may use. A call has to give each a static value.
+    /// Those its bounds depend on: named in the constraints of what it declares, in the values of
+    /// the constants those name, or in the values of its array constants. A call has to give each a
+    /// static value.
     std::vector<bool> required;
 
     /// Those that reach the bounds of what it calls, in an actual or through a variable an actual
-    /// names, which only a value of theirs makes static: `deser(v, items, v'length / items)`. A
+    /// names, which only a value of theirs makes static: `deser(v, items, v'length / items)`; its
+    /// scalar constants; or the `if` that picks which `return` gives the result its length. A
     /// call gives each the value it has where it has one, and the specialisation is made without
     /// it otherwise.
     std::vector<bool> wanted;
@@ -204,7 +207,10 @@ public:
         std::optional<Layout> result;
     };
 
-    std::optional<Translated> translateSubprogram();
+    /// Calls `known` with a function's result layout as soon as it is known, before what its
+    /// body calls is translated, which may be the function again.
+    std::optional<Translated>
+    translateSubprogram(const std::function<void(const Layout& result)>& known);
 
     // --- operators of std_logic_1164 and numeric_std, run natively --------------------------
 
@@ -587,6 +593,10 @@ private:
     /// The slice `expression` is, as `isRunTimeSlice` says, copied into a new string in scratch.
     std::optional<Value> sliceToScratch(tree_t expression);
 
+    /// The slice `expression` is, of a string in scratch or one composed there, as a new string in
+    /// scratch.
+    std::optional<Value> cutToScratch(tree_t expression);
+
     /// Writes `string` back into the slice `expression` is, an `out` or `inout` actual's.
     bool sliceFromScratch(tree_t expression, const Value& string);
 
@@ -628,6 +638,10 @@ private:
     /// The descriptor of the file `name` designates: one the process declares, or std.textio's
     /// `output` or `input`.
     std::optional<Value> fileDescriptor(tree_t name);
+
+    /// The file name `name` is: its characters, or a string in scratch where only the run knows
+    /// its length, after taking `mark`, for the caller to release, if it made a copy.
+    std::optional<Value> fileName(tree_t name, std::optional<Value>& mark);
 
     /// Opens the file `name` holds in `mode`, a position of `file_open_kind`, and returns its
     /// descriptor.
@@ -934,6 +948,10 @@ private:
     eir::Subprogram subprogram;
     std::vector<Layout> parameterLayouts;
     std::optional<Layout> resultLayout;
+
+    /// The layout of what the function returns when every `return` of it names a variable or a
+    /// parameter, and all of one length.
+    [[nodiscard]] std::optional<Layout> returnedLayout() const;
 
     std::vector<Folder> folders;
 

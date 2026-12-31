@@ -239,16 +239,27 @@ public:
     [[nodiscard]] static tree_t actualOf(tree_t call, tree_t declaration, unsigned index);
 
 private:
-    /// An integer expression as a constant plus a multiple of each name in it that does not fold,
-    /// by what the name refers to.
+    /// An integer expression as a constant plus a multiple of each expression in it that does not
+    /// fold and is not a sum itself: a name, or a call of a pure function.
     struct Linear {
         std::int64_t constant = 0;
-        std::map<tree_t, std::int64_t> multiples;
+        std::vector<std::pair<tree_t, std::int64_t>> multiples;
     };
 
-    /// `expression` as a `Linear`: what folds, a name, and sums, differences, negations and
-    /// products by a constant of those. Nothing for anything else, and on overflow.
+    /// `expression` as a `Linear`: what folds, a name, a call, and sums, differences, negations
+    /// and products by a constant of those. Nothing for anything else, and on overflow.
     [[nodiscard]] std::optional<Linear> linear(tree_t expression) const;
+
+    /// Adds `multiple` times `term` to `form`, to the multiple of the same value where it has
+    /// one. False on overflow.
+    [[nodiscard]] bool addTerm(Linear& form, tree_t term, std::int64_t multiple) const;
+
+    /// Whether `left` and `right` are one value wherever one expression holds both: the same
+    /// name, part of an object, or call of a pure function on the same values.
+    [[nodiscard]] bool sameValue(tree_t left, tree_t right) const;
+
+    /// The bounds of an array aggregate whose choices are all named and static.
+    [[nodiscard]] std::optional<Range> aggregateBounds(tree_t aggregate) const;
 
     [[nodiscard]] std::optional<std::int64_t> call(tree_t expression) const;
 

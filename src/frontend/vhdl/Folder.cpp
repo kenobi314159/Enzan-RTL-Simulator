@@ -565,14 +565,68 @@ std::optional<std::int64_t> Folder::difference(tree_t minuend, tree_t subtrahend
     const std::optional<Linear> left = linear(minuend);
     const std::optional<Linear> right = linear(subtrahend);
     if (!left || !right) return std::nullopt;
-    // The difference is static when every name that does not fold is there as often in both.
-    std::map<tree_t, std::int64_t> remaining = left->multiples;
-    for (const auto& [name, multiple] : right->multiples) remaining[name] -= multiple;
-    if (std::ranges::any_of(remaining, [](const auto& entry) { return entry.second != 0; }))
+    // The difference is static when every value that does not fold is there as often in both.
+    Linear remaining = *left;
+    for (const auto& [term, multiple] : right->multiples) {
+        std::int64_t negated = 0;
+        if (__builtin_sub_overflow(std::int64_t{0}, multiple, &negated)
+            || !addTerm(remaining, term, negated))
+            return std::nullopt;
+    }
+    if (std::ranges::any_of(remaining.multiples,
+                            [](const auto& entry) { return entry.second != 0; }))
         return std::nullopt;
     std::int64_t result = 0;
     if (__builtin_sub_overflow(left->constant, right->constant, &result)) return std::nullopt;
     return result;
+}
+
+bool Folder::addTerm(Linear& form, tree_t term, std::int64_t multiple) const {
+    for (auto& [held, count] : form.multiples) {
+        if (sameValue(held, term)) return !__builtin_add_overflow(count, multiple, &count);
+    }
+    form.multiples.emplace_back(term, multiple);
+    return true;
+}
+
+bool Folder::sameValue(tree_t left, tree_t right) const {
+    if (left == right) return true;
+    if (const std::optional<std::int64_t> value = integer(left)) return value == integer(right);
+    if (tree_kind(left) != tree_kind(right)) return false;
+    const auto sameParameters = [&] {
+        if (tree_params(left) != tree_params(right)) return false;
+        for (unsigned index = 0; index < tree_params(left); ++index) {
+            tree_t first = tree_param(left, index);
+            tree_t second = tree_param(right, index);
+            if (tree_subkind(first) != P_POS || tree_subkind(second) != P_POS
+                || !sameValue(tree_value(first), tree_value(second)))
+                return false;
+        }
+        return true;
+    };
+    switch (tree_kind(left)) {
+    case T_REF:
+        return tree_has_ref(left) && tree_has_ref(right) && tree_ref(left) == tree_ref(right);
+    case T_TYPE_CONV:
+    case T_QUALIFIED:
+        return type_eq(tree_type(left), tree_type(right))
+               && sameValue(tree_value(left), tree_value(right));
+    case T_RECORD_REF:
+        return tree_ref(left) == tree_ref(right) && sameValue(tree_value(left), tree_value(right));
+    case T_ARRAY_REF: return sameValue(tree_value(left), tree_value(right)) && sameParameters();
+    case T_ARRAY_SLICE: {
+        const std::optional<Range> first = range(tree_range(left, 0));
+        const std::optional<Range> second = range(tree_range(right, 0));
+        return first && second && first->left == second->left && first->right == second->right
+               && first->ascending == second->ascending
+               && sameValue(tree_value(left), tree_value(right));
+    }
+    // An impure function may give another value each time.
+    case T_FCALL:
+        return tree_has_ref(left) && tree_has_ref(right) && tree_ref(left) == tree_ref(right)
+               && (tree_flags(tree_ref(left)) & TREE_F_IMPURE) == 0 && sameParameters();
+    default: return false;
+    }
 }
 
 std::optional<Folder::Linear> Folder::linear(tree_t expression) const {
@@ -583,17 +637,16 @@ std::optional<Folder::Linear> Folder::linear(tree_t expression) const {
     // Scaled by `factor`, which is how a product by a constant and a negation are taken.
     const auto scaled = [](Linear form, std::int64_t factor) -> std::optional<Linear> {
         if (__builtin_mul_overflow(form.constant, factor, &form.constant)) return std::nullopt;
-        for (auto& [name, multiple] : form.multiples) {
+        for (auto& [term, multiple] : form.multiples) {
             if (__builtin_mul_overflow(multiple, factor, &multiple)) return std::nullopt;
         }
         return form;
     };
-    const auto added = [](Linear form, const Linear& other) -> std::optional<Linear> {
+    const auto added = [this](Linear form, const Linear& other) -> std::optional<Linear> {
         if (__builtin_add_overflow(form.constant, other.constant, &form.constant))
             return std::nullopt;
-        for (const auto& [name, multiple] : other.multiples) {
-            std::int64_t& sum = form.multiples[name];
-            if (__builtin_add_overflow(sum, multiple, &sum)) return std::nullopt;
+        for (const auto& [term, multiple] : other.multiples) {
+            if (!addTerm(form, term, multiple)) return std::nullopt;
         }
         return form;
     };
@@ -602,8 +655,8 @@ std::optional<Folder::Linear> Folder::linear(tree_t expression) const {
     // A name is the same value wherever a bound of one slice names it: a variable or a signal
     // does not change while an expression is computed.
     case T_REF:
-        if (!tree_has_ref(expression)) return std::nullopt;
-        return Linear{.constant = 0, .multiples = {{tree_ref(expression), 1}}};
+    case T_RECORD_REF:
+    case T_ARRAY_REF: return Linear{.constant = 0, .multiples = {{expression, 1}}};
 
     // Between integer types a conversion keeps the value.
     case T_TYPE_CONV:
@@ -613,12 +666,13 @@ std::optional<Folder::Linear> Folder::linear(tree_t expression) const {
         if (!tree_has_ref(expression)) return std::nullopt;
         const auto kind = static_cast<subprogram_kind_t>(tree_subkind(tree_ref(expression)));
         const unsigned count = tree_params(expression);
+        const Linear itself{.constant = 0, .multiples = {{expression, 1}}};
         if (count == 1 && (kind == S_IDENTITY || kind == S_NEGATE)) {
             const std::optional<Linear> operand = linear(tree_value(tree_param(expression, 0)));
             if (!operand) return std::nullopt;
             return kind == S_IDENTITY ? operand : scaled(*operand, -1);
         }
-        if (count != 2) return std::nullopt;
+        if (count != 2) return itself;
         tree_t first = tree_value(tree_param(expression, 0));
         tree_t second = tree_value(tree_param(expression, 1));
         switch (kind) {
@@ -641,9 +695,9 @@ std::optional<Folder::Linear> Folder::linear(tree_t expression) const {
                 const std::optional<Linear> other = linear(first);
                 return other ? scaled(*other, *factor) : std::nullopt;
             }
-            return std::nullopt;
+            return itself;
         }
-        default: return std::nullopt;
+        default: return itself;
         }
     }
 
@@ -686,6 +740,7 @@ std::optional<Folder::Range> Folder::boundsOf(tree_t name, unsigned dimension) c
     if (dimension == 0 && (tree_kind(name) == T_TYPE_CONV || tree_kind(name) == T_QUALIFIED)
         && tree_has_type(name) && type_is_array(tree_type(name)))
         return boundsOf(tree_value(name));
+    if (dimension == 0 && tree_kind(name) == T_AGGREGATE) return aggregateBounds(name);
     std::optional<Range> result;
     if (tree_kind(name) == T_FCALL) {
         returned(name, [&result, dimension](tree_t value, const Folder& frame) {
@@ -694,6 +749,34 @@ std::optional<Folder::Range> Folder::boundsOf(tree_t name, unsigned dimension) c
         });
     }
     return result;
+}
+
+std::optional<Folder::Range> Folder::aggregateBounds(tree_t aggregate) const {
+    // Its choices give them (IEEE 1076 section 9.3.3.3): one that is a range as it is written, and
+    // several from the least to the greatest, the way the index subtype runs.
+    const unsigned count = tree_assocs(aggregate);
+    if (count == 0 || !type_is_array(tree_type(aggregate))) return std::nullopt;
+    std::optional<Range> all;
+    for (unsigned index = 0; index < count; ++index) {
+        tree_t association = tree_assoc(aggregate, index);
+        std::optional<Range> choice;
+        if (tree_subkind(association) == A_RANGE) {
+            choice = range(tree_range(association, 0));
+        } else if (tree_subkind(association) == A_NAMED) {
+            if (const std::optional<std::int64_t> at = integer(tree_name(association)))
+                choice = Range{.left = *at, .right = *at, .ascending = true};
+        }
+        if (!choice) return std::nullopt;
+        if (count == 1 && tree_subkind(association) == A_RANGE) return choice;
+        if (choice->length() == 0) continue;
+        all = Range{.left = all ? std::min(all->left, choice->low()) : choice->low(),
+                    .right = all ? std::max(all->right, choice->high()) : choice->high(),
+                    .ascending = true};
+    }
+    const std::optional<Range> index = rangeOf(index_type_of(tree_type(aggregate), 0));
+    if (all && index && !index->ascending)
+        all = Range{.left = all->right, .right = all->left, .ascending = false};
+    return all;
 }
 
 Folder::Ranges Folder::elementBoundsOf(tree_t expression) const {

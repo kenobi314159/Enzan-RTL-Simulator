@@ -1095,7 +1095,12 @@ public:
         callee.definition = inPackage ? packageName(unit) : architecture->definition().name;
         callee.name = specialisationName(body, key);
         BodyTranslator translator(scope, body, callee.name, std::move(bindings));
-        std::optional<BodyTranslator::Translated> translated = translator.translateSubprogram();
+        std::optional<BodyTranslator::Translated> translated =
+            translator.translateSubprogram([&](const Layout& result) {
+                Callee called = callee;
+                called.result = result;
+                callees[key] = std::move(called);
+            });
         if (!translated) {
             failedCallees.insert(key);
             return std::nullopt;

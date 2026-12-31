@@ -2037,6 +2037,62 @@ end architecture;
         << refused->message;
 }
 
+TEST_F(VhdlDesignTest, TheCharactersOfANullLineFail) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+use std.textio.all;
+
+entity tb is
+end entity;
+
+architecture test of tb is
+begin
+  process
+    variable l : line;
+  begin
+    report l.all;
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"the string of a null line"});
+}
+
+TEST_F(VhdlDesignTest, ASliceOutsideALinesCharactersFails) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+use std.textio.all;
+
+entity tb is
+end entity;
+
+architecture test of tb is
+begin
+  process
+    variable l : line;
+    variable n : natural := 4;
+  begin
+    write(l, string'("abc"));
+    n := n + 1;
+    report l(2 to n);
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    EXPECT_EQ(simulation.messages(),
+              std::vector<std::string>{"2 to 5 is outside the bounds 1 to 3"});
+}
+
 TEST_F(VhdlDesignTest, AFormatOfARealThatIsNotOneIsRefused) {
     const std::unique_ptr<enzan::eir::Design> design = translate(R"(
 entity tb is

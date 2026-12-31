@@ -1780,6 +1780,7 @@ void Kernel::runSystemTask(std::uint32_t processIndex, const Activation& activat
     case eir::SysTaskKind::LineLength:
     case eir::SysTaskKind::LineElement:
     case eir::SysTaskKind::LineSlice:
+    case eir::SysTaskKind::LineText:
     case eir::SysTaskKind::FileEnd:
     case eir::SysTaskKind::LineAppend:
     case eir::SysTaskKind::FileReadValue:
@@ -1787,6 +1788,7 @@ void Kernel::runSystemTask(std::uint32_t processIndex, const Activation& activat
     case eir::SysTaskKind::StringBounds:
     case eir::SysTaskKind::StringSlice:
     case eir::SysTaskKind::StringFromArray:
+    case eir::SysTaskKind::StringCut:
     case eir::SysTaskKind::StringIntoArray:
     case eir::SysTaskKind::StringCompare:
     case eir::SysTaskKind::StringRead:
@@ -1821,6 +1823,7 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
     if (descriptor.kind == eir::SysTaskKind::FileOpen) {
         const auto text = [&](std::size_t index) {
             const codegen::SysTaskDescriptor::Argument& compiled = descriptor.arguments[index];
+            if (compiled.isString) return scratchAt(argument(index)).text;
             return toAsciiString(
                 compiled.isConstant
                     ? body.constant(compiled.location)
@@ -1974,6 +1977,14 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
         }
         break;
 
+    case eir::SysTaskKind::LineText: {
+        const std::string* line = lineAt(argument(0));
+        if (line == nullptr)
+            report(eir::SeverityFailure, descriptor.location, "the string of a null line");
+        value = newString(line == nullptr ? std::string() : *line);
+        break;
+    }
+
     case eir::SysTaskKind::LineElement: {
         const auto index = static_cast<std::int64_t>(argument(1));
         if (const std::string* line = lineOrFailure(argument(0), index, 1, descriptor.location))
@@ -2111,6 +2122,23 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
         for (std::uint32_t at = 0; at < count; ++at)
             putCharacter(result, std::uint64_t{count - 1 - at} * 8, string.text[from + at]);
         return;
+    }
+
+    case eir::SysTaskKind::StringCut: {
+        const ScratchString& string = scratchAt(argument(0));
+        const auto left = static_cast<std::int64_t>(argument(1));
+        const auto right = static_cast<std::int64_t>(argument(2));
+        const std::int64_t span = string.ascending ? right - left : left - right;
+        const std::uint32_t count = span < 0 ? 0 : static_cast<std::uint32_t>(span) + 1;
+        ScratchString cut{.left = left,
+                          .right = right,
+                          .ascending = string.ascending,
+                          .text = std::string(count, '\0')};
+        if (count > 0 && withinOrFailure(string, left, count, descriptor.location))
+            cut.text = string.text.substr(static_cast<std::size_t>(string.position(left)), count);
+        scratch.push_back(std::move(cut));
+        value = scratch.size();
+        break;
     }
 
     // A slice of an array, whose bounds the run gives, as a string of its own; its elements are

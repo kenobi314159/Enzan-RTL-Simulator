@@ -56,6 +56,7 @@ bool isSystemFunction(SysTaskKind kind) noexcept {
     case SysTaskKind::LineLength:
     case SysTaskKind::LineElement:
     case SysTaskKind::LineSlice:
+    case SysTaskKind::LineText:
     case SysTaskKind::FileEnd:
     case SysTaskKind::LineAppend:
     case SysTaskKind::FileReadValue:
@@ -63,6 +64,7 @@ bool isSystemFunction(SysTaskKind kind) noexcept {
     case SysTaskKind::StringBounds:
     case SysTaskKind::StringSlice:
     case SysTaskKind::StringFromArray:
+    case SysTaskKind::StringCut:
     case SysTaskKind::StringIntoArray:
     case SysTaskKind::StringCompare:
     case SysTaskKind::StringRead:
@@ -112,13 +114,15 @@ std::string_view toString(SysTaskKind kind) noexcept {
     case SysTaskKind::LineLength: return "'length";
     case SysTaskKind::LineElement: return "an element of a line";
     case SysTaskKind::LineSlice: return "a slice of a line";
+    case SysTaskKind::LineText: return "the string of a line";
     case SysTaskKind::FileEnd: return "endfile";
     case SysTaskKind::StringNew:
     case SysTaskKind::StringFormat: return "a string of run-time length";
     case SysTaskKind::StringBounds: return "the bounds of a string";
     case SysTaskKind::StringSlice: return "a part of a string";
     case SysTaskKind::StringSplice: return "an assignment to part of a string";
-    case SysTaskKind::StringFromArray: return "a slice of run-time length";
+    case SysTaskKind::StringFromArray:
+    case SysTaskKind::StringCut: return "a slice of run-time length";
     case SysTaskKind::StringIntoArray: return "an assignment to a slice of run-time length";
     case SysTaskKind::StringCompare: return "a comparison of strings";
     case SysTaskKind::StringMark:

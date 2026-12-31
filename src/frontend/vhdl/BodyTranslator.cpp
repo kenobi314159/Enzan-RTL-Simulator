@@ -59,11 +59,20 @@ eir::ParameterMode modeOf(tree_t parameter) {
 struct ShapeSearch {
     tree_t body = nullptr;
     std::vector<bool> found;
+
+    /// The constants met, whose values are searched as what names them is.
+    std::set<tree_t> constants;
 };
 
 void noteParameter(tree_t reference, void* context) {
     auto& search = *static_cast<ShapeSearch*>(context);
-    if (!tree_has_ref(reference) || tree_kind(tree_ref(reference)) != T_PARAM_DECL) return;
+    if (!tree_has_ref(reference)) return;
+    // A bound that names a constant of the subprogram's is as static as the constant's value.
+    tree_t declaration = tree_ref(reference);
+    if (tree_kind(declaration) == T_CONST_DECL && tree_has_value(declaration)
+        && search.constants.insert(declaration).second)
+        tree_visit_only(tree_value(declaration), noteParameter, context, T_REF);
+    if (tree_kind(declaration) != T_PARAM_DECL) return;
     // An array parameter is named in a bound only through an attribute of its bounds, which the
     // shape holds anyway.
     if (type_is_array(tree_type(tree_ref(reference)))) return;
@@ -138,8 +147,21 @@ void noteCall(tree_t call, void* context) {
     }
 }
 
-void noteAssignment(tree_t assignment, void* context) {
-    static_cast<std::vector<tree_t>*>(context)->push_back(assignment);
+/// Notes what the conditions of `statement`, an `if`, name.
+void noteCondition(tree_t statement, void* context) {
+    for (unsigned index = 0; index < tree_conds(statement); ++index) {
+        tree_t branch = tree_cond(statement, index);
+        if (tree_has_value(branch)) tree_visit_only(tree_value(branch), noteWanted, context, T_REF);
+    }
+}
+
+/// Whether every value of `type` has the same bounds, a scalar's having none.
+bool isStaticallyBounded(type_t type) {
+    return !type_is_array(type) || !type_is_unconstrained(type);
+}
+
+void noteStatement(tree_t statement, void* context) {
+    static_cast<std::vector<tree_t>*>(context)->push_back(statement);
 }
 
 /// Whether a variable of `type` is one whose value translation follows: an integer, an
@@ -199,8 +221,10 @@ const ShapeParameters& shapeParameters(tree_t body, ShapeCache& cache) {
     for (unsigned index = 0; index < tree_decls(body); ++index) {
         tree_t declaration = tree_decl(body, index);
         switch (tree_kind(declaration)) {
+        // An array constant may take its bounds from its value. A scalar one that no bound names
+        // may be computed as the subprogram runs, as `constant n : integer := count mod 8`.
         case T_CONST_DECL:
-            if (tree_has_value(declaration))
+            if (tree_has_value(declaration) && !type_is_scalar(tree_type(declaration)))
                 tree_visit_only(tree_value(declaration), noteParameter, &search, T_REF);
             searchType(tree_type(declaration), search);
             break;
@@ -225,11 +249,23 @@ const ShapeParameters& shapeParameters(tree_t body, ShapeCache& cache) {
     tree_visit_only(body, noteCall, &wanted, T_FCALL);
     tree_visit_only(body, noteCall, &wanted, T_PCALL);
 
+    // A scalar constant's value folds where its parameters' do, and a slice it bounds with it.
+    for (unsigned index = 0; index < tree_decls(body); ++index) {
+        tree_t declaration = tree_decl(body, index);
+        if (tree_kind(declaration) == T_CONST_DECL && tree_has_value(declaration)
+            && type_is_scalar(tree_type(declaration)))
+            tree_visit_only(tree_value(declaration), noteWanted, &wanted, T_REF);
+    }
+
+    // Which `return` a function of an unconstrained type reaches gives its result's length,
+    // `if choose then return a; else return b; end if;`.
+    if (tree_kind(body) == T_FUNC_BODY && !isStaticallyBounded(type_result(tree_type(body))))
+        tree_visit_only(body, noteCondition, &wanted, T_IF);
+
     // A variable an actual names is as static as what it is given, at its declaration and at
     // each assignment to it.
     std::vector<tree_t> assignments;
-    if (!wanted.variables.empty())
-        tree_visit_only(body, noteAssignment, &assignments, T_VAR_ASSIGN);
+    if (!wanted.variables.empty()) tree_visit_only(body, noteStatement, &assignments, T_VAR_ASSIGN);
     for (std::size_t next = 0; next < wanted.variables.size(); ++next) {
         tree_t variable = wanted.variables[next];
         if (tree_has_value(variable))
@@ -657,7 +693,29 @@ BodyTranslator::translateAssociation(tree_t target, tree_t value, std::uint32_t 
     return std::move(process);
 }
 
-std::optional<BodyTranslator::Translated> BodyTranslator::translateSubprogram() {
+std::optional<Layout> BodyTranslator::returnedLayout() const {
+    // A return of another subprogram the body declares would be met too.
+    if (declaresSubprograms(source)) return std::nullopt;
+    std::vector<tree_t> returns;
+    tree_visit_only(source, noteStatement, &returns, T_RETURN);
+    std::optional<Layout> layout;
+    for (tree_t statement : returns) {
+        tree_t value = tree_has_value(statement) ? tree_value(statement) : nullptr;
+        if (value == nullptr || tree_kind(value) != T_REF || !tree_has_ref(value))
+            return std::nullopt;
+        const auto local = locals.find(tree_ref(value));
+        if (local == locals.end() || !local->second.layout.isArray()
+            || local->second.layout.isNull())
+            return std::nullopt;
+        if (layout && layout->storage.bitWidth() != local->second.layout.storage.bitWidth())
+            return std::nullopt;
+        if (!layout) layout = local->second.layout;
+    }
+    return layout;
+}
+
+std::optional<BodyTranslator::Translated>
+BodyTranslator::translateSubprogram(const std::function<void(const Layout& result)>& known) {
     const std::uint32_t entry = newBlock("entry");
     selectBlock(entry);
     statementLocation = owner.locate(source);
@@ -679,17 +737,21 @@ std::optional<BodyTranslator::Translated> BodyTranslator::translateSubprogram() 
 
     // A function whose result type has bounds of its own has its result register from the start;
     // one whose has not takes its first `return`'s.
-    if (tree_kind(source) == T_FUNC_BODY) {
-        if (const std::optional<Layout> declared = layoutFor(type_result(tree_type(source)))) {
-            resultLayout = declared;
-            subprogram.resultRegister = newRegister(declared->storage);
-            subprogram.resultType = declared->storage;
-        }
-    }
+    const auto resultIs = [&](const std::optional<Layout>& layout) {
+        if (!layout) return;
+        resultLayout = layout;
+        subprogram.resultRegister = newRegister(layout->storage);
+        subprogram.resultType = layout->storage;
+        known(*layout);
+    };
+    if (tree_kind(source) == T_FUNC_BODY) resultIs(layoutFor(type_result(tree_type(source))));
 
     for (unsigned index = 0; index < tree_decls(source); ++index) {
         if (!declare(tree_decl(source, index))) return std::nullopt;
     }
+    // Where every `return` names a variable, its bounds are known before any is reached, and a
+    // call of the function in its own body has them.
+    if (tree_kind(source) == T_FUNC_BODY && !resultLayout) resultIs(returnedLayout());
     if (!statements(source)) return std::nullopt;
 
     // Running off the end of a function is an error (IEEE 1076 section 4.2.1); off a procedure's,
@@ -2123,6 +2185,23 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
         }
     }
 
+    // The characters a line holds, `l.all`.
+    if (isDereferencedLine(message)) {
+        if (!messageScratch) messageScratch = scratchMark();
+        const std::optional<Value> line = expression(tree_value(message));
+        if (!line) return false;
+        eir::SysTaskCall call;
+        call.kind = eir::SysTaskKind::LineText;
+        call.location = owner.locate(message);
+        call.arguments.push_back(
+            eir::SysTaskArgument{.value = eir::Operand::reg(line->reg), .type = line->type});
+        const Value made = systemFunction(std::move(call), eir::Type::bits(64, false, false));
+        format += "%s";
+        arguments.push_back(eir::SysTaskArgument{.value = eir::Operand::reg(made.reg),
+                                                 .type = eir::Type::string()});
+        return true;
+    }
+
     switch (tree_kind(message)) {
     case T_STRING: {
         const unsigned count = tree_chars(message);
@@ -2935,9 +3014,25 @@ std::optional<BodyTranslator::Value> BodyTranslator::expression(tree_t expressio
         return aggregate(expression, *layout);
     }
 
-    case T_STRING:
-        fail(expression, "a string literal of another length than where it is used");
-        return std::nullopt;
+    case T_STRING: {
+        // `""` has no elements, and an index range that runs from its subtype's left bound.
+        if (tree_chars(expression) == 0 && (!layout || layout->isNull())) {
+            const std::optional<Folder::Range> bounds = constantBounds(expression, type, folder());
+            const std::optional<Layout> null =
+                bounds ? nullLayout(*bounds, type_elem(type), folder()) : std::nullopt;
+            if (null)
+                return constantArray(eir::BitVector::filled(1, eir::Logic::Zero), *null, type);
+        }
+        if (!layout || !layout->isArray() || layout->isNull()) {
+            fail(expression, "a string literal whose bounds are not known where it is used");
+            return std::nullopt;
+        }
+        // One of another length fails only where the run reaches it, as an aggregate does.
+        failAtRun(expression, std::format("a string literal of length {} is used where one of "
+                                          "length {} is",
+                                          tree_chars(expression), layout->index.length()));
+        return zeros(*layout, type);
+    }
 
     // `null`, the handle no line has; every other literal folds.
     case T_LITERAL:
