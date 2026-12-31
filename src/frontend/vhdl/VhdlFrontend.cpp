@@ -231,6 +231,7 @@ public:
                 encoder.text(parameter.name);
                 encoder.byte(static_cast<std::uint8_t>(parameter.kind));
                 encoder.u32(parameter.length);
+                encoder.byte(parameter.dimensions);
                 encoder.byte(parameter.value ? 1 : 0);
                 if (parameter.value) encoder.text(*parameter.value);
             }
@@ -415,15 +416,17 @@ std::optional<eir::UnitInterface> decodeInterface(Decoder& decoder) {
         std::optional<std::string> parameterName = decoder.text();
         const std::optional<std::uint8_t> kind = decoder.byte();
         const std::optional<std::uint32_t> length = decoder.u32();
+        const std::optional<std::uint8_t> dimensions = decoder.byte();
         const std::optional<std::uint8_t> valued = decoder.byte();
-        if (!parameterName || !kind || !length || !valued
-            || *kind > static_cast<std::uint8_t>(eir::UnitInterface::Kind::Real))
+        if (!parameterName || !kind || !length || !dimensions || !valued
+            || *kind > static_cast<std::uint8_t>(eir::UnitInterface::Kind::Other))
             return std::nullopt;
         eir::UnitInterface::Parameter parameter{.name = std::move(*parameterName),
                                                 .kind =
                                                     static_cast<eir::UnitInterface::Kind>(*kind),
                                                 .length = *length,
-                                                .value = std::nullopt};
+                                                .value = std::nullopt,
+                                                .dimensions = *dimensions};
         if (*valued != 0) {
             parameter.value = decoder.text();
             if (!parameter.value) return std::nullopt;

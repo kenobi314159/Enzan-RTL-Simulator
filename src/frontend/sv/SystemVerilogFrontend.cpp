@@ -22,6 +22,7 @@
 #include "slang/ast/Expression.h"
 #include "slang/ast/Statement.h"
 #include "slang/ast/Symbol.h"
+#include "slang/ast/SystemSubroutine.h"
 #include "slang/ast/expressions/AssignmentExpressions.h"
 #include "slang/ast/expressions/CallExpression.h"
 #include "slang/ast/expressions/ConversionExpression.h"
@@ -2831,10 +2832,35 @@ std::string escapedName(std::string_view name) {
     return std::format("\\{} ", name);
 }
 
-/// `value` as a literal of the kind `kind` (`eir::UnitRequest`); nothing when it is not one.
+/// `value` as a literal (`eir::UnitRequest`) of an unpacked array of `dimensions` dimensions of the
+/// kind `kind`, or of the kind itself for none; nothing when it is not one.
+///
+/// A vector may be given as an unpacked array of its bits, as VHDL's arrays of booleans are: the
+/// literal is the vector's.
 std::optional<std::string> literalOf(const slang::ConstantValue& value,
-                                     eir::UnitInterface::Kind kind) {
+                                     eir::UnitInterface::Kind kind, std::uint32_t dimensions) {
     using Kind = eir::UnitInterface::Kind;
+    if (dimensions != 0) {
+        if (!value.isUnpacked() || value.elements().empty()) return std::nullopt;
+        std::string text;
+        for (const slang::ConstantValue& element : value.elements()) {
+            const std::optional<std::string> one = literalOf(element, kind, dimensions - 1);
+            if (!one) return std::nullopt;
+            text += text.empty() ? "'{" : ", ";
+            text += *one;
+        }
+        return text + "}";
+    }
+    if (kind == Kind::Other) return std::nullopt;
+    if (value.isUnpacked() && (kind == Kind::BitVector || kind == Kind::LogicVector)) {
+        std::string bits;
+        for (const slang::ConstantValue& element : value.elements()) {
+            const std::optional<std::string> one = literalOf(element, Kind::Logic, 0);
+            if (!one) return std::nullopt;
+            bits += one->back();
+        }
+        return std::format("{}'b{}", bits.size(), bits);
+    }
     if (kind == Kind::Real) {
         if (!value.isReal() && !value.isInteger()) return std::nullopt;
         return eir::realLiteral(value.isReal() ? static_cast<double>(value.real())
@@ -2887,20 +2913,25 @@ std::optional<std::string> literalOf(const slang::ConstantValue& value,
 /// What `instance`, an instance of `unit`, asks for: its unit with each parameter's value, and its
 /// ports, which are the unit's in order. Nothing when a value is no literal of its parameter's
 /// kind, `refused` receiving that parameter's name.
-std::optional<eir::UnitRequest> requestOf(const ast::InstanceSymbol& instance,
+std::optional<eir::UnitRequest> requestOf(const ast::InstanceBodySymbol& body,
                                           const eir::UnitInterface& unit, std::string& refused) {
     eir::UnitRequest request{.placeholder = {}, .unit = unit.name, .parameters = {}, .ports = {}};
     std::string values;
     for (const eir::UnitInterface::Parameter& parameter : unit.parameters) {
-        const ast::Symbol* found = instance.body.find(parameter.name);
+        const ast::Symbol* found = body.find(parameter.name);
         std::optional<std::string> value;
-        if (found != nullptr && found->kind == ast::SymbolKind::Parameter)
-            value = literalOf(found->as<ast::ParameterSymbol>().getValue(), parameter.kind);
+        if (found != nullptr && found->kind == ast::SymbolKind::Parameter) {
+            const auto& set = found->as<ast::ParameterSymbol>();
+            value = set.isOverridden()
+                        ? literalOf(set.getValue(), parameter.kind, parameter.dimensions)
+                        : std::string(eir::UnitDefault);
+        }
         if (!value) {
             refused = parameter.name;
             return std::nullopt;
         }
-        values += std::format("{}{} => {}", values.empty() ? "" : ", ", parameter.name, *value);
+        if (*value != eir::UnitDefault)
+            values += std::format("{}{} => {}", values.empty() ? "" : ", ", parameter.name, *value);
         request.parameters.push_back({.name = parameter.name, .value = std::move(*value)});
     }
     for (const eir::UnitInterface::Port& port : unit.ports)
@@ -2909,14 +2940,21 @@ std::optional<eir::UnitRequest> requestOf(const ast::InstanceSymbol& instance,
     return request;
 }
 
-/// Whether a row of `unit`'s widths is for the values `request` asks for.
-bool hasRow(const eir::UnitInterface& unit, const eir::UnitRequest& request) {
+/// What is refused of an instance of `unit` whose value of `parameter` cannot cross.
+std::string refusalOf(std::string_view unit, std::string_view parameter) {
+    return std::format("the value of the parameter '{}' of '{}', which sets a generic of VHDL,",
+                       parameter, unit);
+}
+
+/// The row of `unit`'s widths for the values `request` asks for, or null when there is none.
+const eir::UnitInterface::Widths* rowFor(const eir::UnitInterface& unit,
+                                         const eir::UnitRequest& request) {
     std::vector<std::string> values;
     values.reserve(request.parameters.size());
     for (const eir::UnitRequest::Parameter& parameter : request.parameters)
         values.push_back(parameter.value);
-    return std::ranges::find(unit.widths, values, &eir::UnitInterface::Widths::values)
-           != unit.widths.end();
+    const auto row = std::ranges::find(unit.widths, values, &eir::UnitInterface::Widths::values);
+    return row == unit.widths.end() ? nullptr : &*row;
 }
 
 /// Adds `request` to `asked` unless one asks for the same unit with the same values: once for each
@@ -2938,9 +2976,17 @@ public:
                                             &eir::UnitInterface::name);
         if (unit != interfaces->end()) {
             std::string refused;
-            if (std::optional<eir::UnitRequest> request = requestOf(instance, *unit, refused)) {
-                guessed = guessed || !hasRow(*unit, *request);
+            if (std::optional<eir::UnitRequest> request =
+                    requestOf(instance.body, *unit, refused)) {
+                guessed = guessed || rowFor(*unit, *request) == nullptr;
                 addRequest(asked, std::move(*request));
+            } else if (const ast::Symbol* parameter = instance.body.find(refused);
+                       parameter != nullptr && parameter->kind == ast::SymbolKind::Parameter
+                       && !parameter->as<ast::ParameterSymbol>().getValue().bad()) {
+                // One with no value at all is slang's to report.
+                refusals.push_back({.location = instance.location,
+                                    .unit = unit->name,
+                                    .parameter = std::move(refused)});
             }
             return;
         }
@@ -2951,6 +2997,55 @@ public:
 
     /// Whether an instance's values have no row of its unit's widths.
     bool guessed = false;
+
+    /// A parameter an instance sets to what cannot cross.
+    struct Refusal {
+        slang::SourceLocation location;
+        std::string unit;
+        std::string parameter;
+    };
+
+    std::vector<Refusal> refusals;
+
+private:
+    const std::vector<eir::UnitInterface>* interfaces;
+};
+
+/// `$enzan$port(<port>, <what>)`, in a unit's module: the width of the port, or for `what` 1 or 2
+/// its left or its right bound, in the row of the unit's widths for the values the instance
+/// around the call has; or 1, 0 and 0 when there is none.
+///
+/// The values are compared here rather than by an expression in the module's text, since no
+/// expression tells a parameter left at its default from one set to the same value, nor compares
+/// arrays of any type.
+class PortShape final : public ast::SimpleSystemSubroutine {
+public:
+    PortShape(const std::vector<eir::UnitInterface>& units, const ast::Type& integer)
+        : SimpleSystemSubroutine("$enzan$port", ast::SubroutineKind::Function, 2,
+                                 {&integer, &integer}, integer, false),
+          interfaces(&units) {}
+
+    slang::ConstantValue eval(ast::EvalContext& context, const Args& args, slang::SourceRange,
+                              const ast::CallExpression::SystemCallInfo& call) const final {
+        const slang::ConstantValue port = args[0]->eval(context);
+        const slang::ConstantValue what = args[1]->eval(context);
+        const auto index = static_cast<std::size_t>(port.integer().as<std::int32_t>().value_or(0));
+        const std::int32_t part = what.integer().as<std::int32_t>().value_or(0);
+
+        eir::UnitInterface::PortWidth shape;
+        const auto& body = call.scope->asSymbol().as<ast::InstanceBodySymbol>();
+        const auto unit =
+            std::ranges::find(*interfaces, body.getDefinition().name, &eir::UnitInterface::name);
+        std::string refused;
+        if (const std::optional<eir::UnitRequest> request = requestOf(body, *unit, refused)) {
+            const eir::UnitInterface::Widths* row = rowFor(*unit, *request);
+            if (row != nullptr && index < row->ports.size()) shape = row->ports[index];
+        }
+        const std::int64_t value = part == 0   ? std::int64_t{shape.bits}
+                                   : part == 1 ? std::int64_t{shape.left}
+                                               : std::int64_t{shape.right};
+        return slang::SVInt(32, static_cast<std::uint64_t>(value), true);
+    }
 
 private:
     const std::vector<eir::UnitInterface>* interfaces;
@@ -2976,8 +3071,10 @@ std::string interfaceText(const std::vector<eir::UnitInterface>& interfaces) {
     for (const eir::UnitInterface& unit : interfaces) {
         std::vector<std::string> declarations;
         for (const eir::UnitInterface::Parameter& parameter : unit.parameters) {
+            // An array takes the type of the value set, and so does what cannot be set, which is
+            // refused by name.
             std::string type;
-            switch (parameter.kind) {
+            switch (parameter.dimensions != 0 ? Kind::Other : parameter.kind) {
             case Kind::Integer: type = "int "; break;
             case Kind::Bit: type = "bit "; break;
             case Kind::Logic: type = "logic "; break;
@@ -2991,47 +3088,23 @@ std::string interfaceText(const std::vector<eir::UnitInterface>& interfaces) {
                 break;
             case Kind::String: type = "string "; break;
             case Kind::Real: type = "real "; break;
+            case Kind::Other: break;
             }
             declarations.push_back(std::format(
                 "parameter {}{}{}", type, escapedName(parameter.name),
                 parameter.value ? std::format("= {}", *parameter.value) : std::string()));
         }
 
-        // Each row's values against the parameters', exactly: x and z as themselves.
-        std::vector<std::string> conditions;
-        for (const eir::UnitInterface::Widths& row : unit.widths) {
-            std::string condition;
-            for (std::size_t index = 0; index < unit.parameters.size(); ++index) {
-                if (index >= row.values.size()) break;
-                const eir::UnitInterface::Parameter& parameter = unit.parameters[index];
-                if (!condition.empty()) condition += " && ";
-                condition += std::format(
-                    "{}{} {}", escapedName(parameter.name),
-                    parameter.kind == Kind::String || parameter.kind == Kind::Real ? "==" : "===",
-                    row.values[index]);
-            }
-            conditions.push_back(condition.empty() ? std::string("1") : condition);
-        }
         // Each port's width, an unpacked one's element's, and an unpacked one's bounds.
         for (std::size_t port = 0; port < unit.ports.size(); ++port) {
-            std::string bits;
-            std::string left;
-            std::string right;
-            for (std::size_t row = 0; row < unit.widths.size(); ++row) {
-                if (port >= unit.widths[row].ports.size()) continue;
-                const eir::UnitInterface::PortWidth& width = unit.widths[row].ports[port];
-                bits += std::format("({}) ? {} : ", conditions[row], width.bits);
-                left += std::format("({}) ? {} : ", conditions[row], width.left);
-                right += std::format("({}) ? {} : ", conditions[row], width.right);
-            }
-            declarations.push_back(
-                std::format("localparam int {}= {}1", escapedName(widthParameterName(port)), bits));
+            const auto shape = [&](const std::string& name, int what) {
+                declarations.push_back(std::format("localparam int {}= $enzan$port({}, {})",
+                                                   escapedName(name), port, what));
+            };
+            shape(widthParameterName(port), 0);
             if (unit.ports[port].unpacked) {
-                declarations.push_back(std::format(
-                    "localparam int {}= {}0", escapedName(boundParameterName(port, "left")), left));
-                declarations.push_back(std::format("localparam int {}= {}0",
-                                                   escapedName(boundParameterName(port, "right")),
-                                                   right));
+                shape(boundParameterName(port, "left"), 1);
+                shape(boundParameterName(port, "right"), 2);
             }
         }
 
@@ -3154,17 +3227,15 @@ std::optional<std::string> requestText(const std::vector<eir::UnitRequest>& requ
 std::optional<std::string> Walker::askFor(const ast::InstanceSymbol& instance,
                                           const eir::UnitInterface& unit) {
     std::string refused;
-    std::optional<eir::UnitRequest> request = requestOf(instance, unit, refused);
+    std::optional<eir::UnitRequest> request = requestOf(instance.body, unit, refused);
     if (!request) {
-        shared.diagnostics.report(
-            DiagCode::UnsupportedConstruct, SourceLocation(),
-            std::format("the value of the parameter '{}' of '{}', which sets a generic of VHDL,",
-                        refused, unit.name));
+        shared.diagnostics.report(DiagCode::UnsupportedConstruct, SourceLocation(),
+                                  refusalOf(unit.name, refused));
         succeeded = false;
         return std::nullopt;
     }
     std::string placeholder = request->placeholder;
-    const bool known = hasRow(unit, *request);
+    const bool known = rowFor(unit, *request) != nullptr;
     addRequest(*asked, std::move(*request));
 
     // Its connections index the request's ports, which are the unit's, in order. Until a row of
@@ -3279,6 +3350,11 @@ std::unique_ptr<eir::Design> analyse(const Options& options, SourceManager& sour
     for (const std::shared_ptr<slang::syntax::SyntaxTree>& tree : trees)
         compilation.addSyntaxTree(tree);
 
+    if (!options.interfaces.empty()) {
+        compilation.addSystemSubroutine(
+            std::make_shared<PortShape>(options.interfaces, compilation.getIntType()));
+    }
+
     // slang's diagnostics are dramatically better than most commercial tools', and
     // preserving that quality end to end is a genuine selling point rather than polish.
     // They are translated into Enzan's engine so that the transcript is uniform
@@ -3296,6 +3372,7 @@ std::unique_ptr<eir::Design> analyse(const Options& options, SourceManager& sour
     };
     slangEngine.setWarningOptions(WarningOptions);
     bool hasError = false;
+    bool refused = false;
 
     // Elaborated before anything is asked of the design, so that the dead code is known.
     const slang::Diagnostics& slangDiagnostics = compilation.getAllDiagnostics();
@@ -3315,6 +3392,19 @@ std::unique_ptr<eir::Design> analyse(const Options& options, SourceManager& sour
         const std::size_t column = slangSources.getColumnNumber(where);
         return start.advanced(static_cast<std::uint32_t>(column > 0 ? column - 1 : 0));
     };
+
+    // A value no generic can take is refused by name. The ports of its instance have no widths, so
+    // what slang says of them would only bury that.
+    if (!options.interfaces.empty()) {
+        StandInInstances instances(options.interfaces);
+        compilation.getRoot().visit(instances);
+        for (const StandInInstances::Refusal& refusal : instances.refusals) {
+            diagnostics.report(DiagCode::UnsupportedConstruct, locationOf(refusal.location),
+                               refusalOf(refusal.unit, refusal.parameter));
+        }
+        refused = !instances.refusals.empty();
+        hasError = refused;
+    }
 
     // A defparam slang would read at another width than its value's is refused, by name.
     for (const MistypedDefParam& defparam : mistypedDefParams(compilation.getRoot())) {
@@ -3337,7 +3427,7 @@ std::unique_ptr<eir::Design> analyse(const Options& options, SourceManager& sour
     for (const slang::Diagnostic& diagnostic : slangDiagnostics) {
         const slang::DiagnosticSeverity severity =
             slangEngine.getSeverity(diagnostic.code, diagnostic.location);
-        if (severity == slang::DiagnosticSeverity::Ignored) continue;
+        if (severity == slang::DiagnosticSeverity::Ignored || refused) continue;
 
         // A request's module leaves the ports of what it instantiates open, which the instances
         // asking for it connect.

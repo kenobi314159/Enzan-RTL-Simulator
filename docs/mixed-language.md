@@ -34,10 +34,17 @@ depends on generics takes the width a translation for the instance's values give
 the analysis a second round; a hierarchy that keeps asking for new specialisations through both
 languages is stopped after eight rounds (ENZ6030).
 
-A parameter or a generic crosses when it is an integer, a `bit`, `boolean` or `std_ulogic`, a
-vector of these, a string, or a real; a `boolean` meeting a parameter that takes a string crosses
-as `"TRUE"` or `"FALSE"`, which is how vendors' models write one. Any other kind of generic set
-from SystemVerilog is refused (ENZ2005).
+A parameter or a generic crosses when it is an integer, a `bit`, `boolean` or `std_ulogic`, a vector
+of these, a string, or a real, and from SystemVerilog an unpacked array of any of these, whose left
+element is the VHDL array's left one; a `boolean` meeting a parameter that takes a string crosses as
+`"TRUE"` or `"FALSE"`, which is how vendors' models write one. A VHDL array of `boolean`, `bit` or
+`std_ulogic` takes a vector or an unpacked array of bits. The array has a type of its own in
+SystemVerilog, a parameter's or a cast's: a bare `'{1, 2}` in the instance has none. Any other kind
+of generic set from SystemVerilog, a record or a multidimensional array say, is refused by name
+(ENZ1004), and so is a value outside the range of the generic's type (ENZ2001).
+
+A generic SystemVerilog leaves alone has the default VHDL computes for the instance, from the values
+of the generics before it.
 
 ## Ports across the boundary
 

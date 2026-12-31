@@ -819,7 +819,10 @@ language's unit names a placeholder and asks the other frontend for the unit its
 the session links the two by port name.
 
 - SystemVerilog instantiates a VHDL entity by its name, the entity's interface given to slang as the
-  module it would otherwise not find, so that the instance type-checks. The architecture is the
+  module it would otherwise not find, so that the instance type-checks. A generic the instance
+  leaves alone is asked for as left alone, never as a value, since its default may be computed from
+  the generics before it; that and arrays of any type are why a system function of that module, and
+  no expression in it, finds the widths of the ports for the instance's values. The architecture is the
   entity's default one, since choosing another takes a `config`, which Enzan does not read.
 - VHDL instantiates a SystemVerilog module through a component of the module's name, bound to the
   module when no entity of that name exists — the default binding of IEEE 1076 extended to the other

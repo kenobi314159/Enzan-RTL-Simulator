@@ -3289,25 +3289,31 @@ TEST_F(FrontendTest, AnInstanceOfAnotherLanguagesUnitAsksForItWithItsValues) {
                     .fourState = false,
                     .isSigned = true}},
          .widths = {
-             {.values = {"8", "\"f\""}, .ports = {{.bits = 1}, {.bits = 8}, {.bits = 32}}}}});
+             {.values = {"default", "default"}, .ports = {{.bits = 1}, {.bits = 8}, {.bits = 32}}},
+             {.values = {"8", "default"}, .ports = {{.bits = 1}, {.bits = 8}, {.bits = 32}}}}});
     const std::unique_ptr<Design> design = analyse(R"(
         module top;
             logic clk;
             logic [7:0] d;
-            int n, m, k;
+            int n, m, m2, k;
             Fifo u (.Clk(clk), .Din(d), .Count(n));
             Fifo #(.Width(8)) v (.Clk(clk), .Din(d), .Count(m));
+            Fifo t (.Clk(clk), .Din(d), .Count(m2));
             Fifo #(.Width(4), .Name("g")) w (.Clk(clk), .Din(d[3:0]), .Count(k));
         endmodule
 )");
     ASSERT_NE(design, nullptr) << consumer.messages.front();
 
-    ASSERT_EQ(asked.size(), 2U) << "u and v ask for the same";
+    ASSERT_EQ(asked.size(), 3U) << "u and t ask for the same";
     EXPECT_EQ(asked[0].unit, "Fifo");
     using Parameter = enzan::eir::UnitRequest::Parameter;
-    EXPECT_EQ(asked[0].parameters, (std::vector<Parameter>{{.name = "Width", .value = "8"},
-                                                           {.name = "Name", .value = "\"f\""}}));
-    EXPECT_EQ(asked[1].parameters, (std::vector<Parameter>{{.name = "Width", .value = "4"},
+    EXPECT_EQ(asked[0].parameters, (std::vector<Parameter>{{.name = "Width", .value = "default"},
+                                                           {.name = "Name", .value = "default"}}))
+        << "a default is the other language's to compute";
+    EXPECT_EQ(asked[1].parameters, (std::vector<Parameter>{{.name = "Width", .value = "8"},
+                                                           {.name = "Name", .value = "default"}}))
+        << "whatever the default is";
+    EXPECT_EQ(asked[2].parameters, (std::vector<Parameter>{{.name = "Width", .value = "4"},
                                                            {.name = "Name", .value = "\"g\""}}));
     ASSERT_EQ(asked[0].ports.size(), 3U);
     EXPECT_EQ(asked[0].ports[2].name, "Count");
@@ -3317,15 +3323,16 @@ TEST_F(FrontendTest, AnInstanceOfAnotherLanguagesUnitAsksForItWithItsValues) {
     EXPECT_EQ(design->size(), 1U);
     const ModuleDefinition* top = design->findModule("top");
     ASSERT_NE(top, nullptr);
-    ASSERT_EQ(top->instances.size(), 3U);
+    ASSERT_EQ(top->instances.size(), 4U);
     EXPECT_EQ(top->instances[0].definitionName, asked[0].placeholder);
-    EXPECT_EQ(top->instances[1].definitionName, asked[0].placeholder);
-    EXPECT_EQ(top->instances[2].definitionName, asked[1].placeholder);
+    EXPECT_EQ(top->instances[1].definitionName, asked[1].placeholder);
+    EXPECT_EQ(top->instances[2].definitionName, asked[0].placeholder);
+    EXPECT_EQ(top->instances[3].definitionName, asked[2].placeholder);
     const Instance& u = top->instances[0];
     ASSERT_EQ(u.connections.size(), 3U);
     EXPECT_EQ(u.connections[1].portIndex, 1U);
     EXPECT_EQ(top->objects[u.connections[1].objectIndex].name, "d")
-        << "the row for the width 8 makes Din as wide as d";
+        << "the row for the defaults makes Din as wide as d";
 
     // No row is for the width 4 yet, so w's ports are one bit until an analysis with one.
     EXPECT_EQ(consumer.messages,
@@ -3388,7 +3395,62 @@ TEST_F(FrontendTest, ARealParameterOfAnotherLanguagesUnitIsAskedForAsAReal) {
     ASSERT_NE(design, nullptr) << consumer.messages.front();
     ASSERT_EQ(asked.size(), 2U);
     EXPECT_EQ(asked[0].parameters[0].value, "100000000.0");
-    EXPECT_EQ(asked[1].parameters[0].value, "19200.0");
+    EXPECT_EQ(asked[1].parameters[0].value, "default");
+}
+
+TEST_F(FrontendTest, AnUnpackedArrayParameterIsAskedForAsAnArrayOfItsElements) {
+    using Kind = enzan::eir::UnitInterface::Kind;
+    interfaces.push_back(
+        {.name = "decoder",
+         .parameters = {{.name = "Bases", .kind = Kind::LogicVector, .value = "0", .dimensions = 1},
+                        {.name = "Weights", .kind = Kind::Integer, .value = "0", .dimensions = 1},
+                        {.name = "Used", .kind = Kind::BitVector, .value = "1'b0"}},
+         .ports = {},
+         .widths = {}});
+    const std::unique_ptr<Design> design = analyse(R"(
+        module top;
+            localparam logic [3:0] BASES [2] = '{4'b01xz, 4'b1111};
+            localparam int WEIGHTS [1:0] = '{-5, 6};
+            localparam bit USED [2:0] = '{1, 0, 0};
+            decoder #(.Bases(BASES), .Weights(WEIGHTS), .Used(USED)) u ();
+        endmodule
+)");
+    ASSERT_NE(design, nullptr) << consumer.messages.front();
+    ASSERT_EQ(asked.size(), 1U);
+    ASSERT_EQ(asked[0].parameters.size(), 3U);
+    EXPECT_EQ(asked[0].parameters[0].value, "'{4'b01xz, 4'b1111}");
+    EXPECT_EQ(asked[0].parameters[1].value, "'{-5, 6}");
+    EXPECT_EQ(asked[0].parameters[2].value, "3'b100") << "a vector's bits, its left one first";
+}
+
+TEST_F(FrontendTest, AParameterNoGenericCanTakeIsRefusedByName) {
+    // Of a record's generic, which no value of SystemVerilog sets; one left alone is no error.
+    // What else would be said of an instance whose ports have no widths yet is not.
+    using Kind = enzan::eir::UnitInterface::Kind;
+    using enzan::eir::PortDirection;
+    interfaces.push_back({.name = "decoder",
+                          .parameters = {{.name = "Limit", .kind = Kind::Other, .value = "0"}},
+                          .ports = {{.name = "Words",
+                                     .direction = PortDirection::Input,
+                                     .fourState = true,
+                                     .isSigned = false,
+                                     .unpacked = true}},
+                          .widths = {}});
+    EXPECT_EQ(analyse(R"(
+        module top;
+            logic [7:0] words [0:3];
+            decoder #(.Limit(3)) u (.Words(words));
+        endmodule
+)"),
+              nullptr);
+    ASSERT_EQ(consumer.messages.size(), 1U);
+    EXPECT_NE(consumer.messages[0].find("'Limit' of 'decoder'"), std::string::npos)
+        << consumer.messages[0];
+
+    consumer.messages.clear();
+    interfaces[0].ports.clear();
+    EXPECT_NE(analyse("module top; decoder u (); endmodule"), nullptr);
+    EXPECT_TRUE(consumer.messages.empty());
 }
 
 TEST_F(FrontendTest, AScalarRealPortOfAnotherLanguageKeepsItsType) {

@@ -2730,7 +2730,7 @@ end architecture;
 
 TEST_F(VhdlDesignTest, AnEntitySystemVerilogInstantiatesIsDescribedWithItsNamesAsDeclared) {
     // Its generics and ports in the case written, which SystemVerilog names them in; a generic no
-    // parameter can hold is left out.
+    // parameter can hold is said to be one, so that setting it is refused.
     described = {"FIFO"};
     onlyRequested = true;
     const std::unique_ptr<enzan::eir::Design> design = translate(InstantiatedFromSystemVerilog);
@@ -2747,7 +2747,8 @@ TEST_F(VhdlDesignTest, AnEntitySystemVerilogInstantiatesIsDescribedWithItsNamesA
                   {.name = "Name", .kind = Kind::String, .length = 0, .value = "\"f\""},
                   {.name = "Init", .kind = Kind::LogicVector, .length = 4, .value = "4'b01zx"},
                   {.name = "Flag", .kind = Kind::Bit, .length = 0, .value = "1'b0"},
-                  {.name = "Level", .kind = Kind::Logic, .length = 0, .value = "1'b1"}}));
+                  {.name = "Level", .kind = Kind::Logic, .length = 0, .value = "1'b1"},
+                  {.name = "Period", .kind = Kind::Other, .length = 0, .value = "0"}}));
     using enzan::eir::PortDirection;
     using Port = enzan::eir::UnitInterface::Port;
     EXPECT_EQ(unit.ports, (std::vector<Port>{{.name = "Clk",
@@ -2847,6 +2848,76 @@ TEST_F(VhdlDesignTest, AValueNoValueOfTheGenericsTypeIsRefused) {
     const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
     ASSERT_NE(refused, nullptr) << transcript();
     EXPECT_NE(refused->message.find("'init'"), std::string::npos) << refused->message;
+}
+
+TEST_F(VhdlDesignTest, ADefaultIsComputedFromTheValuesSystemVerilogSets) {
+    // `twice` is 6 for a `width` of 3, and not the 8 it is for the default width: the port tells.
+    entityRequests.push_back(
+        {.placeholder = "p",
+         .unit = "sized",
+         .parameters = {{.name = "width", .value = "3"}, {.name = "twice", .value = "default"}},
+         .ports = {}});
+    onlyRequested = true;
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity sized is
+  generic (width : integer := 4; twice : integer := width * 2);
+  port (data : in bit_vector(twice - 1 downto 0));
+end entity;
+architecture a of sized is begin end architecture;
+)");
+    ASSERT_NE(design, nullptr) << transcript();
+    ASSERT_EQ(exchange.answers.size(), 1U);
+    const enzan::eir::ModuleDefinition* sized = design->findModule(exchange.answers[0]);
+    ASSERT_NE(sized, nullptr);
+    ASSERT_EQ(sized->ports.size(), 1U);
+    const enzan::eir::VhdlType& type =
+        sized->vhdlTypes.at(sized->objects[sized->ports[0].objectIndex].vhdlType);
+    ASSERT_EQ(type.ranges.size(), 1U);
+    EXPECT_EQ(type.ranges[0].left, 5);
+}
+
+TEST_F(VhdlDesignTest, AnArrayThatIsNoValueOfTheGenericIsRefused) {
+    // Too short; of vectors of another length; not an array of vectors; and of an integer its
+    // element type does not hold, which is said as a range.
+    constexpr std::string_view Source = R"(
+package types is
+  type vectors is array (natural range <>) of bit_vector(3 downto 0);
+  type naturals is array (natural range <>) of natural;
+end package;
+use work.types.all;
+entity decoder is
+  generic (bases : vectors(0 to 1) := (others => "0000"); weights : naturals := (0 => 1);
+           ports : natural := 1);
+end entity;
+architecture a of decoder is begin end architecture;
+)";
+
+    struct Case {
+        std::string name;
+        std::string value;
+        DiagCode code;
+    };
+
+    const std::vector<Case> cases{
+        {.name = "bases", .value = "'{4'b0000}", .code = DiagCode::VhdlUnsupported},
+        {.name = "bases", .value = "'{4'b0000, 5'b00000}", .code = DiagCode::VhdlUnsupported},
+        {.name = "bases", .value = "'{1, 2}", .code = DiagCode::VhdlUnsupported},
+        {.name = "weights", .value = "'{1, -2}", .code = DiagCode::VhdlError},
+        {.name = "ports", .value = "-1", .code = DiagCode::VhdlError},
+    };
+    for (const Case& one : cases) {
+        entityRequests = {{.placeholder = "p",
+                           .unit = "decoder",
+                           .parameters = {{.name = one.name, .value = one.value}},
+                           .ports = {}}};
+        onlyRequested = true;
+        consumer.received.clear();
+        EXPECT_EQ(translate(Source), nullptr) << one.value;
+        const Diagnostic* refused = first(one.code);
+        ASSERT_NE(refused, nullptr) << one.value << transcript();
+        EXPECT_NE(refused->message.find("'" + one.name + "'"), std::string::npos)
+            << refused->message;
+    }
 }
 
 TEST_F(VhdlDesignTest, AGenericSystemVerilogLeavesWithoutADefaultIsRefused) {

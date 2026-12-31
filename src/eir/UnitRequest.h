@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace enzan::eir {
@@ -14,8 +15,14 @@ namespace enzan::eir {
 // A value crosses between the frontends as a SystemVerilog literal of one of the forms both read:
 // an integer in decimal, `-5`, sized and signed beyond 32 bits, `64'sd5000000000`; one bit,
 // `1'b0`, `1'b1`, `1'bx` or `1'bz`; a vector, `4'b01xz`, its left element first; a string,
-// `"a\"b"`, with `\"`, `\\` and `\ooo` as its escapes; or a real, with a point or an exponent,
-// `19200.0` or `1e+08`, its digits enough to give the double it is.
+// `"a\"b"`, with `\"`, `\\` and `\ooo` as its escapes; a real, with a point or an exponent,
+// `19200.0` or `1e+08`, its digits enough to give the double it is; or an array of any of these or
+// of arrays, `'{8'b00001111, 8'b11110000}`, its left element first.
+//
+// A VHDL generic an instance leaves alone crosses as `UnitDefault` rather than as a value: its
+// default may be computed from the generics before it, as `B : integer := A * 2` is, so only the
+// translation for the instance's values knows it.
+inline constexpr std::string_view UnitDefault = "default";
 
 /// `value` as a real literal of that form.
 std::string realLiteral(double value);
@@ -85,8 +92,18 @@ struct UnitInterface {
     /// The unit's name as the instantiating language spells it.
     std::string name;
 
-    /// What a parameter holds. A `boolean` is a bit.
-    enum class Kind : std::uint8_t { Integer, Bit, Logic, BitVector, LogicVector, String, Real };
+    /// What a parameter holds. A `boolean` is a bit, and `Other` is what no SystemVerilog
+    /// parameter can give, a record say, which an instance can only leave at its default.
+    enum class Kind : std::uint8_t {
+        Integer,
+        Bit,
+        Logic,
+        BitVector,
+        LogicVector,
+        String,
+        Real,
+        Other
+    };
 
     struct Parameter {
         std::string name;
@@ -95,8 +112,13 @@ struct UnitInterface {
         /// A vector's length, or 0 when the value gives it.
         std::uint32_t length = 0;
 
-        /// The value when an instance sets none, as a literal; nothing when it must set one.
+        /// Nothing when an instance must set a value; otherwise a literal of the kind, the
+        /// default where it is computed from no other parameter. An instance setting none asks
+        /// for `UnitDefault`, not for this.
         std::optional<std::string> value;
+
+        /// How many dimensions of an unpacked array of `kind` the parameter has.
+        std::uint8_t dimensions = 0;
 
         friend bool operator==(const Parameter&, const Parameter&) = default;
     };
@@ -129,7 +151,8 @@ struct UnitInterface {
         friend bool operator==(const PortWidth&, const PortWidth&) = default;
     };
 
-    /// Each port's width, in order, for each parameter's value, as a literal, in order.
+    /// Each port's width, in order, for each parameter's value, as a literal or `UnitDefault`, in
+    /// order.
     struct Widths {
         std::vector<std::string> values;
         std::vector<PortWidth> ports;

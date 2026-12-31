@@ -319,6 +319,68 @@ std::optional<eir::UnitInterface::Kind> kindOf(type_t type) {
     return *elements == Kind::Bit ? Kind::BitVector : Kind::LogicVector;
 }
 
+/// Says in `parameter` what a generic of `type` is as a SystemVerilog parameter: an array of bits
+/// is a vector, and one of anything else that crosses, vectors or integers say, an unpacked array.
+void setKind(eir::UnitInterface::Parameter& parameter, type_t type) {
+    if (const std::optional<eir::UnitInterface::Kind> kind = kindOf(type)) {
+        parameter.kind = *kind;
+    } else if (type_is_array(type) && dimension_of(type) == 1) {
+        setKind(parameter, type_elem(type));
+        ++parameter.dimensions;
+    } else {
+        parameter.kind = eir::UnitInterface::Kind::Other;
+    }
+}
+
+/// A literal `parameter` can be declared with, standing for a default that is not known until an
+/// instance's other values are, or that no literal is.
+std::string standInLiteral(const eir::UnitInterface::Parameter& parameter) {
+    using Kind = eir::UnitInterface::Kind;
+    if (parameter.dimensions != 0) return "0";
+    switch (parameter.kind) {
+    case Kind::Real: return "0.0";
+    case Kind::String: return "\"\"";
+    case Kind::Integer:
+    case Kind::Other: return "0";
+    case Kind::Bit:
+    case Kind::Logic:
+    case Kind::BitVector:
+    case Kind::LogicVector: break;
+    }
+    return "1'b0";
+}
+
+/// The elements of an array literal (`eir::UnitRequest`), `'{8'b1, 8'b0}`, each a literal, left
+/// first; nothing when it is not one.
+std::optional<std::vector<std::string_view>> arrayLiteral(std::string_view text) {
+    if (!text.starts_with("'{") || !text.ends_with('}')) return std::nullopt;
+    text = text.substr(2, text.size() - 3);
+    std::vector<std::string_view> elements;
+    std::size_t start = 0;
+    unsigned depth = 0;
+    bool quoted = false;
+    for (std::size_t at = 0; at < text.size(); ++at) {
+        if (quoted) {
+            if (text[at] == '\\') {
+                ++at;
+            } else if (text[at] == '"') {
+                quoted = false;
+            }
+        } else if (text[at] == '"') {
+            quoted = true;
+        } else if (text[at] == '{') {
+            ++depth;
+        } else if (text[at] == '}') {
+            --depth;
+        } else if (text[at] == ',' && depth == 0) {
+            elements.push_back(text.substr(start, at - start));
+            start = at + 2;
+        }
+    }
+    elements.push_back(text.substr(std::min(start, text.size())));
+    return elements;
+}
+
 /// Whether a value of `type` has a `std_ulogic` in it, which makes it four-state in SystemVerilog.
 bool holdsLogic(type_t type) {
     if (type_is_array(type)) return holdsLogic(type_elem(type));
@@ -1369,6 +1431,26 @@ public:
             unsupported(generic, "a generic that is not a constant");
             return false;
         }
+        if (foldGeneric(bound, generic, actual, scope)) return true;
+        type_t type = tree_type(generic);
+        if (actual != nullptr
+            && (type_is_scalar(type) || type_is_array(type) || type_is_record(type))) {
+            uncomputed(
+                generic,
+                std::format("the value of the generic '{}'", simpleName(tree_ident(generic))),
+                trace);
+            return false;
+        }
+        unsupported(generic, std::format("the value of the generic '{}', which is not a static "
+                                         "value of a scalar, array or record type",
+                                         simpleName(tree_ident(generic))));
+        return false;
+    }
+
+    /// Binds `generic` to the value of `actual`, folded in `scope`; false, reporting nothing, when
+    /// it is not one the adapter can fold.
+    static bool foldGeneric(Folder& bound, tree_t generic, tree_t actual, const Folder& scope) {
+        if (tree_class(generic) != C_CONSTANT) return false;
         type_t type = tree_type(generic);
         if (actual != nullptr && type_is_array(type)) {
             // An array generic of an unconstrained type takes its actual's bounds. A null one,
@@ -1404,17 +1486,6 @@ public:
                 return true;
             }
         }
-        if (actual != nullptr
-            && (type_is_scalar(type) || type_is_array(type) || type_is_record(type))) {
-            uncomputed(
-                generic,
-                std::format("the value of the generic '{}'", simpleName(tree_ident(generic))),
-                trace);
-            return false;
-        }
-        unsupported(generic, std::format("the value of the generic '{}', which is not a static "
-                                         "value of a scalar, array or record type",
-                                         simpleName(tree_ident(generic))));
         return false;
     }
 
@@ -1829,7 +1900,7 @@ private:
                 std::ranges::find_if(values, [&name](const eir::UnitRequest::Parameter& value) {
                     return equalsIgnoringCase(value.name, name);
                 });
-            if (given == values.end()) {
+            if (given == values.end() || given->value == eir::UnitDefault) {
                 if (!tree_has_value(generic)) {
                     engine.report(DiagCode::VhdlError, locate(generic),
                                   std::format("the generic '{}' of '{}' has no default, and the "
@@ -1840,59 +1911,184 @@ private:
                 if (!bindGeneric(bound, generic, tree_value(generic), bound)) return std::nullopt;
                 continue;
             }
-            if (!bindLiteral(bound, generic, given->value)) {
+            switch (bindLiteral(bound, generic, given->value)) {
+            case Override::Bound: break;
+            case Override::NotOfItsType:
                 unsupported(generic, std::format("setting the generic '{}' to SystemVerilog's {}",
                                                  name, given->value));
+                return std::nullopt;
+            case Override::OutOfRange:
+                engine.report(DiagCode::VhdlError, locate(generic),
+                              std::format("the value {} SystemVerilog gives the generic '{}' is "
+                                          "outside the range of its type {}",
+                                          given->value, name,
+                                          lowered(type_pp(tree_type(generic)))));
                 return std::nullopt;
             }
         }
         return bound;
     }
 
-    /// Binds `generic` to the value of `text`, a literal (`eir::UnitRequest`); false when it is not
-    /// a value of the generic's type.
-    static bool bindLiteral(Folder& bound, tree_t generic, std::string_view text) {
-        type_t type = tree_type(generic);
-        if (type_is_integer(type)) {
-            const std::optional<std::int64_t> value = integerLiteral(text);
-            if (value) bound.bind(generic, *value);
-            return value.has_value();
-        }
-        if (type_is_real(type) && !type_is_array(type)) {
-            // Folded as the bits of the double, as the folder holds a real.
-            const std::optional<double> value = realOf(text);
-            if (value) bound.bind(generic, std::bit_cast<std::int64_t>(*value));
-            return value.has_value();
-        }
-        if (type_is_enum(type)) {
-            const std::optional<std::string> bits = bitsLiteral(text);
-            if (!bits || bits->size() != 1) return false;
-            const std::optional<std::uint64_t> position = positionOf(type, bits->front());
-            if (position) bound.bind(generic, static_cast<std::int64_t>(*position));
-            return position.has_value();
-        }
-        if (!type_is_array(type) || dimension_of(type) != 1) return false;
+    /// What became of a value a generic is given from outside VHDL, by SystemVerilog or by the
+    /// command line.
+    enum class Override : std::uint8_t { Bound, NotOfItsType, OutOfRange };
 
-        // An array's elements, left first, as positions of its element type's values: a string's
-        // characters are their codes, as `character`'s positions are.
-        type_t element = type_elem(type);
+    /// The value of a scalar of `type` a literal (`eir::UnitRequest`) is, as the folder holds it: a
+    /// real as the bits of its double, and an enumeration's as its position. Nothing when it is
+    /// not one of the type.
+    static std::optional<std::int64_t> scalarLiteral(type_t type, std::string_view text) {
+        if (type_is_integer(type)) return integerLiteral(text);
+        if (type_is_array(type)) return std::nullopt;
+        if (type_is_real(type)) {
+            const std::optional<double> value = realOf(text);
+            if (!value) return std::nullopt;
+            return std::bit_cast<std::int64_t>(*value);
+        }
+        if (!type_is_enum(type)) return std::nullopt;
+        const std::optional<std::string> bits = bitsLiteral(text);
+        if (!bits || bits->size() != 1) return std::nullopt;
+        const std::optional<std::uint64_t> position = positionOf(type, bits->front());
+        if (!position) return std::nullopt;
+        return static_cast<std::int64_t>(*position);
+    }
+
+    /// Whether `value` is outside the range of `type`, an integer's.
+    static bool outOfRange(type_t type, std::int64_t value) {
+        if (!type_is_integer(type)) return false;
+        const std::optional<Folder::Range> range = Folder().rangeOf(type);
+        return range
+               && (value < std::min(range->left, range->right)
+                   || value > std::max(range->left, range->right));
+    }
+
+    /// Binds `generic` to the value of `text`, a literal (`eir::UnitRequest`).
+    static Override bindLiteral(Folder& bound, tree_t generic, std::string_view text) {
+        type_t type = tree_type(generic);
+        if (!type_is_array(type)) {
+            const std::optional<std::int64_t> value = scalarLiteral(type, text);
+            if (!value) return Override::NotOfItsType;
+            if (outOfRange(type, *value)) return Override::OutOfRange;
+            bound.bind(generic, *value);
+            return Override::Bound;
+        }
+        if (dimension_of(type) != 1) return Override::NotOfItsType;
+        if (text.starts_with("'{")) return bindArray(bound, generic, text);
+        const std::optional<std::vector<std::uint64_t>> positions =
+            positionsOf(type_elem(type), text);
+        return positions && bindPositions(bound, generic, *positions) ? Override::Bound
+                                                                      : Override::NotOfItsType;
+    }
+
+    /// The elements of a string or a vector literal, left first, as positions of the values of
+    /// `element`: a string's characters are their codes, as `character`'s positions are.
+    static std::optional<std::vector<std::uint64_t>> positionsOf(type_t element,
+                                                                 std::string_view text) {
         std::vector<std::uint64_t> positions;
         if (text.starts_with('"')) {
-            if (baseName(element) != "STD.STANDARD.CHARACTER") return false;
+            if (baseName(element) != "STD.STANDARD.CHARACTER") return std::nullopt;
             const std::optional<std::string> characters = stringLiteral(text);
-            if (!characters) return false;
+            if (!characters) return std::nullopt;
             for (const char character : *characters)
                 positions.push_back(static_cast<unsigned char>(character));
-        } else {
-            const std::optional<std::string> bits = bitsLiteral(text);
-            if (!type_is_enum(element) || !bits) return false;
-            for (const char bit : *bits) {
-                const std::optional<std::uint64_t> position = positionOf(element, bit);
-                if (!position) return false;
-                positions.push_back(*position);
-            }
+            return positions;
         }
-        return bindPositions(bound, generic, positions);
+        const std::optional<std::string> bits = bitsLiteral(text);
+        if (!type_is_enum(element) || !bits) return std::nullopt;
+        for (const char bit : *bits) {
+            const std::optional<std::uint64_t> position = positionOf(element, bit);
+            if (!position) return std::nullopt;
+            positions.push_back(*position);
+        }
+        return positions;
+    }
+
+    /// The bounds an array of `type` has when its value, of `count` elements, gives them: from
+    /// the left of its index subtype in the direction it runs, as a string literal's are (IEEE
+    /// 1076 section 9.3.2).
+    static std::optional<Folder::Range> boundsFor(type_t type, std::size_t count) {
+        const std::optional<Folder::Range> index =
+            Folder().rangeOf(type_index(type_base_recur(type), 0));
+        if (!index) return std::nullopt;
+        const auto last = static_cast<std::int64_t>(count) - 1;
+        return Folder::Range{.left = index->left,
+                             .right = index->ascending ? index->left + last : index->left - last,
+                             .ascending = index->ascending};
+    }
+
+    /// Binds `generic`, of a one-dimensional array type, to the value of `text`, an array literal:
+    /// each index its type leaves open, its own and its elements', as long as the literal is there.
+    static Override bindArray(Folder& bound, tree_t generic, std::string_view text) {
+        type_t type = tree_type(generic);
+        std::optional<Layout> layout = layoutOf(type, bound);
+        if (!layout) {
+            Folder::Ranges bounds;
+            std::string_view level = text;
+            for (type_t at = type; type_is_array(at); at = type_elem(at)) {
+                if (dimension_of(at) != 1) return Override::NotOfItsType;
+                std::size_t count = 0;
+                const std::optional<std::vector<std::string_view>> elements = arrayLiteral(level);
+                if (elements) {
+                    count = elements->size();
+                } else if (const auto positions = positionsOf(type_elem(at), level)) {
+                    count = positions->size();
+                } else {
+                    return Override::NotOfItsType;
+                }
+                std::optional<Folder::Range> own = bound.rangeOf(at);
+                if (!own) own = boundsFor(at, count);
+                if (!own) return Override::NotOfItsType;
+                bounds.push_back(*own);
+                if (elements) level = elements->front();
+            }
+            const Folder::Ranges inner(bounds.begin() + 1, bounds.end());
+            layout = arrayLayout(bounds.front(), type_elem(type), bound, {}, inner);
+            if (!layout) return Override::NotOfItsType;
+            bound.bindBounds(generic, bounds.front());
+            if (!inner.empty()) bound.bindElementBounds(generic, inner);
+        }
+        eir::BitVector bits = eir::BitVector::filled(layout->storage.bitWidth(), eir::Logic::Zero);
+        const Override result = placeLiteral(bits, 0, type, *layout, text);
+        if (result == Override::Bound) bound.bindComposite(generic, std::move(bits));
+        return result;
+    }
+
+    /// Writes the value of `text`, of `type` laid out as `layout`, at `offset` of `bits`.
+    static Override placeLiteral(eir::BitVector& bits, std::uint32_t offset, type_t type,
+                                 const Layout& layout, std::string_view text) {
+        if (!layout.isArray()) {
+            const std::optional<std::int64_t> value = scalarLiteral(type, text);
+            if (!value) return Override::NotOfItsType;
+            if (outOfRange(type, *value)) return Override::OutOfRange;
+            eir::bitops::assignPartAt(bits.mutableRef(), encode(*value, layout.storage).ref(),
+                                      offset);
+            return Override::Bound;
+        }
+
+        type_t element = type_elem(type);
+        const auto at = [&](std::size_t index, std::size_t count) {
+            return offset + static_cast<std::uint32_t>(count - 1 - index) * layout.elementBits;
+        };
+        if (const std::optional<std::vector<std::string_view>> elements = arrayLiteral(text)) {
+            const std::size_t count = elements->size();
+            if (!layout.element || std::cmp_not_equal(layout.index.length(), count))
+                return Override::NotOfItsType;
+            for (std::size_t index = 0; index < count; ++index) {
+                const Override result = placeLiteral(bits, at(index, count), element,
+                                                     *layout.element, (*elements)[index]);
+                if (result != Override::Bound) return result;
+            }
+            return Override::Bound;
+        }
+        const std::optional<std::vector<std::uint64_t>> positions = positionsOf(element, text);
+        if (!positions || std::cmp_not_equal(layout.index.length(), positions->size()))
+            return Override::NotOfItsType;
+        for (std::size_t index = 0; index < positions->size(); ++index) {
+            eir::bitops::assignPartAt(
+                bits.mutableRef(),
+                eir::BitVector::fromUInt64((*positions)[index], layout.elementBits).ref(),
+                at(index, positions->size()));
+        }
+        return Override::Bound;
     }
 
     /// Binds `generic`, of a one-dimensional array type, to the elements at `positions` of its
@@ -1902,23 +2098,15 @@ private:
         type_t type = tree_type(generic);
         type_t element = type_elem(type);
 
-        // Its subtype's bounds, or for an unconstrained type the literal's, from the left of its
-        // index subtype in the direction it runs, as a string literal's are (IEEE 1076 section
-        // 9.3.2).
+        // Its subtype's bounds, or for an unconstrained type the literal's.
         std::optional<Layout> layout = layoutOf(type, bound);
         if (!layout) {
-            const std::optional<Folder::Range> index =
-                Folder().rangeOf(type_index(type_base_recur(type), 0));
-            if (!index) return false;
-            const auto last = static_cast<std::int64_t>(positions.size()) - 1;
-            const Folder::Range bounds{.left = index->left,
-                                       .right = index->ascending ? index->left + last
-                                                                 : index->left - last,
-                                       .ascending = index->ascending};
-            bound.bindBounds(generic, bounds);
+            const std::optional<Folder::Range> bounds = boundsFor(type, positions.size());
+            if (!bounds) return false;
+            bound.bindBounds(generic, *bounds);
             // A null one, `""` most often, holds nothing, and its bounds are all it has.
             if (positions.empty()) return true;
-            layout = arrayLayout(bounds, element, bound);
+            layout = arrayLayout(*bounds, element, bound);
         }
         if (!layout || !layout->isArray()
             || layout->index.length() != static_cast<std::int64_t>(positions.size()))
@@ -1933,9 +2121,6 @@ private:
         bound.bindComposite(generic, std::move(bits));
         return true;
     }
-
-    /// What became of a value the command line gives a generic.
-    enum class Override : std::uint8_t { Bound, NotOfItsType, OutOfRange };
 
     /// Binds `generic` to `text`, read as NVC's and GHDL's `-g` read a value of its type: an
     /// integer, a real, a physical value with its unit, an enumeration literal, or the elements of
@@ -2016,32 +2201,37 @@ private:
     }
 
     /// The interface of the entity SystemVerilog names `name`, which it is checked against as a
-    /// module of that name, or nothing when no entity has the name. A generic no SystemVerilog
-    /// parameter can hold is left out, so that one can only take its default.
+    /// module of that name, or nothing when no entity has the name.
     std::optional<eir::UnitInterface> describe(const std::string& name) {
         tree_t entity = entityNamed(name);
         if (entity == nullptr) return std::nullopt;
         eir::UnitInterface unit{.name = name, .parameters = {}, .ports = {}, .widths = {}};
 
         // The defaults, each folded where the generics before it are bound, as an instance setting
-        // none folds them.
+        // none folds them. One that cannot be is no error: every instance may set it.
         Folder defaults;
         bool folding = true;
         for (unsigned index = 0; index < tree_generics(entity); ++index) {
             tree_t generic = tree_generic(entity, index);
             type_t type = tree_type(generic);
-            const std::optional<eir::UnitInterface::Kind> kind = kindOf(type);
             folding = folding && tree_has_value(generic)
-                      && bindGeneric(defaults, generic, tree_value(generic), defaults);
-            if (!kind) continue;
+                      && foldGeneric(defaults, generic, tree_value(generic), defaults);
 
-            eir::UnitInterface::Parameter parameter{
-                .name = declaredName(generic), .kind = *kind, .length = 0, .value = std::nullopt};
-            if (type_is_array(type) && *kind != eir::UnitInterface::Kind::String) {
+            eir::UnitInterface::Parameter parameter{.name = declaredName(generic),
+                                                    .kind = eir::UnitInterface::Kind::Integer,
+                                                    .length = 0,
+                                                    .value = std::nullopt};
+            setKind(parameter, type);
+            if (parameter.dimensions == 0
+                && (parameter.kind == eir::UnitInterface::Kind::BitVector
+                    || parameter.kind == eir::UnitInterface::Kind::LogicVector)) {
                 if (const std::optional<Layout> layout = layoutOf(type, Folder()))
                     parameter.length = static_cast<std::uint32_t>(layout->index.length());
             }
-            if (folding) parameter.value = systemVerilogLiteral(defaults, generic);
+            if (folding && parameter.dimensions == 0)
+                parameter.value = systemVerilogLiteral(defaults, generic);
+            if (tree_has_value(generic) && !parameter.value)
+                parameter.value = standInLiteral(parameter);
             unit.parameters.push_back(std::move(parameter));
         }
 
