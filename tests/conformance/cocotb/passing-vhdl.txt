@@ -25,6 +25,7 @@ test_indexing_warning
 test_inertial_writes
 test_iteration_mixedlang
 test_iteration_verilog
+test_iteration_vhdl
 test_kill_sim
 test_listing
 test_logic_array_indexing
@@ -61,6 +62,7 @@ test_verilator_timing_c
 test_verilator_timing_d
 test_verilog_access
 test_verilog_include_dirs
+test_vhdl_access
 test_vhdl_integer
 test_vhdl_libraries
 test_vhdl_libraries_multiple
