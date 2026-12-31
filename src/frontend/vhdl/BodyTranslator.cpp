@@ -2451,10 +2451,12 @@ std::optional<BodyTranslator::Value> BodyTranslator::callSubprogram(tree_t call,
 
     // A procedure may wait and assign signals, and a subprogram may take a signal and read its
     // attributes, neither of which a body of its own can do; nor can it reach the variables of
-    // the process that declares it. Those are inlined.
+    // the process that declares it, or open a file it is given. Those are inlined.
     bool inlineIt = tree_kind(calleeBody) == T_PROC_BODY;
-    for (unsigned index = 0; index < tree_ports(declaration); ++index)
-        inlineIt = inlineIt || tree_class(tree_port(declaration, index)) == C_SIGNAL;
+    for (unsigned index = 0; index < tree_ports(declaration); ++index) {
+        tree_t formal = tree_port(declaration, index);
+        inlineIt = inlineIt || tree_class(formal) == C_SIGNAL || type_is_file(tree_type(formal));
+    }
     // An association's copy, the other kind of process, declares nothing.
     if (isProcess && tree_kind(source) == T_PROCESS) {
         for (unsigned index = 0; index < tree_decls(source); ++index)
@@ -2607,6 +2609,14 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
             }
             if (unconstrained) bindings.bindBounds(formal, signal->layout.index);
             signals.emplace_back(formal, *signal);
+            continue;
+        }
+
+        // A file is its actual's, which opening or closing it here opens or closes.
+        if (type_is_file(formalType)) {
+            const std::optional<Value> file = fileDescriptor(actual);
+            if (!file) return std::nullopt;
+            parameters.emplace_back(formal, *file);
             continue;
         }
 

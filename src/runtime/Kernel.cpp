@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -1820,12 +1821,17 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
                     ? body.constant(compiled.location)
                     : frameAt(activation.frameOffset + compiled.location, compiled.bitWidth));
         };
-        const std::uint32_t opened =
-            openFile(text(0), descriptor.arguments.size() > 1 ? text(1) : std::string(),
-                     descriptor.location);
+        const std::string mode = descriptor.arguments.size() > 1 ? text(1) : std::string();
         std::ranges::fill(result.avalWords(), 0);
         std::ranges::fill(result.bvalWords(), 0);
-        result.aval()[0] = opened;
+        if (descriptor.arguments.size() > 2) {
+            const auto held = static_cast<std::uint32_t>(argument(2));
+            result.aval()[0] = openFileWithStatus(text(0), mode, held);
+        } else {
+            const std::uint32_t opened = openFile(text(0), mode);
+            if (opened == 0) reportNotOpened(text(0), mode, descriptor.location);
+            result.aval()[0] = opened;
+        }
         result.canonicalize();
         return;
     }
@@ -2260,46 +2266,57 @@ void Kernel::readMemory(std::span<const std::uint32_t> objectSignals,
     writeSignal(signalIndex, memory.ref());
 }
 
-std::uint32_t Kernel::openFile(const std::string& name, const std::string& mode,
-                               SourceLocation location) {
+std::uint32_t Kernel::openFile(const std::string& name, const std::string& mode) {
     // Writing, or reading, for `$fgetc` and for VHDL's textio.
     const bool channel = mode.empty();
     if (mode.starts_with('r')) {
         auto input = std::make_unique<std::ifstream>(name);
-        if (!input->is_open()) {
-            diagnostics.report(DiagCode::FileNotOpened, location, name, mode,
-                               "the file could not be opened");
-            return 0;
-        }
+        if (!input->is_open()) return 0;
         const std::uint32_t descriptor = 0x8000'0000U | nextFileNumber++;
         openFiles.push_back(
             OpenFile{.descriptor = descriptor, .stream = {}, .input = std::move(input)});
         return descriptor;
     }
-    if (!channel && !mode.starts_with('w') && !mode.starts_with('a')) {
-        diagnostics.report(DiagCode::FileNotOpened, location, name, mode,
-                           "reading a file with $fopen is not supported yet");
-        return 0;
-    }
-    if (channel && nextChannel > 30) {
-        diagnostics.report(DiagCode::FileNotOpened, location, name, mode,
-                           "all 30 channels of a multichannel descriptor are in use");
-        return 0;
-    }
+    if (!channel && !mode.starts_with('w') && !mode.starts_with('a')) return 0;
+    if (channel && nextChannel > LastChannel) return 0;
 
     auto stream = std::make_unique<std::ofstream>(
         name, mode.starts_with('a') ? std::ios::out | std::ios::app : std::ios::out);
-    if (!stream->is_open()) {
-        diagnostics.report(DiagCode::FileNotOpened, location, name, mode,
-                           "the file could not be created");
-        return 0;
-    }
+    if (!stream->is_open()) return 0;
 
     const std::uint32_t descriptor =
         channel ? std::uint32_t{1} << nextChannel++ : 0x8000'0000U | nextFileNumber++;
     openFiles.push_back(
         OpenFile{.descriptor = descriptor, .stream = std::move(stream), .input = {}});
     return descriptor;
+}
+
+void Kernel::reportNotOpened(const std::string& name, const std::string& mode,
+                             const SourceLocation& location) {
+    std::string_view why = "the file could not be created";
+    if (mode.starts_with('r'))
+        why = "the file could not be opened";
+    else if (!mode.empty() && !mode.starts_with('w') && !mode.starts_with('a'))
+        why = "reading a file with $fopen is not supported yet";
+    else if (mode.empty() && nextChannel > LastChannel)
+        why = "all 30 channels of a multichannel descriptor are in use";
+    diagnostics.report(DiagCode::FileNotOpened, location, name, mode, why);
+}
+
+std::uint64_t Kernel::openFileWithStatus(const std::string& name, const std::string& mode,
+                                         std::uint32_t held) {
+    // The positions of std.standard's `file_open_status` (IEEE 1076 section 5.5.2).
+    enum Status : std::uint64_t { OpenOk, StatusError, NameError, ModeError };
+
+    const auto outcome = [](Status status, std::uint32_t descriptor) {
+        return (static_cast<std::uint64_t>(status) << 32) | descriptor;
+    };
+    if (held != 0) return outcome(StatusError, held);
+    if (const std::uint32_t opened = openFile(name, mode); opened != 0)
+        return outcome(OpenOk, opened);
+    // A file that is there and does not open is one this mode may not open.
+    std::error_code ignored;
+    return outcome(std::filesystem::exists(name, ignored) ? ModeError : NameError, 0);
 }
 
 void Kernel::report(std::uint64_t severity, const SourceLocation& location,

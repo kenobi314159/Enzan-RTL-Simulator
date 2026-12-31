@@ -67,7 +67,7 @@ Enzan reads VHDL of IEEE 1076-1993, 2000, 2002, 2008 and 2019, as `--std` says, 
   number of dimensions and records.
 - Functions and procedures, of architectures and packages; `std_logic_1164`, `numeric_std`,
   `numeric_bit`, `math_real` and `std.env`.
-- `std.textio` and files of text and of other types.
+- `std.textio` and files of text and of other types, opened with or without a status.
 - `'image`, `'path_name` and `'instance_name` in a report, an assertion's message or a `write`.
 - VHPI, as cocotb uses it.
 

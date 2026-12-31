@@ -551,7 +551,8 @@ private:
 
     /// Opens the file `name` holds in `mode`, a position of `file_open_kind`, and returns its
     /// descriptor.
-    Value openFile(const Value& name, std::int64_t mode, tree_t where);
+    Value openFile(const Value& name, std::int64_t mode, tree_t where,
+                   const std::optional<Value>& held = std::nullopt);
 
     /// Emits a system function and returns its result, of `type`.
     Value systemFunction(eir::SysTaskCall call, eir::Type type);

@@ -86,7 +86,10 @@ enum class SysTaskKind : std::uint8_t {
     /// `$urandom_range(max, min)`: a draw between the two, either way round.
     URandomRange,
     /// `$fopen(name, mode)`: a file descriptor, or with no mode a channel of a multichannel
-    /// descriptor; 0 when the file cannot be opened.
+    /// descriptor; 0 when the file cannot be opened, with a warning. VHDL's `file_open` with a
+    /// status gives a third argument, the descriptor its file holds: the result is then the one it
+    /// holds after, in 32 bits, and above them the position of the `file_open_status`, which stands
+    /// in place of the warning.
     FileOpen,
     /// `$fgetc(fd)`: the next byte of the file the descriptor names, or -1 at its end and when
     /// the descriptor names no file open for reading (IEEE 1800 section 21.3.4.1).

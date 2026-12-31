@@ -72,7 +72,8 @@ std::optional<BodyTranslator::Value> BodyTranslator::fileDescriptor(tree_t name)
     return std::nullopt;
 }
 
-BodyTranslator::Value BodyTranslator::openFile(const Value& name, std::int64_t mode, tree_t where) {
+BodyTranslator::Value BodyTranslator::openFile(const Value& name, std::int64_t mode, tree_t where,
+                                               const std::optional<Value>& held) {
     // `file_open_kind`'s positions: read_mode, write_mode, append_mode.
     char letter = 'r';
     if (mode == 1) letter = 'w';
@@ -85,7 +86,10 @@ BodyTranslator::Value BodyTranslator::openFile(const Value& name, std::int64_t m
     call.arguments = {
         eir::SysTaskArgument{.value = eir::Operand::reg(name.reg), .type = name.type},
         eir::SysTaskArgument{.value = eir::Operand::reg(modeText.reg), .type = modeText.type}};
-    return systemFunction(std::move(call), eir::Type::bits(32, false, false));
+    if (held)
+        call.arguments.push_back(
+            eir::SysTaskArgument{.value = eir::Operand::reg(held->reg), .type = held->type});
+    return systemFunction(std::move(call), eir::Type::bits(held ? 34 : 32, false, false));
 }
 
 bool BodyTranslator::declareFile(tree_t declaration) {
@@ -370,7 +374,7 @@ std::optional<bool> BodyTranslator::nativeProcedure(tree_t call, tree_t declarat
         return assignWhole((*actuals)[0], constant(0, handle, nullptr));
     }
 
-    // `file_open(f, name, mode)`; the form with a status is not run yet.
+    // `file_open(f, name, mode)`.
     case S_FILE_OPEN1: {
         const std::optional<std::int64_t> mode =
             actuals->size() > 2 ? folder().integer((*actuals)[2]) : std::optional(std::int64_t{0});
@@ -379,7 +383,19 @@ std::optional<bool> BodyTranslator::nativeProcedure(tree_t call, tree_t declarat
         if (!mode) return fail(call, "a file opened with a mode that is not static");
         return assignWhole((*actuals)[0], openFile(*name, *mode, call));
     }
-    case S_FILE_OPEN2: return fail(call, "a file_open with a status");
+    // `file_open(status, f, name, mode)`: the file is what it was unless the status is open_ok.
+    case S_FILE_OPEN2: {
+        const std::optional<std::int64_t> mode =
+            actuals->size() > 3 ? folder().integer((*actuals)[3]) : std::optional(std::int64_t{0});
+        const std::optional<Value> file = fileDescriptor((*actuals)[1]);
+        if (!file) return false;
+        const std::optional<Value> name = value(2);
+        if (!name) return false;
+        if (!mode) return fail(call, "a file opened with a mode that is not static");
+        const Value opened = openFile(*name, *mode, call, *file);
+        return assignWhole((*actuals)[1], bitsOf(opened, 0, 32))
+               && assignWhole((*actuals)[0], bitsOf(opened, 32, 2));
+    }
 
     // `write(f, value)` and `read(f, value)` of a file of a type: its values' bits, in Enzan's own
     // format, which a run reads back as it wrote it.
