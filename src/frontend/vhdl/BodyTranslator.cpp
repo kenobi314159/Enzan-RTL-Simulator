@@ -2397,6 +2397,9 @@ std::optional<BodyTranslator::Value> BodyTranslator::callSubprogram(tree_t call,
             fail((*actuals)[index], "an actual whose bounds are not known here");
             return std::nullopt;
         }
+        // A null array that shows only once it is computed, `unsigned(v(0 downto 1))`.
+        if (type_is_array(formalType) && !constrained && value->layout.isNull())
+            return inlineCall(call, declaration, calleeBody, *actuals);
         shape.bounds.push_back(type_is_array(formalType) && !constrained
                                    ? std::optional(value->layout.index)
                                    : std::nullopt);

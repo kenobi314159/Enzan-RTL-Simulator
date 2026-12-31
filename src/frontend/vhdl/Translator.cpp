@@ -121,14 +121,22 @@ std::optional<std::string> systemVerilogLiteral(const Folder& generics, tree_t g
     // std_ulogic's codes, U X 0 1 Z W L H -, as four-state bits.
     static constexpr std::string_view Logic = "xx01zx01x";
     type_t type = tree_type(generic);
+    const auto isCharacter = [](type_t element) {
+        type_t base = type_base_recur(element);
+        return type_has_ident(base)
+               && std::string_view(istr(type_ident(base))) == "STD.STANDARD.CHARACTER";
+    };
+
+    // A string of no characters is one all the same, where SystemVerilog has no other array of
+    // nothing.
+    if (type_is_array(type) && dimension_of(type) == 1 && isCharacter(type_elem(type))
+        && declaredNullLayout(generic, generics))
+        return "\"\"";
 
     if (const eir::BitVector* bits = generics.compositeOf(generic)) {
         if (!type_is_array(type) || dimension_of(type) != 1) return std::nullopt;
         type_t element = type_elem(type);
-        type_t base = type_base_recur(element);
-        const bool characters =
-            type_has_ident(base)
-            && std::string_view(istr(type_ident(base))) == "STD.STANDARD.CHARACTER";
+        const bool characters = isCharacter(element);
         const eir::Encoding encoding = encodingOf(element);
         const std::optional<eir::Type> storage = scalarStorage(element);
         if (!storage || bits->width() == 0 || bits->width() % storage->bitWidth() != 0)
