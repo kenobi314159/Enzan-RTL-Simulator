@@ -32,6 +32,8 @@ begin
     variable total : integer := 0;
     variable count : integer;
     variable flag : boolean := false;
+    variable low  : bit_vector(1 to 4) := "0011";
+    variable high : bit_vector(1 to 4) := "0101";
   begin
     for i in 1 to 10 loop
       next when i mod 2 = 0;
@@ -65,6 +67,8 @@ begin
     assert count mod 3 = 2 and count rem 3 = -1 report "mod" severity failure;
     assert 7 mod (-3) = -2 report "mod of a negative divisor" severity failure;
     assert abs count = 7 report "abs" severity failure;
+    assert to_string(minimum(high, low)) = "0011" severity failure;
+    assert to_string(maximum(low, high)) = "0101" severity failure;
     assert minimum(count, 4) = -7 and maximum(count, 4) = 4 report "minimum" severity failure;
 
     -- The right operand is not evaluated when the left one decides: it would divide by zero.

@@ -3872,6 +3872,12 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
 
     case S_MINIMUM:
     case S_MAXIMUM:
+        // Of arrays, only those that compare as their bits do: of one length, and of enumeration
+        // values, as for the ordering operators.
+        if (binary && operands[0].layout.isArray()
+            && (operands[0].type.bitWidth() != operands[1].type.bitWidth()
+                || !type_is_enum(operands[0].layout.elementType)))
+            break;
         if (binary) {
             const std::uint32_t width =
                 std::max(operands[0].type.bitWidth(), operands[1].type.bitWidth());
@@ -3884,7 +3890,10 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
                                         eir::Operand::reg(less),
                                         eir::Operand::reg(minimum ? left.reg : right.reg),
                                         eir::Operand::reg(minimum ? right.reg : left.reg)));
-            result = Value{.reg = reg, .type = left.type, .vhdlType = resultType};
+            result = Value{.reg = reg,
+                           .type = left.type,
+                           .vhdlType = resultType,
+                           .layout = operands[0].layout};
         }
         break;
 
