@@ -47,7 +47,7 @@ enzan --work neorv32 --top neorv32_tb -f neorv32_files.f --ieee-asserts disable 
 To open the design in a window instead, add `--gui`:
 
 ```sh
-enzan run --gui --top tb design.sv testbench.sv
+enzan --gui --top tb design.sv testbench.sv
 ```
 
 ## What works today
