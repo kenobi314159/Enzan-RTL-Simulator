@@ -1291,6 +1291,23 @@ private:
         Folder bound = frame;
         if (!frame.bindParameters(statement, declaration, body, bound)) return Flow::Failed;
 
+        // What the actuals designate is settled before the body runs: `p(i, v(i))` gives back the
+        // element `i` chose at the call, whatever the body leaves in `i`.
+        std::vector<Returned> given;
+        for (unsigned index = 0; index < tree_ports(body); ++index) {
+            tree_t parameter = tree_port(body, index);
+            if (tree_subkind(parameter) == PORT_IN) continue;
+            tree_t actual = Folder::actualOf(statement, declaration, index);
+            if (actual == nullptr) continue;
+            Returned target{.parameter = parameter, .variable = scalarVariable(actual), .part = {}};
+            if (target.variable == nullptr) {
+                std::optional<Part> part = designated(actual);
+                if (!part) return Flow::Failed;
+                target.part = std::move(*part);
+            }
+            given.push_back(std::move(target));
+        }
+
         const Nested nested;
         ConstantRun run(statement, std::move(bound));
         run.steps = steps;
@@ -1299,28 +1316,30 @@ private:
         if (!run.declare(body) || run.statements(body) == Flow::Failed) return Flow::Failed;
         steps = run.steps;
 
-        for (unsigned index = 0; index < tree_ports(body); ++index) {
-            tree_t parameter = tree_port(body, index);
-            if (tree_subkind(parameter) == PORT_IN) continue;
-            tree_t actual = Folder::actualOf(statement, declaration, index);
-            if (actual != nullptr && !copyBack(run.frame, parameter, actual)) return Flow::Failed;
-        }
+        for (const Returned& target : given)
+            if (!copyBack(run.frame, target)) return Flow::Failed;
         return Flow::Continue;
     }
 
-    /// Gives `actual` the value `parameter` has in `left`, what a procedure left its bindings as.
-    bool copyBack(const Folder& left, tree_t parameter, tree_t actual) {
-        const std::optional<std::int64_t> scalar = left.boundValue(parameter);
-        if (tree_t variable = scalarVariable(actual)) {
-            if (!scalar || !own.contains(variable)) return false;
-            frame.bind(variable, *scalar);
+    /// Where the value a procedure leaves in `parameter` goes: to the scalar `variable`, or to
+    /// `part` of a composite one when that is null.
+    struct Returned {
+        tree_t parameter = nullptr;
+        tree_t variable = nullptr;
+        Part part;
+    };
+
+    /// Gives `target` the value its parameter has in `left`, what a procedure left its bindings as.
+    bool copyBack(const Folder& left, const Returned& target) {
+        const std::optional<std::int64_t> scalar = left.boundValue(target.parameter);
+        if (target.variable != nullptr) {
+            if (!scalar || !own.contains(target.variable)) return false;
+            frame.bind(target.variable, *scalar);
             return true;
         }
-        const std::optional<Part> part = designated(actual);
-        if (!part) return false;
-        if (scalar) return store(*part, encode(*scalar, part->layout.storage));
-        const eir::BitVector* bits = left.compositeOf(parameter);
-        return bits != nullptr && store(*part, *bits);
+        if (scalar) return store(target.part, encode(*scalar, target.part.layout.storage));
+        const eir::BitVector* bits = left.compositeOf(target.parameter);
+        return bits != nullptr && store(target.part, *bits);
     }
 
     Flow caseStatement(tree_t statement) {

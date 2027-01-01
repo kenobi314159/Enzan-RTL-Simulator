@@ -190,12 +190,29 @@ end entity;
 
 architecture test of tb is
   constant sizes : counts(2 downto 0) := (4, 5, 1);
+
+  -- The element given back is the one chosen at the call, whatever becomes of the index.
+  function chosen_at_call return integer is
+    variable v : counts(0 to 3) := (others => 0);
+    variable i : integer := 1;
+    procedure advance(index : inout integer; x : out integer) is
+    begin
+      index := index + 1;
+      x := 5;
+    end procedure;
+  begin
+    advance(i, v(i));
+    return 100 * i + 10 * v(1) + v(2);
+  end function;
+  constant CHOSEN : integer := chosen_at_call;
+  constant ODD : integer := (-1) ** 2147483647;
 begin
   u : entity work.unit generic map (sizes => sizes);
 
   process
   begin
     wait for 10 ns;
+    report "chosen " & integer'image(CHOSEN) & " " & integer'image(ODD);
     report "PASS computed_constants";
     wait;
   end process;
