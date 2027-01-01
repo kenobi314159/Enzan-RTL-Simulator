@@ -13,10 +13,10 @@
 # ENZAN_BIN_DIR names the directory holding `enzan` when it is not on the PATH.
 #
 # This makefile is for cocotb 2.1 and 1.9, which tests/conformance/cocotb/requirements.txt and
-# requirements-1.9.txt pin. Later cocotb versions may carry a Makefile.enzan of their own, which loads cocotb as those releases
-# do, through its bootstrap library and GPI_IMPL, where this one uses --lib-name-path and
-# GPI_EXTRA, which they removed. With one of them `make SIM=enzan` needs no copy, and makefiles.sh
-# keeps cocotb's own.
+# requirements-1.9.txt pin. Later cocotb versions may carry a Makefile.enzan of their own,
+# which loads cocotb as those releases do, through its bootstrap library and GPI_IMPL, where this
+# one uses --lib-name-path and GPI_EXTRA, which they removed. With one of them `make SIM=enzan`
+# needs no copy, and makefiles.sh keeps cocotb's own.
 
 # What cocotb 1.9's makefiles do not define and 2.1's do, so that the rest of this file is one for
 # both. A 1.9 simulator makefile includes Makefile.inc itself. cocotb 2 renamed TOPLEVEL, MODULE,

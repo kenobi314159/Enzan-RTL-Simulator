@@ -107,7 +107,8 @@ list(TRANSFORM _nvc_sources PREPEND "${_nvc}/")
 # NVC has no option for either, and leaves out the rest of a statement's checks once it reports an
 # error, so lowering the error afterwards would let real mistakes through. The two files are
 # therefore compiled from copies made here from the pinned sources, as the C++ headers below are,
-# with these statements replaced; a third file is, for a form NVC stops at. A pin whose text differs stops the configuration.
+# with these statements replaced; a third file is, for a form NVC stops at. A pin whose text differs
+# stops the configuration.
 function(enzan_nvc_relax file)
   file(READ "${_nvc}/src/${file}" _text)
   set(_pairs ${ARGN})

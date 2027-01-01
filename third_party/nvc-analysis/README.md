@@ -22,9 +22,8 @@ was measured is in `docs/development/nvc_integration.md`.
   where it is compiled.
 - **`sem.c`, `bounds.c` and `simp.c` are compiled from copies** made at configure time with the
   statements that refuse, or stop at, a choice only elaboration knows or a generic mapped slice by
-  slice replaced (`enzan_nvc_relax`). A pin that
-  no longer holds one of them stops the configuration: find what the statement became, and write
-  its replacement again.
+  slice replaced (`enzan_nvc_relax`). A pin that no longer holds one of them stops the
+  configuration: find what the statement became, and write its replacement again.
 - **NVC is compiled with its own warning flags**, not Enzan's, as the FST library is.
 - **The adapter includes C++ copies of NVC's headers**, generated at configure time from the
   pinned sources. NVC's headers are C that C++ rejects in three places, and the copies change only

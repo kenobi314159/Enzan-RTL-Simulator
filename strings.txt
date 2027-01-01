@@ -1,3 +1,0 @@
-  width = 8;
-depth=256;
-    radix =   16;

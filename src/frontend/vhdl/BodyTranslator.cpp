@@ -969,9 +969,10 @@ bool BodyTranslator::signalAssignment(tree_t statement) {
     if (!isProcess) return fail(statement, "a signal assignment in a function");
     tree_t name = tree_target(statement);
 
+    if (isMovingSlice(name)) return movingSignalAssignment(statement);
+
     // What is assigned: the one name, or each name of an aggregate with where its value lies in
     // what the aggregate is assigned.
-    if (isMovingSlice(name)) return movingSignalAssignment(statement);
     const bool aggregate = tree_kind(name) == T_AGGREGATE;
     std::vector<AggregatePart> parts;
     std::uint32_t width = 0;

@@ -42,3 +42,4 @@ compile_commands.json
 
 # The Python environment CI and contributors install cocotb into (tests/conformance/cocotb).
 /.venv/
+/.venv-cocotb-1.9/

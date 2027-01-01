@@ -26,8 +26,8 @@ keyword, such as `logic`, `bit`, `int` or `final`, which then has to be renamed.
   `assign` and `deassign`; delayed writes to a whole signal or a selected part.
 - Immediate assertions, and concurrent assertions declared in a module: `assert`, `assume` and
   `cover property` of booleans joined by fixed delays (`a ##2 b`) and consecutive repetitions
-  (`b[*3]`), with one `|->` or `|=>`, `not` around the property or the consequent, `disable iff`, a default clocking block, named properties
-  and sequences, and `$past`, `$rose`, `$fell`, `$stable`, `$changed` and `$sampled`.
+  (`b[*3]`), with one `|->` or `|=>`, `not` around the property or the consequent, `disable iff`, a
+  default clocking block, named properties and sequences, and `$past`, `$rose`, `$fell`, `$stable`, `$changed` and `$sampled`.
 - `$display` and its family, files written and read, `$readmemh` and `$readmemb`, `$random`,
   `$urandom` and `$urandom_range`; `$time`, `$stime`, `$realtime`, `$bits`, `$clog2`,
   `$isunknown`, `$countones`, `$onehot`, `$onehot0`, the integer/real conversion functions and all
