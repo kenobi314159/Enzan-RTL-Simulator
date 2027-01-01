@@ -2881,6 +2881,32 @@ end architecture;
         << transcript();
 }
 
+TEST_F(VhdlDesignTest, AGenericMappedToASignalsBoundsIsNotWarnedOf) {
+    // The signal is named for its bounds, which another generic gives it; no value of it is read.
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity holder is
+  generic (width, high : natural);
+end entity;
+architecture a of holder is begin
+  process begin report integer'image(width) & " " & integer'image(high); wait; end process;
+end architecture;
+entity tb is generic (n : natural := 9); end entity;
+architecture a of tb is
+  signal d : bit_vector(n - 1 downto 0);
+begin
+  u : entity work.holder generic map (width => d'length, high => d'high);
+end architecture;
+)",
+                                                                 "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    EXPECT_TRUE(consumer.received.empty()) << transcript();
+
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    simulation.run();
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>({"9 8"}));
+}
+
 TEST_F(VhdlDesignTest, APowerOfAnyExponentIsComputedBeforeTheRun) {
     // In as many steps as the exponent has bits. 3 to the power of 2**31 - 1 wraps to the inverse
     // of 3, and its overflow is warned of as any other is.

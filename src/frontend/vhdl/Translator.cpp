@@ -1381,7 +1381,7 @@ public:
     }
 
     /// Binds `generic` to the value `actual`, which an instance maps, has with each signal it reads
-    /// at its initial value, with a warning; false, with nothing bound or reported, when it reads
+    /// at its initial value, with a warning; false, with nothing bound or reported, when it names
     /// none or cannot be folded even so.
     ///
     /// No signal has a value to read while a design is elaborated (IEEE 1076 section 14.1), but
@@ -1417,9 +1417,10 @@ public:
                 }
             },
             &search, T_REF);
-        if (search.signal == nullptr || !search.folded
-            || !foldGeneric(bound, generic, actual, search.scope))
-            return false;
+        if (search.signal == nullptr) return false;
+        // A signal named only for its bounds, `W => d'length`, has no value read.
+        if (foldGeneric(bound, generic, actual, parent)) return true;
+        if (!search.folded || !foldGeneric(bound, generic, actual, search.scope)) return false;
         engine.report(DiagCode::VhdlWarning, locate(actual),
                       std::format("the generic '{}' is given the initial value of the signal '{}', "
                                   "whose value the standard does not allow to be read during "
