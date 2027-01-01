@@ -127,7 +127,7 @@ void Connection::close() noexcept {
     outgoing.clear();
     outOffset = 0;
     incoming.clear();
-    pendingConsume = 0;
+    inOffset = 0;
 }
 
 bool Connection::flush() {
@@ -225,21 +225,18 @@ bool Connection::receive() {
 }
 
 void Connection::dropConsumed() {
-    if (pendingConsume == 0) return;
-    incoming.erase(incoming.begin(),
-                   incoming.begin() + static_cast<std::ptrdiff_t>(pendingConsume));
-    pendingConsume = 0;
+    if (inOffset == 0) return;
+    incoming.erase(incoming.begin(), incoming.begin() + static_cast<std::ptrdiff_t>(inOffset));
+    inOffset = 0;
 }
 
 ReceiveStatus Connection::next(Frame& frame) {
-    dropConsumed();
-
     std::size_t consumed = 0;
-    switch (tryReadFrame(incoming, frame, consumed)) {
+    switch (tryReadFrame(std::span<const std::byte>(incoming).subspan(inOffset), frame, consumed)) {
     case FrameStatus::Complete:
         // The payload points into `incoming` and must stay valid while the caller decodes it,
-        // so the bytes are dropped at the start of the next call rather than now.
-        pendingConsume = consumed;
+        // which it does until more is read.
+        inOffset += consumed;
         return ReceiveStatus::Message;
     case FrameStatus::Incomplete: return ReceiveStatus::Empty;
     case FrameStatus::Malformed:

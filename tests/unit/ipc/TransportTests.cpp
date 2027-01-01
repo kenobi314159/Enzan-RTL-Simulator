@@ -222,6 +222,28 @@ TEST(Connection, AMessageSplitAcrossReadsIsReassembled) {
     EXPECT_EQ(got.signals[0].entries[499].value, enzan::eir::BitVector::fromUInt64(499, 64));
 }
 
+TEST(Connection, AMessageBegunInOneReadIsFinishedByTheNext) {
+    // The messages before it have been returned but are still buffered when the rest arrives.
+    SocketPair pair;
+    TranscriptMessage message;
+    for (const char* text : {"one", "two", "three"}) {
+        message.text = text;
+        pair.left.send(MessageType::Transcript, message);
+    }
+    ASSERT_NO_FATAL_FAILURE(transfer(pair.left, pair.right));
+    EXPECT_EQ(takeTranscript(pair.right), "one");
+
+    message.text = "four";
+    pair.left.send(MessageType::Transcript, message);
+    ASSERT_NO_FATAL_FAILURE(transfer(pair.left, pair.right));
+    EXPECT_EQ(takeTranscript(pair.right), "two");
+    EXPECT_EQ(takeTranscript(pair.right), "three");
+    EXPECT_EQ(takeTranscript(pair.right), "four");
+
+    Frame frame;
+    EXPECT_EQ(pair.right.next(frame), ReceiveStatus::Empty);
+}
+
 TEST(Connection, AFullSocketQueuesRatherThanBlocking) {
     // A slow GUI never stalls the kernel, in its most direct form: a client that has stopped
     // reading must cost the kernel memory and nothing else. If this blocked, the test would hang.
