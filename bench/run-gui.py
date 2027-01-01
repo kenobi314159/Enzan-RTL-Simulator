@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Measure offscreen GUI startup and recursive wave insertion on cells.sv."""
+"""Measure offscreen GUI startup, recursive wave insertion and a run on cells.sv."""
 
 import argparse
 import csv
@@ -10,7 +10,7 @@ import subprocess
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
-CASES = (("startup", 4096), ("waves", 256))
+CASES = (("startup", 4096), ("waves", 256), ("run", 2048))
 REPEATS = 3
 
 

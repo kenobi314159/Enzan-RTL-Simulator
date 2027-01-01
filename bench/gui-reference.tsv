@@ -1,3 +1,4 @@
 case	max_ms	scopes	signals
 startup	5000	4098	0
 waves	3000	258	1798
+run	5000	2050	14342

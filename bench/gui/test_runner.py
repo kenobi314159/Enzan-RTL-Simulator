@@ -24,12 +24,14 @@ class GuiBenchmarkRunnerTest(unittest.TestCase):
             "if mode == 'error': sys.exit(7)\n"
             "if mode == 'missing': sys.exit(0)\n"
             "if sys.argv[3] == 'startup': print('result\\t2\\t0\\t4098\\t0')\n"
+            "elif sys.argv[3] == 'run': print('result\\t2\\t4\\t2050\\t14342')\n"
             "else: print('result\\t2\\t3\\t258\\t' + ('1' if mode == 'shape' else '1798'))\n"
         )
         self.binary.chmod(0o755)
         self.reference = self.path / "reference.tsv"
         self.reference.write_text(
             "case\tmax_ms\tscopes\tsignals\nstartup\t10\t4098\t0\nwaves\t10\t258\t1798\n"
+            "run\t10\t2050\t14342\n"
         )
         self.results = self.path / "results.tsv"
 
@@ -42,10 +44,10 @@ class GuiBenchmarkRunnerTest(unittest.TestCase):
             check=False,
         )
 
-    def test_records_both_checked_cases(self):
+    def test_records_every_checked_case(self):
         result = self.run_benchmark()
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(self.results.read_text().splitlines()), 3)
+        self.assertEqual(len(self.results.read_text().splitlines()), 4)
 
     def test_rejects_missing_rows_and_failed_process(self):
         for mode in ("missing", "error"):
@@ -60,6 +62,7 @@ class GuiBenchmarkRunnerTest(unittest.TestCase):
     def test_rejects_exceeded_limit(self):
         self.reference.write_text(
             "case\tmax_ms\tscopes\tsignals\nstartup\t1\t4098\t0\nwaves\t10\t258\t1798\n"
+            "run\t10\t2050\t14342\n"
         )
         result = self.run_benchmark()
         self.assertNotEqual(result.returncode, 0)

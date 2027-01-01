@@ -167,7 +167,7 @@ budget spills to the temporary directory on both ends of the socket, so a large 
 `TMPDIR` on a disk with room, and short enough for the socket's path.
 
 
-### GUI startup and recursive wave insertion
+### GUI startup, recursive wave insertion and a run
 
 The GUI benchmark uses `scale/cells.sv` at fixed widths, opening a Qt window with the offscreen
 platform and communicating with a kernel over a Unix socket:
@@ -180,7 +180,9 @@ cmake --build --preset gcc-release --target enzan-bench-gui
 At width 4096, startup runs from analysis through waveform setup, window construction, attachment,
 and receipt of the top scope's objects. At width 256, the second measurement starts after that
 point and loads a list containing `add wave -r /bench`, ending when the window has inserted the
-rows. It checks the hierarchy and signal-row counts, so a missing design or incomplete load cannot
+rows. At width 2048, the third runs the design to its end with that list loaded, until the window
+holds every change, and then draws the window with the cursor at each of twenty times, which is what
+a reader clicking about waits for. It checks the hierarchy and signal-row counts, so a missing design or incomplete load cannot
 look like a speedup. The benchmark drives the real window and protocol, but takes turns running the
 kernel and Qt event loop in one process; it excludes process-launch and display-server costs.
 
