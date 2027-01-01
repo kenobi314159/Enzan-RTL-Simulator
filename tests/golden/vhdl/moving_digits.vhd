@@ -17,6 +17,7 @@ begin
     variable v : std_logic_vector(18 downto 0) := "1Z01X0011HL01011010";
     variable z : std_logic_vector(0 to 9) := "ZZZZZ01101";
     variable u : unsigned(12 downto 0) := "1011001110001";
+    variable s : signed(12 downto 0) := "1011001110001";
     variable b : bit_vector(6 downto 0) := "1011001";
     variable l : line;
   begin
@@ -37,6 +38,14 @@ begin
       owrite(l, z(0 to i));
       write(l, ' ' & to_ostring(u(i + 2 downto 0)) & ' ' & to_hstring(u(12 downto i)));
       write(l, ' ' & to_string(u(12 downto i)));
+      writeline(output, l);
+    end loop;
+    -- A first digit of fewer elements takes the sign of a signed value.
+    for i in 0 to 12 loop
+      write(l, to_hstring(s(i downto 0)) & ' ' & to_ostring(s(i downto 0)) & ' ');
+      write(l, to_hstring(s(12 downto i)) & ' ' & to_hstring(std_logic_vector(s(i downto 0))));
+      write(l, ' ');
+      hwrite(l, s(i downto i / 2));
       writeline(output, l);
     end loop;
     for i in 6 downto 0 loop

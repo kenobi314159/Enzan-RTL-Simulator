@@ -44,13 +44,23 @@ std::optional<unsigned> digitWidth(tree_t declaration) {
     case S_TO_HSTRING_BITVEC: return 4;
     default: break;
     }
-    if (!tree_has_ident2(declaration)
-        || !std::string_view(istr(tree_ident2(declaration))).starts_with("IEEE."))
+    // Not fixed_pkg's or float_pkg's, whose text has a point in it.
+    if (!tree_has_ident2(declaration)) return std::nullopt;
+    const std::string_view full = istr(tree_ident2(declaration));
+    if (!full.starts_with("IEEE.STD_LOGIC_1164.") && !full.starts_with("IEEE.NUMERIC_"))
         return std::nullopt;
     const std::string_view name = istr(tree_ident(declaration));
     if (name == "TO_OSTRING") return 3;
     if (name == "TO_HSTRING") return 4;
     return std::nullopt;
+}
+
+/// Whether the digits of `type` are filled with its sign, as numeric_std's of a `signed` are.
+bool isSigned(type_t type) {
+    type_t base = type_base_recur(type);
+    if (!type_has_ident(base)) return false;
+    const std::string_view name = istr(type_ident(base));
+    return name == "IEEE.NUMERIC_STD.UNRESOLVED_SIGNED" || name == "IEEE.NUMERIC_STD.SIGNED";
 }
 
 /// The position of the character literal `literal`, `'0'` say, in the enumeration `type`.
@@ -446,15 +456,14 @@ BodyTranslator::movingDigitsToScratch(tree_t call, tree_t operand, unsigned digi
     if (!value) return std::nullopt;
 
     // A first digit of fewer elements is filled with zeros, or with 'Z' after a leading one, as
-    // std_logic_1164 fills it.
+    // std_logic_1164 fills it; or, of a `signed`, with the leading element, as numeric_std does.
     const auto filled = [&](unsigned position) {
         eir::BitVector bits = eir::BitVector::filled(wide.bitWidth(), eir::Logic::Zero);
         for (std::uint32_t bit = 0; bit < wide.bitWidth(); ++bit)
             if (((position >> (bit % 8)) & 1U) != 0) bits.set(bit, eir::Logic::One);
         return constantArray(bits, *padded, nullptr);
     };
-    const Value filler = filled(*zero);
-    if (open) {
+    const auto leadingElement = [&] {
         const eir::Type one = eir::Type::bits(8, false, false);
         const Value first =
             binary(eir::Opcode::Subtract, value->bits, constant(8, Count, nullptr), Count);
@@ -462,8 +471,21 @@ BodyTranslator::movingDigitsToScratch(tree_t call, tree_t operand, unsigned digi
         emit(eir::Instruction::make(eir::Opcode::PartSelect, eir::Operand::reg(leading.reg),
                                     eir::Operand::reg(value->aligned.reg),
                                     eir::Operand::reg(first.reg)));
+        return leading;
+    };
+    Value filler = filled(*zero);
+    if (digit != 1 && isSigned(tree_type(operand))) {
+        // The element in every place, twice as many of them at each step.
+        filler = resize(leadingElement(), wide.bitWidth());
+        for (std::uint32_t width = 8; width < wide.bitWidth(); width *= 2)
+            filler = binary(
+                eir::Opcode::Or, filler,
+                binary(eir::Opcode::ShiftLeft, filler, constant(width, Count, nullptr), wide),
+                wide);
+    } else if (open) {
+        const Value leading = leadingElement();
         const std::uint32_t isOpen =
-            compare(eir::Opcode::Equal, leading, constant(*open, one, nullptr));
+            compare(eir::Opcode::Equal, leading, constant(*open, leading.type, nullptr));
         const std::uint32_t fill = newBlock("digits-open");
         const std::uint32_t join = newBlock("digits-filled");
         emit(eir::Instruction::make(eir::Opcode::BranchIf, {}, eir::Operand::reg(isOpen),
