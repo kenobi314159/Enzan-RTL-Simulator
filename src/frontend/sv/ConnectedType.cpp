@@ -22,11 +22,29 @@ namespace syntax = slang::syntax;
 
 namespace {
 
-/// The type of `expression` in `context`, or null when it has none.
+/// True when `expression` takes its type from what it is connected to, so that it has none to give:
+/// `'{a, b}`, `{<<8{a}}`, or one of them in parentheses or behind a condition.
+bool takesType(const syntax::ExpressionSyntax& expression) {
+    switch (expression.kind) {
+    case syntax::SyntaxKind::ParenthesizedExpression:
+        return takesType(*expression.as<syntax::ParenthesizedExpressionSyntax>().expression);
+    case syntax::SyntaxKind::ConditionalExpression: {
+        const auto& conditional = expression.as<syntax::ConditionalExpressionSyntax>();
+        return takesType(*conditional.left) || takesType(*conditional.right);
+    }
+    case syntax::SyntaxKind::AssignmentPatternExpression:
+        return expression.as<syntax::AssignmentPatternExpressionSyntax>().type == nullptr;
+    case syntax::SyntaxKind::StreamingConcatenationExpression:
+    case syntax::SyntaxKind::TaggedUnionExpression: return true;
+    default: return false;
+    }
+}
+
+/// The type of `expression` in `context`, or null when it has none of its own.
 const ast::Type* typeOf(const syntax::PropertyExprSyntax& expression,
                         const ast::ASTContext& context) {
     const syntax::ExpressionSyntax* simple = context.requireSimpleExpr(expression);
-    if (simple == nullptr) return nullptr;
+    if (simple == nullptr || takesType(*simple)) return nullptr;
     const ast::Expression& bound = ast::Expression::bind(*simple, context);
     return bound.bad() ? nullptr : &*bound.type;
 }

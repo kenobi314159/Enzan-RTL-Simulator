@@ -29,6 +29,11 @@ module tb;
     end
     reverse u_bytes (.Din(bytes), .Dout);
 
+    // Patterns, which have no type but the port's.
+    logic [7:0] patterned[2:0], defaulted[2:0];
+    reverse u_pattern (.Din('{bytes[0], 8'hab, bytes[2]}), .Dout(patterned));
+    reverse u_default (.Din(('{default: bytes[1]})), .Dout(defaulted));
+
     initial begin
         nibbles = '{'{1, 2}, '{3, 4}, '{5, 6}};
         bytes = '{8'h12, 8'h34, 8'h56};
@@ -37,10 +42,13 @@ module tb;
             && bits_out[2] === 0 && bits_out[0] === 1
             && header_out.kind === 2'b01 && header_out.flags[3] === 1 && header_out.flags[0] === 0
             && reversed[2][1] === 4'h5 && reversed[2][0] === 4'h6 && reversed[1][1] === 4'h3
-            && reversed[0][0] === 4'h2 && Dout[2] === 8'h56 && Dout[0] === 8'h12)
+            && reversed[0][0] === 4'h2 && Dout[2] === 8'h56 && Dout[0] === 8'h12
+            && patterned[2] === 8'h12 && patterned[1] === 8'hab && patterned[0] === 8'h56
+            && defaulted[2] === 8'h34 && defaulted[0] === 8'h34)
             $display("PASS port_shapes");
         else
-            $display("FAIL port_shapes %p %p %p %p", bits_out, header_out, reversed, Dout);
+            $display("FAIL port_shapes %p %p %p %p %p %p", bits_out, header_out, reversed, Dout,
+                     patterned, defaulted);
         $finish;
     end
 endmodule
