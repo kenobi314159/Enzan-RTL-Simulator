@@ -622,6 +622,24 @@ bool isPackageObject(tree_t declaration) {
     return unit == T_PACKAGE || unit == T_PACK_BODY;
 }
 
+/// The name of `declaration`, a signal or a shared variable of the package `unit` or of its body,
+/// within that package: `count`, or `inner.count` for one of a package nested in it, whose name
+/// another's may have too. Nothing for one that is not found.
+std::optional<std::string> nameWithin(tree_t unit, tree_t declaration) {
+    for (unsigned index = 0; index < tree_decls(unit); ++index) {
+        tree_t declared = tree_decl(unit, index);
+        if (declared == declaration) return simpleName(tree_ident(declaration));
+        const tree_kind_t kind = tree_kind(declared);
+        if (kind != T_PACKAGE && kind != T_PACK_BODY && kind != T_PACK_INST) continue;
+        if (const std::optional<std::string> inner = nameWithin(declared, declaration)) {
+            ident_t name = tree_ident(declared);
+            if (kind == T_PACK_BODY) name = ident_until(name, '-');
+            return simpleName(name) + '.' + *inner;
+        }
+    }
+    return std::nullopt;
+}
+
 class DesignTranslator;
 
 /// Translates one architecture, with its entity and its generics, into an EIR definition.
@@ -2505,7 +2523,12 @@ std::optional<std::uint32_t> PackageScope::objectFor(tree_t declaration) {
         object = design.referenceTo(declaration);
     } else {
         const auto made = tree_kind(declaration) == T_SIGNAL_DECL ? signalObject : sharedVariable;
-        object = made(declaration, simpleName(tree_ident(declaration)), types, folding, *this);
+        std::optional<std::string> name = nameWithin(tree_container(declaration), declaration);
+        if (name) {
+            object = made(declaration, std::move(*name), types, folding, *this);
+        } else {
+            unsupported(declaration, "an object declared here in a package");
+        }
     }
     std::optional<std::uint32_t> index;
     if (object) index = module.addObject(std::move(*object));

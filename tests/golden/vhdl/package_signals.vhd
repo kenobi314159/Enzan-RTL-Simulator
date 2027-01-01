@@ -20,6 +20,14 @@ package status is
 
     procedure send(signal lane : inout channel; value : in std_logic_vector(3 downto 0));
     impure function lane_data(index : natural) return std_logic_vector;
+
+    -- Two signals of one name, apart in packages of their own.
+    package north is
+        signal level : natural := 1;
+    end package;
+    package south is
+        signal level : natural := 2;
+    end package;
 end package;
 
 package body status is
@@ -104,6 +112,10 @@ begin
         assert now = 25 ns report "waiting for a package's signal" severity failure;
         wait for 1 ns;
         assert seen(0) = 3 and seen(1) = 3 report "events through a port" severity failure;
+        assert north.level = 1 and south.level = 2 report "nested packages" severity failure;
+        north.level <= 5;
+        wait for 1 ns;
+        assert north.level = 5 and south.level = 2 report "one nested driven" severity failure;
         report "PASS package_signals";
         wait;
     end process;
