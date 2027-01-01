@@ -52,7 +52,9 @@ slang itself builds against fmt, Boost headers and mimalloc, which it acquires
 on its own terms; all three are permissively licensed. Enzan has slang use
 mimalloc only where the system has one, and never build it: the static copy
 slang builds crashed every program linking it, in glibc's own start-up (see
-`cmake/EnzanDependencies.cmake`).
+`cmake/EnzanDependencies.cmake`). One file of slang 11 is compiled from a copy made when the build
+is configured, with slang 12's order of the elements of an assignment pattern with indices; moving
+the pin to 12.0 or later retires it.
 
 ## Bundled in a release's source tarball
 

@@ -232,6 +232,9 @@ enzan_add_golden_test(inside NO_DIFFERENTIAL)
 # Unpacked arrays, stored flat.
 enzan_add_golden_test(arrays)
 
+# Assignment patterns with indices for keys, which Icarus Verilog 12 does not implement.
+enzan_add_golden_test(pattern_indices NO_DIFFERENTIAL)
+
 # Arrays and structs where Icarus Verilog cannot be the reference: whole-array copy and equality,
 # and assignment patterns, which version 12 does not implement; an array through a port, which
 # it leaves X; and an index past an inner dimension, which it lets land in the next row where
