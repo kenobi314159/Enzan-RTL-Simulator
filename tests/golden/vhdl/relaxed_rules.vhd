@@ -67,6 +67,15 @@ architecture test of tb is
       when others => return 30;
     end case;
   end function;
+
+  -- No `others`: the choices cover the type with the generic's value.
+  function named(value : phase) return integer is
+  begin
+    case value is
+      when LAST => return 3;
+      when idle to busy => return 1;
+    end case;
+  end function;
 begin
   dut : entity work.decoder
     generic map (WIDTH => WIDTH, FIRST => FIRST)
@@ -104,6 +113,7 @@ begin
     assert marks = "000000100000" report "a signal's aggregate" severity error;
     assert count(5) = 10 and count(6) = 20 and count(3) = 20 and count(4) = 30
       report "scalar choices" severity error;
+    assert named(busy) = 1 and named(done) = 3 report "without others" severity error;
 
     for value in phase loop
       state <= value;

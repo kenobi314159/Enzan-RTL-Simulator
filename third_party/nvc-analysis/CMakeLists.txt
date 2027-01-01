@@ -163,9 +163,29 @@ set(_covered_choice_relaxed
     [=[
             else if (folded_int(name, &low))
                high = low;
-            else
+            else {
+               have_unknown = true;
                continue;
+            }
 ]=])
+set(_case_coverage
+    [=[
+   bool have_others = false;
+   interval_t *covered = NULL;
+]=])
+set(_case_coverage_relaxed
+    [=[
+   bool have_others = false, have_unknown = false;
+   interval_t *covered = NULL;
+]=])
+set(_missing_choices
+    [=[
+   if (!have_others)
+      bounds_check_missing_choices(t, type, NULL,]=])
+set(_missing_choices_relaxed
+    [=[
+   if (!have_others && !have_unknown)
+      bounds_check_missing_choices(t, type, NULL,]=])
 set(_compared_choice
     [=[
             hashes[hptr] = encode_case_choice(name, choice_length, 0);
@@ -198,6 +218,10 @@ enzan_nvc_relax(
   bounds.c
   _covered_choice
   _covered_choice_relaxed
+  _case_coverage
+  _case_coverage_relaxed
+  _missing_choices
+  _missing_choices_relaxed
   _compared_choice
   _compared_choice_relaxed
   _null_piece

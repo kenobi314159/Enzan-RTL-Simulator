@@ -906,11 +906,17 @@ private:
     struct CoveredChoices {
         std::vector<Folder::Range> scalars;
         std::vector<eir::BitVector> arrays;
+        /// Whether every choice so far is known here and none is `others`.
+        bool complete = true;
     };
 
     /// Adds what `choice` covers to `covered`. False, having reported it, when some of it was
     /// covered already.
     bool coverChoice(const Value& selector, tree_t choice, CoveredChoices& covered);
+
+    /// False when `covered`, what every choice of a `case` covers, leaves out a value of the scalar
+    /// `selector`'s type. True when that is not known, or for an array, whose choices NVC counts.
+    bool coversEvery(const Value& selector, const CoveredChoices& covered);
 
     /// The test of one choice of a `case` against `selector`.
     std::optional<Value> choiceTest(const Value& selector, tree_t choice);

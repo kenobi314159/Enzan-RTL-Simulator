@@ -1400,12 +1400,27 @@ bool BodyTranslator::coverChoice(const Value& selector, tree_t choice, CoveredCh
     } else if (tree_ranges(choice) == 1) {
         span = folder().range(tree_range(choice, 0));
     }
+    if (!span) covered.complete = false;
     if (!span || span->length() == 0) return true;
     for (const Folder::Range& earlier : covered.scalars) {
         if (span->low() <= earlier.high() && earlier.low() <= span->high()) return twice();
     }
     covered.scalars.push_back(*span);
     return true;
+}
+
+bool BodyTranslator::coversEvery(const Value& selector, const CoveredChoices& covered) {
+    if (!covered.complete || selector.layout.isArray()) return true;
+    const std::optional<Folder::Range> values = folder().rangeOf(selector.vhdlType);
+    if (!values) return true;
+    // No two choices cover the same value, so what they cover of the type is a sum.
+    std::int64_t missing = values->length();
+    for (const Folder::Range& span : covered.scalars) {
+        const std::int64_t low = std::max(span.low(), values->low());
+        const std::int64_t high = std::min(span.high(), values->high());
+        if (low <= high) missing -= high - low + 1;
+    }
+    return missing <= 0;
 }
 
 std::optional<BodyTranslator::Value> BodyTranslator::choiceTest(const Value& selector,
@@ -1477,6 +1492,7 @@ bool BodyTranslator::caseStatement(tree_t statement) {
             tree_t choice = tree_choice(alternative, choiceIndex);
             const bool others = !tree_has_name(choice) && tree_ranges(choice) == 0;
             if (others) {
+                covered.complete = false;
                 jump(body);
                 break;
             }
@@ -1496,6 +1512,12 @@ bool BodyTranslator::caseStatement(tree_t statement) {
         jump(join);
         selectBlock(untested);
         restoreKnownValues(before);
+    }
+    if (!coversEvery(*selector, covered)) {
+        owner.illegal(statement, std::format("the choices of this case statement do not cover "
+                                             "every value of {}, and it has no others",
+                                             type_pp(selector->vhdlType)));
+        return false;
     }
     // What no choice matched, which only a case without `others` leaves reachable here.
     arrive();

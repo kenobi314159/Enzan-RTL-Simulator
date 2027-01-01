@@ -404,6 +404,11 @@ TEST_F(VhdlDesignTest, ChoicesThatGenericsMakeEqualAreRefused) {
             Covered);
     refused("case v is when P => null; when Q => null; when others => null; end case;", Covered);
 
+    // Nor does NVC say that a value is missing when it does not know every choice.
+    refused("case n mod 3 is when A => null; when 0 to 1 => null; end case;",
+            "the choices of this case statement do not cover every value of NATURAL, and it has no "
+            "others");
+
     constexpr std::string_view Given = "an earlier choice of this aggregate gives the same element";
     refused("v <= (A => '1', B => '0', others => '0');", Given);
     refused("v <= (A downto 1 => '1', B => '0', others => '0');", Given);
