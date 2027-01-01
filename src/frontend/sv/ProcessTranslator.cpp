@@ -2422,8 +2422,16 @@ ProcessTranslator::translateExpression(const ast::Expression& expression) {
         // slang inserts a conversion wherever the language's width and signedness rules
         // change a value, so honouring it is what makes the widths downstream correct.
         const auto& conversion = expression.as<ast::ConversionExpression>();
-        const std::optional<Value> operand = translateExpression(conversion.operand());
+        std::optional<Value> operand = translateExpression(conversion.operand());
         if (!operand.has_value() || !type.has_value()) break;
+        // An operand takes the type of the expression it is in, signedness first, so a signed one
+        // in an unsigned expression is extended with zeros (IEEE 1800 section 11.8.2). Only the
+        // whole right-hand side of an assignment, or what is cast, is extended by its own sign.
+        if (conversion.conversionKind == ast::ConversionKind::Propagated && !type->isReal()
+            && !operand->type.isReal()) {
+            operand = coerce(*operand, eir::Type::bits(operand->type.bitWidth(), type->isSigned(),
+                                                       operand->type.isFourState()));
+        }
         // A stream fills a wider target from its most significant end (IEEE 1800 section
         // 11.4.14), where any other value is extended on the left.
         if (conversion.operand().kind == ast::ExpressionKind::Streaming)
