@@ -53,7 +53,7 @@ int ObjectsModel::columnCount(const QModelIndex& parent) const {
 QString ObjectsModel::valueOf(const SignalInfo& info) const {
     // A parameter is the same at every time, so the cursor does not come into it.
     if (info.isParameter() && info.constantValue) {
-        return QString::fromStdString(eir::toString(info.constantValue->ref(), valueRadix));
+        return renderArray(*info.constantValue, {}, valueRadix, MaximumCellText);
     }
 
     // A null array has no bits, and so no value at any time.
@@ -78,7 +78,7 @@ QString ObjectsModel::valueOf(const SignalInfo& info) const {
     if (!value.has_value()) return tr("—");
 
     // An array reads as its elements, as it does in the wave window.
-    return renderArray(*value, info.dimensions, valueRadix);
+    return renderArray(*value, info.dimensions, valueRadix, MaximumCellText);
 }
 
 QVariant ObjectsModel::data(const QModelIndex& index, int role) const {

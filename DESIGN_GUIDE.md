@@ -1348,6 +1348,10 @@ drawn from one summary per column, answered from the change index, rather than b
 transitions. Getting this wrong makes the viewer unusable on exactly the large designs Enzan
 targets, and it is difficult to retrofit.
 
+**A group's cost MUST NOT be that of everything below it, times the window.** A group shows its rows
+joined, and a whole scope's is thousands of them. So its trace is merged from its rows' changes, at
+most one a column each, and no more of a value is rendered than there is room for.
+
 **One exception is a defect to be paid off, not a design**: a row showing a bit range of a signal is
 summarised from the values, because the index counts changes of the whole signal and would draw a
 bit that never moved as busy wherever its bus moved. A wrong picture is worse than a slow one (1.2).

@@ -346,6 +346,10 @@ private:
     /// the difference rather than resubscribing to everything.
     QVector<std::uint32_t> subscribed;
 
+    /// Set while several rows are added or removed one by one, so that the subscription follows
+    /// the last of them rather than each.
+    bool editingRows = false;
+
     /// The scope the Objects window is showing, so that a reply meant for an insert does not
     /// replace its contents.
     ///
