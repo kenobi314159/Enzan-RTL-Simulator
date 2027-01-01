@@ -71,6 +71,16 @@ bool linkRequests(eir::Design& design, std::span<const eir::UnitRequest> request
                 continue;
             }
 
+            // A default the component gives a port the module declares otherwise, or not at all.
+            const auto dropped = [&asked, definition](const eir::PortConnection& connection) {
+                if (connection.portIndex >= asked.ports.size()) return false;
+                const eir::UnitRequest::PortUse& use = asked.ports[connection.portIndex];
+                if (!use.defaulted) return false;
+                const std::optional<std::uint32_t> port = portNamed(*definition, use.name);
+                return !port || definition->ports[*port].direction != use.direction;
+            };
+            std::erase_if(instance.connections, dropped);
+
             for (eir::PortConnection& connection : instance.connections) {
                 if (connection.portIndex >= asked.ports.size()) {
                     diagnostics.report(DiagCode::InternalError, instance.location,

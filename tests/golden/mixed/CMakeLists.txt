@@ -104,6 +104,37 @@ enzan_add_mixed_sv_golden_test(nesting)
 # A scalar IEEE-754 double crossing into VHDL, through a SystemVerilog component, and back.
 enzan_add_mixed_sv_golden_test(real_ports)
 
+# Generics of array types set from unpacked arrays, and defaults computed from other generics. Without
+# a differential run: Icarus Verilog has no unpacked array parameters.
+add_test(NAME golden.mixed.array_generics
+         COMMAND enzan --top tb "${CMAKE_CURRENT_SOURCE_DIR}/array_generics.sv"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/array_generics.vhd")
+set_tests_properties(
+  golden.mixed.array_generics
+  PROPERTIES PASS_REGULAR_EXPRESSION "PASS array_generics"
+             FAIL_REGULAR_EXPRESSION ": (error|fatal|warning): "
+             TIMEOUT 60)
+
+# VHDL ports connected to arrays and a structure of another shape and as many bits, each with a
+# warning. Without a differential run: the standard does not allow it, and Icarus Verilog refuses it.
+add_test(NAME golden.mixed.port_shapes
+         COMMAND enzan --top tb "${CMAKE_CURRENT_SOURCE_DIR}/port_shapes.sv"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/port_shapes.vhd")
+set_tests_properties(
+  golden.mixed.port_shapes PROPERTIES PASS_REGULAR_EXPRESSION "PASS port_shapes"
+                                      FAIL_REGULAR_EXPRESSION ": (error|fatal): " TIMEOUT 60)
+
+# What VHDL gives a SystemVerilog input from the start is an event there. Without a differential
+# run: VHDL has no such event of its own for a design all in VHDL to show.
+add_test(NAME golden.mixed.time_zero
+         COMMAND enzan --top tb "${CMAKE_CURRENT_SOURCE_DIR}/time_zero.vhd"
+                 "${CMAKE_CURRENT_SOURCE_DIR}/time_zero.sv")
+set_tests_properties(
+  golden.mixed.time_zero
+  PROPERTIES PASS_REGULAR_EXPRESSION "PASS time_zero"
+             FAIL_REGULAR_EXPRESSION ": (error|fatal|warning): "
+             TIMEOUT 60)
+
 # A real crossing into VHDL must fit its destination subtype even when it is never read.
 add_test(NAME golden.mixed.real_range
          COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run-real-range.sh" $<TARGET_FILE:enzan>

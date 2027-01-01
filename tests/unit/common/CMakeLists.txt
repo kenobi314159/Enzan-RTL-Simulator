@@ -3,7 +3,7 @@
 enzan_add_unit_test(
   common
   SOURCES AssertTests.cpp DiagnosticsTests.cpp InstallationTests.cpp NamesTests.cpp
-          SourceManagerTests.cpp VersionTests.cpp
+          SourceManagerTests.cpp VersionTests.cpp VhdlImageTests.cpp
   DEPENDS enzan::common)
 
 # Where the install rules put each part, and where this build put its own.

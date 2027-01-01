@@ -86,7 +86,10 @@ enum class SysTaskKind : std::uint8_t {
     /// `$urandom_range(max, min)`: a draw between the two, either way round.
     URandomRange,
     /// `$fopen(name, mode)`: a file descriptor, or with no mode a channel of a multichannel
-    /// descriptor; 0 when the file cannot be opened.
+    /// descriptor; 0 when the file cannot be opened, with a warning. VHDL's `file_open` with a
+    /// status gives a third argument, the descriptor its file holds: the result is then the one it
+    /// holds after, in 32 bits, and above them the position of the `file_open_status`, which stands
+    /// in place of the warning.
     FileOpen,
     /// `$fgetc(fd)`: the next byte of the file the descriptor names, or -1 at its end and when
     /// the descriptor names no file open for reading (IEEE 1800 section 21.3.4.1).
@@ -129,6 +132,9 @@ enum class SysTaskKind : std::uint8_t {
     /// as many as fill the result, the leftmost in its highest bits; a slice reaching outside the
     /// line ends the run with a failure.
     LineSlice,
+    /// A new string, ascending from 1, of the characters of the line the argument designates, its
+    /// `.all`; a null line ends the run with a failure. The result is its handle.
+    LineText,
     /// `endfile`: whether the file the argument names has nothing left to read.
     FileEnd,
     /// `write` of a string whose length only the run shows, built in a line of its own: appends
@@ -158,6 +164,11 @@ enum class SysTaskKind : std::uint8_t {
     /// direction the sixth says, ascending where it is not 0. A slice reaching outside the array
     /// ends the run with a failure. The result is its handle.
     StringFromArray,
+    /// A new string holding the characters of the string the first argument designates from the
+    /// index the second holds to the one the third does, in that string's direction, none where
+    /// they run the other way. A slice reaching outside the string ends the run with a failure.
+    /// The result is its handle.
+    StringCut,
     /// The array the first argument holds, of the bounds the second and third give, with the
     /// elements at the indices of the string the fourth designates replaced by its characters.
     StringIntoArray,
@@ -170,11 +181,21 @@ enum class SysTaskKind : std::uint8_t {
     StringRead,
     /// How many strings of run-time length there are, the mark StringRelease releases to.
     StringMark,
+    /// A new string, ascending from 1, of what the format string makes of the arguments, as a
+    /// Report's message is made of them. The result is its handle.
+    StringFormat,
     /// VHDL's `'path_name` of something in the calling process's instance, or with the argument
     /// not 0 its `'instance_name` (IEEE 1076 section 16.2.5): a new string, ascending from 1, of
     /// the instance's path, `:tb:u:` or `:tb(a):u@child(rtl):`, and after it the characters of
     /// the format string, which name what is in the instance. The result is its handle.
     PathName,
+    /// A new string, ascending from 1, of the real the first argument holds, with as many digits
+    /// after its point as the second says, or as many as it needs for 0 (`realImage`); or as the
+    /// format string, a conversion of printf's, has it when there is one (`formattedReal`).
+    RealImage,
+    /// A new string, ascending from 1, of the time the first argument holds counted in the unit the
+    /// second holds, both in femtoseconds (`timeImage`).
+    TimeImage,
 };
 
 /// The severities a Report takes as its first argument: the positions of

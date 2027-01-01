@@ -11,7 +11,7 @@ from cocotb.utils import get_sim_time
 
 
 async def reset(dut):
-    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    cocotb.start_soon(Clock(dut.clk, 10, "ns").start())
     dut.enable.value = 1
     dut.rst.value = 1
     await ClockCycles(dut.clk, 2)
@@ -71,5 +71,5 @@ async def a_timer_alone_keeps_time_moving(dut):
     # Nothing in the design is scheduled while the clock is stopped, so only the pending timer
     # keeps the simulation alive.
     start = get_sim_time("ns")
-    await Timer(15, unit="ns")
+    await Timer(15, "ns")
     assert get_sim_time("ns") - start == 15

@@ -432,6 +432,26 @@ bool Image::initializeBoundaries(Arena& arena, DiagnosticEngine& diagnostics, bo
     return true;
 }
 
+std::vector<std::uint32_t> Image::initialEvents() const {
+    std::vector<std::uint32_t> events;
+    for (const elab::Instance& instance : elaborated->instances()) {
+        const eir::ModuleDefinition& definition = design->module(instance.definitionIndex);
+        for (const eir::BoundaryInitialization& initialization : definition.boundaryInitializations)
+            if (initialization.toShown)
+                events.push_back(instance.objectSlots[initialization.target]);
+    }
+    const std::span<const elab::Slot> slots = elaborated->slots();
+    for (std::uint32_t index = 0; index < slots.size(); ++index) {
+        const elab::Slot& slot = slots[index];
+        if (slot.kind == eir::ObjectKind::Net && slot.drivenBits.empty()
+            && eir::undrivenValue(slot.netKind) != eir::Logic::HighZ)
+            events.push_back(index);
+    }
+    std::ranges::sort(events);
+    events.erase(std::ranges::unique(events).begin(), events.end());
+    return events;
+}
+
 std::uint32_t Image::findSignal(std::string_view path) const {
     const std::optional<std::uint32_t> slot = elaborated->findSlot(path);
     return slot.has_value() ? *slot : NoSignal;

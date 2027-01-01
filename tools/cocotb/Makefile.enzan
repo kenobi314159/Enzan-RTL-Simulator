@@ -12,11 +12,39 @@
 #
 # ENZAN_BIN_DIR names the directory holding `enzan` when it is not on the PATH.
 #
-# This makefile is for cocotb 2.1, which tests/conformance/cocotb/requirements.txt pins. Later
-# cocotb versions may carry a Makefile.enzan of their own, which loads cocotb as those releases
-# do, through its bootstrap library and GPI_IMPL, where this one uses --lib-name-path and
-# GPI_EXTRA, which they removed. With one of them `make SIM=enzan` needs no copy, and makefiles.sh
-# keeps cocotb's own.
+# This makefile is for cocotb 2.1 and 1.9, which tests/conformance/cocotb/requirements.txt and
+# requirements-1.9.txt pin. Later cocotb versions may carry a Makefile.enzan of their own,
+# which loads cocotb as those releases do, through its bootstrap library and GPI_IMPL, where this
+# one uses --lib-name-path and GPI_EXTRA, which they removed. With one of them `make SIM=enzan`
+# needs no copy, and makefiles.sh keeps cocotb's own.
+
+# What cocotb 1.9's makefiles do not define and 2.1's do, so that the rest of this file is one for
+# both. A 1.9 simulator makefile includes Makefile.inc itself. cocotb 2 renamed TOPLEVEL, MODULE,
+# TESTCASE and PLUSARGS, and either name is taken here. As with every simulator under 1.9, `make`
+# succeeds when the tests ran, whether or not they passed: the results file says which.
+ifeq ($(origin check_results),undefined)
+ifndef COCOTB_MAKEFILE_INC_INCLUDED
+    include $(COCOTB_MAKEFILES_DIR)/Makefile.inc
+endif
+
+ENZAN_COCOTB_CONFIG := $(PYTHON_BIN) -m cocotb.config
+# Of the VPI builds 1.9 has, one with no workaround in it; 2.1's `dsim` is not among them.
+ENZAN_VPI_BUILD := vcs
+
+find_command = $(or $(shell :; command -v $(1) 2>/dev/null),$(error Unable to locate command '$(1)'))
+deprecate = $(or $($(2)),$($(1)))
+check_results = $(check_for_results_file)
+COCOTB_ENV = MODULE=$(call deprecate,MODULE,COCOTB_TEST_MODULES) \
+             TESTCASE=$(call deprecate,TESTCASE,COCOTB_TESTCASE) \
+             TOPLEVEL=$(call deprecate,TOPLEVEL,COCOTB_TOPLEVEL) TOPLEVEL_LANG=$(TOPLEVEL_LANG)
+
+clean::
+	$(RM) -r $(SIM_BUILD)
+	$(RM) $(COCOTB_RESULTS_FILE)
+else
+ENZAN_COCOTB_CONFIG := $(PYTHON_BIN) -m cocotb_tools.config
+ENZAN_VPI_BUILD := dsim
+endif
 
 TOPLEVEL_LANG ?= verilog
 
@@ -34,8 +62,8 @@ endif
 # what cocotb expects of a standard simulator; and its VHPI layer as built for NVC, whose one
 # workaround is to compare names without their case, which Enzan does not keep for VHDL any more
 # than NVC does.
-ENZAN_VPI_LIBRARY := $(shell $(PYTHON_BIN) -m cocotb_tools.config --lib-name-path vpi dsim)
-ENZAN_VHPI_LIBRARY := $(shell $(PYTHON_BIN) -m cocotb_tools.config --lib-name-path vhpi nvc)
+ENZAN_VPI_LIBRARY := $(shell $(ENZAN_COCOTB_CONFIG) --lib-name-path vpi $(ENZAN_VPI_BUILD))
+ENZAN_VHPI_LIBRARY := $(shell $(ENZAN_COCOTB_CONFIG) --lib-name-path vhpi nvc)
 
 # The toplevel's language's layer is loaded, and in a design of both languages cocotb loads the
 # other's, which GPI_EXTRA names with its entry point, as it does for every simulator of both.

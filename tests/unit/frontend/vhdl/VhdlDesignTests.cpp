@@ -379,6 +379,117 @@ end architecture;
     EXPECT_EQ(reported, std::vector<std::string>({":tb(test):cg:", ":tb:ig:"}));
 }
 
+TEST_F(VhdlDesignTest, ChoicesThatGenericsMakeEqualAreRefused) {
+    // NVC compares the choices it knows; those that take a generic's value only translation does.
+    const auto refused = [this](const std::string& statement, std::string_view message) {
+        consumer.received.clear();
+        translate("entity tb is generic (A : natural := 2; B : natural := 2); end entity;\n"
+                  "architecture test of tb is\n"
+                  "  constant P : bit_vector(A downto 0) := \"010\";\n"
+                  "  constant Q : bit_vector(B downto 0) := \"010\";\n"
+                  "  signal n : natural;\n"
+                  "  signal v : bit_vector(A downto 0);\n"
+                  "begin\n"
+                  "  process begin\n"
+                      + statement + "\n    wait;\n  end process;\nend architecture;\n",
+                  "tb");
+        const Diagnostic* error = first(DiagCode::VhdlError);
+        ASSERT_NE(error, nullptr) << statement << transcript();
+        EXPECT_EQ(error->message, message);
+    };
+    constexpr std::string_view Covered =
+        "an earlier choice of this case statement covers the same value";
+    refused("case n is when A => null; when B => null; when others => null; end case;", Covered);
+    refused("case n is when 1 to 3 => null; when B => null; when others => null; end case;",
+            Covered);
+    refused("case v is when P => null; when Q => null; when others => null; end case;", Covered);
+
+    // Nor does NVC say that a value is missing when it does not know every choice.
+    refused("case n mod 3 is when A => null; when 0 to 1 => null; end case;",
+            "the choices of this case statement do not cover every value of NATURAL, and it has no "
+            "others");
+
+    constexpr std::string_view Given = "an earlier choice of this aggregate gives the same element";
+    refused("v <= (A => '1', B => '0', others => '0');", Given);
+    refused("v <= (A downto 1 => '1', B => '0', others => '0');", Given);
+}
+
+TEST_F(VhdlDesignTest, ASharedVariableIsAnObjectNothingDrives) {
+    // An architecture's is an object of its definition; a package's is the package's, which
+    // whatever uses it refers to by its path from the root.
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+library ieee;
+use ieee.std_logic_1164.all;
+
+package p is
+  shared variable count : natural := 3;
+end package;
+
+library ieee;
+use ieee.std_logic_1164.all;
+
+entity tb is end entity;
+
+architecture test of tb is
+  shared variable level : std_logic := '1';
+begin
+  process
+  begin
+    level := '0';
+    work.p.count := work.p.count + 1;
+    wait;
+  end process;
+  process
+  begin
+    level := 'Z';
+    wait;
+  end process;
+end architecture;
+)",
+                                                                 "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+
+    const ModuleDefinition* top = design->findModule("tb");
+    ASSERT_NE(top, nullptr);
+    ASSERT_EQ(top->objects.size(), 2U);
+    EXPECT_EQ(top->objects[0].name, "level");
+    EXPECT_TRUE(top->objects[0].subroutineStatic);
+    EXPECT_FALSE(top->objects[0].resolution.resolved());
+    EXPECT_EQ(top->objects[1].hierarchicalPath, "/work.p/count");
+    EXPECT_TRUE(top->objects[1].subroutineStatic);
+
+    const ModuleDefinition* package = design->findModule("work.p::");
+    ASSERT_NE(package, nullptr);
+    ASSERT_EQ(package->objects.size(), 1U);
+    EXPECT_EQ(package->objects[0].name, "count");
+    ASSERT_TRUE(package->objects[0].initialValue.has_value());
+    EXPECT_EQ(package->objects[0].initialValue->ref().toUInt64(), 3U);
+}
+
+TEST_F(VhdlDesignTest, ASharedVariableOfAProtectedTypeIsRefused) {
+    EXPECT_EQ(translate(R"(
+entity tb is end entity;
+
+architecture test of tb is
+  type counter_t is protected
+    procedure add;
+  end protected;
+  type counter_t is protected body
+    variable count : natural := 0;
+    procedure add is
+    begin
+      count := count + 1;
+    end procedure;
+  end protected body;
+  shared variable counter : counter_t;
+begin
+end architecture;
+)"),
+              nullptr);
+    const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
+    ASSERT_NE(refused, nullptr) << transcript();
+}
+
 TEST_F(VhdlDesignTest, APathNameIsRefusedWhereItIsNotShown) {
     // Only a message or a write shows one; elsewhere it would be a string of each instance's
     // length, which one translation cannot hold.
@@ -1201,7 +1312,7 @@ architecture test of tb is
   function count(n : integer) return integer is
     variable k : integer := n;
   begin
-    bump(k);
+    report "counting";
     return k;
   end function;
 begin
@@ -1218,9 +1329,165 @@ end architecture;
     EXPECT_EQ(refused->message.find("not static"), std::string::npos) << refused->message;
     ASSERT_EQ(refused->notes.size(), 1U);
     EXPECT_EQ(refused->notes[0].message,
-              "computing 'count' stopped at this procedure call, which cannot be computed before "
-              "the simulation yet");
+              "computing 'count' stopped at this report, which cannot be computed before the "
+              "simulation yet");
     EXPECT_EQ(sources.lineNumber(refused->notes[0].location), 14U);
+}
+
+TEST_F(VhdlDesignTest, AFunctionThatChangesWhatOutlivesItIsNotComputedBeforeTheRun) {
+    // Folding the call would lose what it does to the counter, so the call stays in the run.
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is
+end entity;
+
+architecture test of tb is
+begin
+  process
+    variable calls : integer := 0;
+    impure function next_call return integer is
+    begin
+      calls := 5;
+      return 3;
+    end function;
+    variable k : integer;
+  begin
+    k := next_call;
+    report integer'image(k) & " " & integer'image(calls);
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    simulation.run();
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"3 5"});
+}
+
+TEST_F(VhdlDesignTest, StaticArithmeticThatOverflowsWrapsWithOneWarning) {
+    // ModelSim wraps it, and the standard, GHDL and Vivado make it an error. An integer is 32 bits
+    // wide, so 2**32 is 0; the arithmetic of a branch not taken is not computed.
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is
+end entity;
+
+architecture test of tb is
+  function top(w : integer) return integer is
+  begin
+    if w > 64 then
+      return 2 ** w - 7;
+    end if;
+    return 2 ** w - 1;
+  end function;
+  constant a : integer := top(32);
+  constant b : integer := top(32) + top(4);
+begin
+  process
+  begin
+    report integer'image(a) & " " & integer'image(b);
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    const auto warnings = std::ranges::count_if(consumer.received, [](const Diagnostic& reported) {
+        return reported.code == DiagCode::VhdlWarning
+               && reported.message.starts_with("this integer arithmetic overflows");
+    });
+    EXPECT_EQ(warnings, 1) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    simulation.run();
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"-1 14"});
+}
+
+TEST_F(VhdlDesignTest, AnElementOutsideItsArrayIsAnErrorOnlyWhereItRuns) {
+    // Code of a design whose generic makes a vector shorter than it indexes is legal while it does
+    // not run, as a component guards what a width of its lacks.
+    const auto design = [](std::string_view width) {
+        return std::format(R"(
+entity part is
+  generic (width : natural);
+end entity;
+
+architecture test of part is
+  signal v : bit_vector(width - 1 downto 0) := (others => '1');
+  signal n : natural := width;
+begin
+  process
+    variable got : bit := '0';
+    variable part : bit_vector(1 downto 0) := "00";
+  begin
+    if n > 2 then
+      got := v(2);
+    end if;
+    if n > 3 then
+      part := v(3 downto 2);
+    end if;
+    report bit'image(got) & bit'image(part(1));
+    got := v(1);
+    report bit'image(got);
+    wait;
+  end process;
+end architecture;
+
+entity tb is
+end entity;
+
+architecture test of tb is
+begin
+  p : entity work.part generic map (width => {});
+end architecture;
+)",
+                           width);
+    };
+    std::unique_ptr<enzan::eir::Design> guarded = translate(design("2"), "tb");
+    ASSERT_NE(guarded, nullptr) << transcript();
+    Simulation within(std::move(*guarded), "tb");
+    ASSERT_TRUE(within.ready()) << within.messages().front();
+    within.run();
+    EXPECT_EQ(within.messages(), (std::vector<std::string>{"'0''0'", "'1'"}));
+
+    std::unique_ptr<enzan::eir::Design> reached = translate(design("1"), "tb");
+    ASSERT_NE(reached, nullptr) << transcript();
+    Simulation outside(std::move(*reached), "tb");
+    ASSERT_TRUE(outside.ready()) << outside.messages().front();
+    outside.run();
+    ASSERT_EQ(outside.messages().size(), 2U);
+    EXPECT_EQ(outside.messages()[1], "index 1 is outside the bounds 0 downto 0");
+}
+
+TEST_F(VhdlDesignTest, AFunctionsResultHasTheLengthItReturns) {
+    // GHDL takes an attribute of a call only when it is told to be relaxed.
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is
+end entity;
+
+architecture test of tb is
+  function ones(k : natural) return bit_vector is
+    variable v : bit_vector(k downto 1) := (others => '1');
+  begin
+    return v;
+  end function;
+  signal n : natural := 3;
+begin
+  process
+  begin
+    report integer'image(ones(3)'length) & " " & integer'image(ones(0)'length) & " "
+           & integer'image(ones(4)'left) & " " & integer'image(ones(4)'right) & " "
+           & boolean'image(ones(4)'ascending);
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    simulation.run();
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"3 0 4 1 false"});
 }
 
 TEST_F(VhdlDesignTest, AFunctionsUnusedLineDoesNotStopItsValue) {
@@ -1730,7 +1997,7 @@ architecture test of tb is
   function base return integer is
     variable x : integer;
   begin
-    pick(x);
+    report "picking";
     return x;
   end function;
 begin
@@ -1744,15 +2011,122 @@ end architecture;
     EXPECT_NE(refused->message.find("computing the value of the generic 'base'"), std::string::npos)
         << refused->message;
     ASSERT_EQ(refused->notes.size(), 1U);
-    EXPECT_NE(refused->notes[0].message.find("'base' stopped at this procedure call"),
-              std::string::npos)
+    EXPECT_NE(refused->notes[0].message.find("'base' stopped at this report"), std::string::npos)
         << refused->notes[0].message;
     EXPECT_EQ(sources.lineNumber(refused->notes[0].location), 22U);
 }
 
 TEST_F(VhdlDesignTest, APredefinedFunctionNotTranslatedIsNamedByWhatItIsAppliedTo) {
-    // Every `to_string` returns a string, so naming the result would not tell one overload from
-    // another; what it is applied to does.
+    // Every type has a `minimum`; what it is applied to tells which.
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is
+end entity;
+
+architecture test of tb is
+  signal a : bit_vector(1 to 4);
+  signal b : bit_vector(1 to 3);
+begin
+  process
+  begin
+    report to_string(minimum(a, b));
+    wait;
+  end process;
+end architecture;
+)",
+                                                                 "tb");
+    EXPECT_EQ(design, nullptr);
+    const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
+    ASSERT_NE(refused, nullptr) << transcript();
+    EXPECT_NE(refused->message.find("the predefined MINIMUM of BIT_VECTOR, BIT_VECTOR"),
+              std::string::npos)
+        << refused->message;
+}
+
+TEST_F(VhdlDesignTest, TheCharactersOfANullLineFail) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+use std.textio.all;
+
+entity tb is
+end entity;
+
+architecture test of tb is
+begin
+  process
+    variable l : line;
+  begin
+    report l.all;
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>{"the string of a null line"});
+}
+
+TEST_F(VhdlDesignTest, ASliceOutsideALinesCharactersFails) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+use std.textio.all;
+
+entity tb is
+end entity;
+
+architecture test of tb is
+begin
+  process
+    variable l : line;
+    variable n : natural := 4;
+  begin
+    write(l, string'("abc"));
+    n := n + 1;
+    report l(2 to n);
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    EXPECT_EQ(simulation.messages(),
+              std::vector<std::string>{"2 to 5 is outside the bounds 1 to 3"});
+}
+
+TEST_F(VhdlDesignTest, AStringOfAnotherLengthThanItsTargetEndsTheRun) {
+    std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is
+end entity;
+
+architecture test of tb is
+begin
+  process
+    variable n : integer := 99;
+    variable s : string(1 to 2);
+  begin
+    s := integer'image(n);
+    n := n + 1;
+    s := integer'image(n);
+    wait;
+  end process;
+end architecture;
+)",
+                                                           "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    EXPECT_EQ(simulation.run(), RunStatus::Error);
+    EXPECT_EQ(simulation.messages(),
+              std::vector<std::string>{"a string of length 3 is used where one of length 2 is"});
+}
+
+TEST_F(VhdlDesignTest, AFormatOfARealThatIsNotOneIsRefused) {
     const std::unique_ptr<enzan::eir::Design> design = translate(R"(
 entity tb is
 end entity;
@@ -1762,7 +2136,7 @@ architecture test of tb is
 begin
   process
   begin
-    report to_string(r, "%.3f");
+    report to_string(r, "%d");
     wait;
   end process;
 end architecture;
@@ -1771,8 +2145,7 @@ end architecture;
     EXPECT_EQ(design, nullptr);
     const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
     ASSERT_NE(refused, nullptr) << transcript();
-    EXPECT_NE(refused->message.find("the predefined TO_STRING of REAL, STRING"), std::string::npos)
-        << refused->message;
+    EXPECT_NE(refused->message.find("a format of a real"), std::string::npos) << refused->message;
 }
 
 TEST_F(VhdlDesignTest, AConversionWithinABaseTypeKeepsTheValue) {
@@ -2362,7 +2735,7 @@ end architecture;
 
 TEST_F(VhdlDesignTest, AnEntitySystemVerilogInstantiatesIsDescribedWithItsNamesAsDeclared) {
     // Its generics and ports in the case written, which SystemVerilog names them in; a generic no
-    // parameter can hold is left out.
+    // parameter can hold is said to be one, so that setting it is refused.
     described = {"FIFO"};
     onlyRequested = true;
     const std::unique_ptr<enzan::eir::Design> design = translate(InstantiatedFromSystemVerilog);
@@ -2379,7 +2752,8 @@ TEST_F(VhdlDesignTest, AnEntitySystemVerilogInstantiatesIsDescribedWithItsNamesA
                   {.name = "Name", .kind = Kind::String, .length = 0, .value = "\"f\""},
                   {.name = "Init", .kind = Kind::LogicVector, .length = 4, .value = "4'b01zx"},
                   {.name = "Flag", .kind = Kind::Bit, .length = 0, .value = "1'b0"},
-                  {.name = "Level", .kind = Kind::Logic, .length = 0, .value = "1'b1"}}));
+                  {.name = "Level", .kind = Kind::Logic, .length = 0, .value = "1'b1"},
+                  {.name = "Period", .kind = Kind::Other, .length = 0, .value = "0"}}));
     using enzan::eir::PortDirection;
     using Port = enzan::eir::UnitInterface::Port;
     EXPECT_EQ(unit.ports, (std::vector<Port>{{.name = "Clk",
@@ -2479,6 +2853,174 @@ TEST_F(VhdlDesignTest, AValueNoValueOfTheGenericsTypeIsRefused) {
     const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
     ASSERT_NE(refused, nullptr) << transcript();
     EXPECT_NE(refused->message.find("'init'"), std::string::npos) << refused->message;
+}
+
+TEST_F(VhdlDesignTest, AGenericMappedToASignalOrAgainstItsIndexTypeIsWarnedOf) {
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity holder is
+  generic (flag : boolean; bits : bit_vector);
+end entity;
+architecture a of holder is begin end architecture;
+entity tb is end entity;
+architecture a of tb is
+  signal start : boolean := true;
+begin
+  u : entity work.holder generic map (flag => start, bits(3 downto 0) => "0011");
+end architecture;
+)",
+                                                                 "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    ASSERT_EQ(consumer.received.size(), 2U) << transcript();
+    EXPECT_EQ(consumer.received[0].code, DiagCode::VhdlWarning);
+    EXPECT_NE(consumer.received[0].message.find("initial value of the signal 'start'"),
+              std::string::npos)
+        << transcript();
+    EXPECT_EQ(consumer.received[1].code, DiagCode::VhdlWarning);
+    EXPECT_NE(consumer.received[1].message.find("the slice of the generic 'bits'"),
+              std::string::npos)
+        << transcript();
+}
+
+TEST_F(VhdlDesignTest, AGenericMappedToASignalsBoundsIsNotWarnedOf) {
+    // The signal is named for its bounds, which another generic gives it; no value of it is read.
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity holder is
+  generic (width, high : natural);
+end entity;
+architecture a of holder is begin
+  process begin report integer'image(width) & " " & integer'image(high); wait; end process;
+end architecture;
+entity tb is generic (n : natural := 9); end entity;
+architecture a of tb is
+  signal d : bit_vector(n - 1 downto 0);
+begin
+  u : entity work.holder generic map (width => d'length, high => d'high);
+end architecture;
+)",
+                                                                 "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    EXPECT_TRUE(consumer.received.empty()) << transcript();
+
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    simulation.run();
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>({"9 8"}));
+}
+
+TEST_F(VhdlDesignTest, APowerOfAnyExponentIsComputedBeforeTheRun) {
+    // In as many steps as the exponent has bits. 3 to the power of 2**31 - 1 wraps to the inverse
+    // of 3, and its overflow is warned of as any other is.
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is generic (e : natural := 2147483647); end entity;
+architecture a of tb is
+  constant odd : integer := (-1) ** e;
+  constant low : integer := (-2) ** 31;
+  constant wrapped : integer := 3 ** e;
+begin
+  process begin
+    report integer'image(odd) & " " & integer'image(low) & " " & integer'image(wrapped);
+    wait;
+  end process;
+end architecture;
+)",
+                                                                 "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    ASSERT_EQ(consumer.received.size(), 1U) << transcript();
+    EXPECT_NE(consumer.received[0].message.find("overflows"), std::string::npos) << transcript();
+
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    simulation.run();
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>({"-1 -2147483648 -1431655765"}));
+}
+
+TEST_F(VhdlDesignTest, SlicesOfAGenericRunningBothWaysAreRefused) {
+    EXPECT_EQ(translate(R"(
+entity holder is
+  generic (bits : bit_vector);
+end entity;
+architecture a of holder is begin end architecture;
+entity tb is end entity;
+architecture a of tb is
+begin
+  u : entity work.holder generic map (bits(1 downto 0) => "01", bits(2 to 3) => "01");
+end architecture;
+)",
+                        "tb"),
+              nullptr);
+    const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
+    ASSERT_NE(refused, nullptr) << transcript();
+    EXPECT_NE(refused->message.find("'bits'"), std::string::npos) << refused->message;
+}
+
+TEST_F(VhdlDesignTest, ADefaultIsComputedFromTheValuesSystemVerilogSets) {
+    // `twice` is 6 for a `width` of 3, and not the 8 it is for the default width: the port tells.
+    entityRequests.push_back(
+        {.placeholder = "p",
+         .unit = "sized",
+         .parameters = {{.name = "width", .value = "3"}, {.name = "twice", .value = "default"}},
+         .ports = {}});
+    onlyRequested = true;
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity sized is
+  generic (width : integer := 4; twice : integer := width * 2);
+  port (data : in bit_vector(twice - 1 downto 0));
+end entity;
+architecture a of sized is begin end architecture;
+)");
+    ASSERT_NE(design, nullptr) << transcript();
+    ASSERT_EQ(exchange.answers.size(), 1U);
+    const enzan::eir::ModuleDefinition* sized = design->findModule(exchange.answers[0]);
+    ASSERT_NE(sized, nullptr);
+    ASSERT_EQ(sized->ports.size(), 1U);
+    const enzan::eir::VhdlType& type =
+        sized->vhdlTypes.at(sized->objects[sized->ports[0].objectIndex].vhdlType);
+    ASSERT_EQ(type.ranges.size(), 1U);
+    EXPECT_EQ(type.ranges[0].left, 5);
+}
+
+TEST_F(VhdlDesignTest, AnArrayThatIsNoValueOfTheGenericIsRefused) {
+    // Too short; of vectors of another length; not an array of vectors; and of an integer its
+    // element type does not hold, which is said as a range.
+    constexpr std::string_view Source = R"(
+package types is
+  type vectors is array (natural range <>) of bit_vector(3 downto 0);
+  type naturals is array (natural range <>) of natural;
+end package;
+use work.types.all;
+entity decoder is
+  generic (bases : vectors(0 to 1) := (others => "0000"); weights : naturals := (0 => 1);
+           ports : natural := 1);
+end entity;
+architecture a of decoder is begin end architecture;
+)";
+
+    struct Case {
+        std::string name;
+        std::string value;
+        DiagCode code;
+    };
+
+    const std::vector<Case> cases{
+        {.name = "bases", .value = "'{4'b0000}", .code = DiagCode::VhdlUnsupported},
+        {.name = "bases", .value = "'{4'b0000, 5'b00000}", .code = DiagCode::VhdlUnsupported},
+        {.name = "bases", .value = "'{1, 2}", .code = DiagCode::VhdlUnsupported},
+        {.name = "weights", .value = "'{1, -2}", .code = DiagCode::VhdlError},
+        {.name = "ports", .value = "-1", .code = DiagCode::VhdlError},
+    };
+    for (const Case& one : cases) {
+        entityRequests = {{.placeholder = "p",
+                           .unit = "decoder",
+                           .parameters = {{.name = one.name, .value = one.value}},
+                           .ports = {}}};
+        onlyRequested = true;
+        consumer.received.clear();
+        EXPECT_EQ(translate(Source), nullptr) << one.value;
+        const Diagnostic* refused = first(one.code);
+        ASSERT_NE(refused, nullptr) << one.value << transcript();
+        EXPECT_NE(refused->message.find("'" + one.name + "'"), std::string::npos)
+            << refused->message;
+    }
 }
 
 TEST_F(VhdlDesignTest, AGenericSystemVerilogLeavesWithoutADefaultIsRefused) {
@@ -4090,11 +4632,11 @@ end architecture;
     EXPECT_EQ(simulation.messages().front(), "index 8 is outside the bounds 7 downto 0");
 }
 
-TEST_F(VhdlDesignTest, ASliceOfASignalWhoseLengthMovesIsRefused) {
-    // Its bits would be a part of a width only the run knows, which a part of a signal is not.
-    // A product of two values that move is not taken for a length that stays, whatever values
-    // the two bounds happen to agree at.
-    for (const char* bounds : {"x downto 0", "x * x + 2 downto x"}) {
+TEST_F(VhdlDesignTest, ASliceOfASignalWhoseLengthMovesDrivesTheWholeSignal) {
+    // Which elements it assigns only the run knows, so the process drives every one. A product of
+    // two values that move is not taken for a length that stays, whatever values the two bounds
+    // happen to agree at.
+    for (const char* bounds : {"x downto 0", "x * x + 2 downto x", "x - 1 downto x"}) {
         consumer.received.clear();
         const std::unique_ptr<enzan::eir::Design> design = translate(std::format(R"(
 entity tb is
@@ -4113,11 +4655,13 @@ end architecture;
 )",
                                                                                  bounds),
                                                                      "tb");
-        EXPECT_EQ(design, nullptr) << bounds;
-        const Diagnostic* refused = first(DiagCode::VhdlUnsupported);
-        ASSERT_NE(refused, nullptr) << bounds << transcript();
-        EXPECT_NE(refused->message.find("whose length is not either"), std::string::npos)
-            << refused->message;
+        ASSERT_NE(design, nullptr) << bounds << transcript();
+        const ModuleDefinition* top = design->findModule("tb");
+        ASSERT_NE(top, nullptr) << bounds;
+        const enzan::eir::Process& process = top->processes.front();
+        ASSERT_EQ(process.writeSet.size(), 1U) << bounds;
+        EXPECT_EQ(process.writeSet.front().lowBit, 0U) << bounds;
+        EXPECT_EQ(process.writeSet.front().width, top->objects.front().type.bitWidth()) << bounds;
     }
 }
 
@@ -4692,10 +5236,11 @@ end entity;
 
 architecture test of tb is
   function squared (n : integer) return integer is
-    variable result : integer;
+    type pointer is access integer;
+    variable result : pointer;
   begin
-    result := n ** 2;
-    return result;
+    result := new integer'(n * n);
+    return result.all;
   end function;
   signal a, b, x, y : integer := 3;
 begin

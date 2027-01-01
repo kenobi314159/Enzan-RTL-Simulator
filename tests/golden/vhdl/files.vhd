@@ -29,6 +29,11 @@ begin
     variable s : string(1 to 6);
     variable len : natural;
     variable n : integer := 0;
+    variable status : file_open_status;
+    procedure open_strings(file f : str_file; result : out file_open_status) is
+    begin
+      file_open(result, f, "strings.bin", read_mode);
+    end procedure;
   begin
     for k in -2 to 3 loop
       write(fi, k * 1000);
@@ -68,6 +73,23 @@ begin
       read(fs, s, len);
       report "length " & integer'image(len) & " string " & s;
     end loop;
+    file_close(fs);
+
+    -- A status in place of an error: the file is left as it was unless it is open_ok.
+    file_open(status, fs, "missing.bin", read_mode);
+    assert status = name_error report "a missing file" severity failure;
+    open_strings(fs, status);
+    assert status = open_ok report "a file that is there" severity failure;
+    read(fs, s, len);
+    file_open(status, fs, "ints.bin", read_mode);
+    assert status = status_error report "a file already open" severity failure;
+    read(fs, s, len);
+    assert s(1 to 5) = "enzan" report "still the first file" severity failure;
+    file_open(status, fv, "no/such/directory.bin", write_mode);
+    assert status = status_error report "open since before" severity failure;
+    file_close(fv);
+    file_open(status, fv, "no/such/directory.bin", write_mode);
+    assert status = name_error report "a file no one can create" severity failure;
     report "PASS files";
     wait;
   end process;

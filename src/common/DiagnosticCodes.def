@@ -68,6 +68,11 @@ ENZAN_DIAG(ParallelPathFromOneBit, 1014, Warning,
            "{}; a path from one bit joins it to every bit of the output, so it is accepted as a "
            "full path")
 
+ENZAN_DIAG(PortShapeDiffers, 1015, Warning,
+           "the port '{}' of the VHDL entity '{}' is {} in SystemVerilog and is connected to {}, "
+           "which the standard does not allow; they hold as many bits, so they are connected bit "
+           "by bit, the left element first")
+
 // --- 2000-2999: VHDL frontend -----------------------------------------------
 
 ENZAN_DIAG(VhdlError, 2001, Error, "{}")

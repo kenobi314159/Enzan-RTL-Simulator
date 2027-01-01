@@ -10,8 +10,8 @@
 # add one from outside. The copy is made of links rather than of files, so it follows the
 # cocotb it was made from, and nothing is written into that cocotb's installation.
 #
-# A cocotb with a Makefile.enzan of its own keeps it: the one beside this script is for cocotb 2.1,
-# and loads cocotb in a way later releases removed.
+# A cocotb with a Makefile.enzan of its own keeps it: the one beside this script is for cocotb 2.1
+# and 1.9, and loads cocotb in a way later releases removed.
 #
 # The cocotb used is the one `cocotb-config` belongs to, or the one the Python named by
 # COCOTB_PYTHON has installed.
@@ -27,7 +27,10 @@ readonly here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 readonly target="$1"
 
 if [[ -n "${COCOTB_PYTHON:-}" ]]; then
-    source="$("$COCOTB_PYTHON" -m cocotb_tools.config --makefiles)"
+    # cocotb 1.x has the program inside its own package.
+    config=cocotb_tools.config
+    "$COCOTB_PYTHON" -c "import $config" 2>/dev/null || config=cocotb.config
+    source="$("$COCOTB_PYTHON" -m "$config" --makefiles)"
 else
     source="$(cocotb-config --makefiles)"
 fi

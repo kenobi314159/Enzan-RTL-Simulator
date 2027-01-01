@@ -217,6 +217,12 @@ public:
     bool initializeBoundaries(Arena& arena, DiagnosticEngine& diagnostics, bool& changed,
                               bool reportInvalid) const;
 
+    /// The signals that take their first value as an event of time zero, in index order: what
+    /// crosses from VHDL into a SystemVerilog port, and a net with no driver and a value of its
+    /// own, a `tri0`, a `tri1` or a supply. They hold the value from the start, so that whatever
+    /// reads one first reads it, and the kernel announces the change (`Kernel::initialEvents`).
+    [[nodiscard]] std::vector<std::uint32_t> initialEvents() const;
+
     /// Returns the signal index for a hierarchical path, or `NoSignal`.
     [[nodiscard]] std::uint32_t findSignal(std::string_view path) const;
 

@@ -302,8 +302,13 @@ disagree with commercial tools on real designs, this section is what gets update
   a net it drives still resolves its drivers. Elaboration makes it from what the VHDL side's type is
   made of, so neither frontend converts anything. The delta is observable and will surprise people,
   so it MUST be documented for users. Each boundary's initial effective value comes from its
-  connected, initialized signal in that particular instance, not the default in its declaration;
-  this initialization creates no event. A real value entering VHDL is checked against the
+  connected, initialized signal in that particular instance, not the default in its declaration.
+  Into VHDL this initialization creates no event, a VHDL port having its actual's initial value
+  before anything runs. **Into SystemVerilog it is an event of time zero, with its edge**, once every
+  process has started: a SystemVerilog net has no initial value but takes one, vendors' models
+  copy a port with `always @(port)` and hold `x` for ever without the event, and commercial
+  simulators give it. A `tri0`, a `tri1` or a supply that nothing drives has the same event in
+  SystemVerilog alone. A real value entering VHDL is checked against the
   destination's subtype before it is assigned, including at initialization; values outside that
   range, including infinities and NaNs, are reported at the boundary.
 - Values convert as 3.6 maps them: `std_ulogic` to four-state bits and back, `bit` and `boolean` to
@@ -500,9 +505,9 @@ what it reaches beyond its parameters (4.2). It belongs to the definition declar
 names it by that definition and its name. Nothing in it is particular to VHDL.
 
 - **A subprogram is specialised by the lengths of its unconstrained parameters**, and by the scalar
-  values its own widths are computed from, so that every width in EIR stays fixed: `numeric_std."+"`
-  on 8-bit and on 32-bit operands is two bodies. A string whose length only the run knows is passed
-  in scratch, to one body for every such length.
+  values its own widths are computed from or that choose which `return` it reaches, so that every
+  width in EIR stays fixed: `numeric_std."+"` on 8-bit and on 32-bit operands is two bodies. A
+  string whose length only the run knows is passed in scratch, to one body for every such length.
 - **A call's frame lives on one stack the kernel owns.** A subprogram never suspends — one that
   waits, or takes a signal parameter, is inlined into its caller instead — so every frame is popped
   before its process suspends, and one stack serves the single-threaded kernel. It is sized at
@@ -721,6 +726,9 @@ kinds. And NVC covers nearly all of VHDL-2008, with a maintainer responsive on f
 - **Its constant evaluator is replaced.** NVC folds locally static expressions by running them on
   its JIT; Enzan supplies the two functions the simplifier calls instead, so the trees keep those
   expressions and the adapter folds them as it translates.
+- **NVC's sources are never edited.** Where Enzan needs a statement of them to differ, the build
+  compiles a copy it makes from the pinned file with that statement replaced, and fails to
+  configure when the pin no longer holds it.
 
 Two costs follow, and neither is an API problem. NVC's runtime implements much of the standard
 packages as builtins and foreign functions, so **Enzan supplies its own implementation of whatever
@@ -752,6 +760,25 @@ What a VHDL design becomes in EIR, in outline:
 
 - **A process** loops for ever, its variables registers. It is a **driver** of each signal it
   assigns (3.7), so two processes assigning one unresolved signal are refused.
+- **A shared variable is an object**, written by a store and not by a driver, so any process may
+  assign it and what one assigns another reads at once. Nothing is sensitive to it. A package's is
+  an object of the package's definition, as a SystemVerilog package's variable is (5.1), whose
+  instance is `/<library>.<package>`, two libraries being free to have a package of one name.
+  **One that is not of a protected type is accepted with a warning**, though VHDL-2000 and later
+  refuse it: it is how a memory of two write ports is written, and commercial tools take it.
+- **What the standard refuses is accepted with a warning where other simulators run it and agree on
+  what it means**, and only there: a shared variable that is not protected; a choice of a case
+  statement, or one of several of an array aggregate, that elaboration knows but that is not
+  locally static; a file declared in a pure function. What only elaboration can find wrong with
+  such choices, two covering one value or none covering another, is an error then. NVC's own
+  `--relaxed` lets a score of rules go, so it is not used: an error NVC carries on from is lowered
+  as it reports it, and the checks of choices, which it does not carry on from, are relaxed where it
+  makes them.
+- **A package's signal is an object of the package's definition** too, one signal whichever units
+  drive it or wait for it. Elaboration gives it its slot at the first reference it reaches,
+  before the package's instance exists, since a port may be connected to the signal and ports are
+  bound as the tree is made. One of a package nested in it is named through that one,
+  `/work.outer/inner.count`.
 - **Arrays and records are flat** (4.3), and an index known only at run time is checked against the
   bounds, as VHDL's index check is.
 - **A function is a subprogram translated once per shape** it is called with (4.1); a procedure, a
@@ -769,7 +796,17 @@ What a VHDL design becomes in EIR, in outline:
   and of what the unit declares; a SystemVerilog module above a VHDL instance is named by its
   instance alone, having no architecture.
 - **Constant functions run in the adapter.** A call that does not fold where a static value is
-  needed is refused, naming the call and the statement its run stopped at.
+  needed is refused, naming the call and the statement its run stopped at. An impure function folds
+  as a pure one does, and so does a procedure a function calls: a run stops at anything that reads
+  the simulation or changes more than its own variables, so what folds used neither. What a
+  constant of a package without generics folds to is kept, since computing it at every use takes
+  time exponential in how deep such constants build on each other. One a subprogram declares is not,
+  as its value may depend on a parameter.
+- **Static integer arithmetic that overflows wraps, with a warning.** The standard makes it an
+  error, as GHDL and Vivado do; ModelSim wraps, and so does Enzan's own arithmetic in the run, which
+  is not checked.
+- **An index outside its array is an error where it runs**, not where it is translated, even when
+  both are static: a generic may make a vector shorter than code it guards indexes.
 - **The IEEE packages are translated from their own bodies.** `report` and a failed `assert` report
   their severity, and failure, or the severity `--assert-level` names, ends the run. **Except that a
   call of the operators of `std_logic_1164` and `numeric_std` on vectors is computed on the numbers
@@ -787,8 +824,13 @@ language's unit names a placeholder and asks the other frontend for the unit its
 the session links the two by port name.
 
 - SystemVerilog instantiates a VHDL entity by its name, the entity's interface given to slang as the
-  module it would otherwise not find, so that the instance type-checks. The architecture is the
-  entity's default one, since choosing another takes a `config`, which Enzan does not read.
+  module it would otherwise not find, so that the instance type-checks. A generic the instance
+  leaves alone is asked for as left alone, never as a value, since its default may be computed from
+  the generics before it; that and arrays of any type are why a system function of that module, and
+  no expression in it, finds the types of the ports for the instance's values. The function also gives
+  a port the type it is connected to when that holds as many bits in another shape, which other
+  simulators connect and the standard does not allow, so it comes with a warning. The architecture is
+  the entity's default one, since choosing another takes a `config`, which Enzan does not read.
 - VHDL instantiates a SystemVerilog module through a component of the module's name, bound to the
   module when no entity of that name exists — the default binding of IEEE 1076 extended to the other
   language, as commercial tools extend it. The component's generics are the module's parameters,
@@ -1213,6 +1255,9 @@ the standard (9.7). `COCOTB_HDL_TIMEPRECISION` becomes `--timescale`. In a desig
 the toplevel's language's library is loaded with `--vpi` or `--vhpi` and the other through
 `GPI_EXTRA`, as cocotb does elsewhere.
 
+**One makefile serves cocotb 2.1 and 1.9**: what 1.9's makefiles lack is defined at its top, and the
+rest is common. 1.9's VPI library is its build for VCS, which has no workaround in it either.
+
 **The makefile keeps one-shot analysis as its default, because a library is opt-in** (4.4).
 `ENZAN_OUT_LIB` opts the main sources into a separate, dependency-file-backed analysis target, and
 `ENZAN_INPUT_LIBRARIES` names existing libraries in their search order. Each library
@@ -1236,6 +1281,12 @@ reads to decide what a handle is before it reads a value.
   built only with the VHDL frontend.
 - **A declared object's case name** is read from its declaration, since NVC's analysis keeps no
   case; a region's name is in upper case, since EIR keeps no position of a block's label.
+- **A callback can be disabled and enabled**, which cocotb 1.9 does where 2.1 removes and registers
+  again. A disabled callback keeps its place, and an occurrence that passes meanwhile is not
+  delivered later; a one-shot callback whose occurrence passes is spent.
+- **`vhpiCbRepLastKnownDeltaCycle` fires whenever the step settles**, again if the design has moved on
+  since it last did. cocotb 1.9 makes all its writes from one such callback, and a write made after
+  an edge would otherwise land a time step late.
 
 **Each interface shows its own language.** VPI finds no VHDL object by name, and returns a VHDL
 instance it meets in an iteration as a named `vpiUnknown`; VHPI shows a SystemVerilog region as one
@@ -1788,7 +1839,8 @@ list is ratcheted as 14.4 describes. **The cocotb version is named in one file**
 from, and the suite is fetched to match what is installed rather than restating the version. Most of
 cocotb's cases have a VHDL design beside the Verilog one, so the suite runs once for each toplevel
 language, each with its own list. A golden cocotb test for each language pins the VPI and VHPI
-behaviour cocotb relies on, whatever the pass rate is.
+behaviour cocotb relies on, whatever the pass rate is. The golden tests run with cocotb 1.9 as well,
+whose version a second file names; its own suite does not.
 
 ### 14.7 Sanitisers and fuzzing
 

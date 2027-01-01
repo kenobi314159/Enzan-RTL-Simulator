@@ -49,7 +49,7 @@ counted on, and it is exactly the path 5.2 says Enzan does not use.
 `eval_try_fold`; nothing else Enzan builds calls into `eval.c`. Enzan does not compile it and
 supplies those two itself (`third_party/nvc-analysis/enzan_nvc_seam.c`); with `eval_possible`
 answering no, analysis needs **34 objects, about 66,000 lines**, and none of the lowering, JIT,
-runtime or `libffi`. No NVC source changes.
+runtime or `libffi`. No NVC source changes for it.
 
 What that costs was measured on NEORV32 (61 files, 160 design units). NVC's evaluator folds 159
 expressions during its analysis: 135 implicit type conversions, such as the bounds of `for i in 0
@@ -73,6 +73,17 @@ NVC's copy of FastLZ renamed where it is compiled, since GTKWave's FST library, 
 Enzan, vendors the same file under the same names. It also generates C++ copies of NVC's headers
 for the adapter: NVC's are C that C++ rejects in three places, parameters named `new` and
 `class` and C11's `_Static_assert`, and the copies change only those.
+
+Three sources are compiled from such copies as well. `sem.c` and `bounds.c` are, to accept with a warning
+a choice of a case statement or of an array aggregate that is globally but not locally static, as
+commercial simulators do. NVC has no option for it: `--relaxed` leaves both checks alone. Lowering
+the error in the diagnostic consumer, as Enzan does with others, would not do, since `sem.c` leaves
+a statement at its first error and would skip the checks after it. The statements replaced are
+written out in `third_party/nvc-analysis/CMakeLists.txt`, and a pin that no longer holds one stops
+the configuration. `bounds.c` then has to leave out a choice it cannot fold, which it would
+otherwise end the analysis on. `simp.c` is a third, for a generic mapped slice by slice,
+`G(7 downto 4) => X"5"`, which NVC stops at where it gathers the parts into one aggregate: the
+replacement gathers a slice as it does an element.
 
 ## The files
 
@@ -153,7 +164,9 @@ values, and NVC's evaluator is not built.
 - **Threads.** `thread_init` is required, and analysis starts no thread.
 - **Diagnostics.** `diag_set_consumer` receives every error, warning and note as a `diag_t`, with
   its level, text, location and hints through `diag_get_text`, `diag_get_loc`, `diag_hints` and
-  `diag_get_hint`, which is what translating them into Enzan's ENZ2000–2999 needs.
+  `diag_get_hint`, which is what translating them into Enzan's ENZ2000–2999 needs. It counts an error
+  after the consumer returns, at the level `diag_level` then has, so a consumer can lower one, as
+  Enzan does for a shared variable of a type that is not protected.
 - **Fatal errors end the process.** `fatal`, `fatal_at`, `fatal_errno` and `fatal_trace` detach the
   consumer, print to standard error and call `exit(1)`, which is Enzan's status for a wrong command
   line. Not all of them are NVC's internal errors: a design whose `library` clause names a library
@@ -174,5 +187,6 @@ ends it before they can run.
 2. Link a driver doing only the sequence above, with `enzan_nvc_seam.c` in place of `eval.c`, against
    `lib/libnvc.a` with `-Wl,-Map=<file>`. The archive members the map lists as included are the
    file list; compare them with the list above.
-3. Repeat the NEORV32 measurements above, and run the VHDL golden tests, which are what catch
+3. Bring the statements `enzan_nvc_relax` replaces up to date if the configuration stops at one.
+4. Repeat the NEORV32 measurements above, and run the VHDL golden tests, which are what catch
    drift.

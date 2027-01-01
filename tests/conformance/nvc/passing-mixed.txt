@@ -1,6 +1,7 @@
 # The NVC regression tests of VHDL with Verilog that pass, each by its name in NVC's
 # test/regress/testlist.txt, run with `run-suite.sh ... mixed`. ratchet.sh holds every such run
 # to this list, as passing.txt holds the others.
+issue1285
 mixed8
 signed1
 timescale1

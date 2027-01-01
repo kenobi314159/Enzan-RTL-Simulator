@@ -93,6 +93,8 @@ def read_vcd(path: Path) -> dict[str, list[tuple[int, str]]]:
             # declares `g(0).u`; GHDL nests a scope for it. No VHDL name has a dot, so a dot is
             # a scope either way.
             path = "/".join([*scopes, name]).replace(".", "/")
+            # Enzan's scope of a package has its library in its name, GHDL's has not.
+            path = path.removeprefix("work/")
             names.setdefault(identifier, []).append(path)
             widths[identifier] = width
             position = tokens.index("$end", position) + 1

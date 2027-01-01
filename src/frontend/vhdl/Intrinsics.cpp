@@ -212,9 +212,11 @@ BodyTranslator::NativeResult BodyTranslator::nativeCall(tree_t call, tree_t decl
             fail(actuals[index], "an actual whose bounds are not known here");
             return {.handled = true, .value = std::nullopt};
         }
+        // A null array that shows only once it is computed, `to_integer(unsigned(address))`.
+        if (vector && value->layout.isNull()) return {};
         shape.bounds.push_back(vector ? std::optional(value->layout.index) : std::nullopt);
         shape.elementBounds.push_back(vector ? elementBoundsOf(tree_type(formal), value->layout)
-                                             : std::nullopt);
+                                             : Folder::Ranges{});
         shape.values.push_back(vector ? std::nullopt : folder().integer(actuals[index]));
         values.push_back(*value);
     }

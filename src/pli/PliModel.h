@@ -145,6 +145,10 @@ struct PliContext::Callback final : Object {
     /// VHPI's repetitive callbacks, `vhpiCbRep...`, which fire at every occurrence until they are
     /// removed rather than once.
     bool repeats = false;
+
+    /// Set by `vhpi_disable_cb`, and cleared by `vhpi_enable_cb`. The callback stays registered,
+    /// and an occurrence of its reason passes without calling the application.
+    bool disabled = false;
 #endif
 };
 

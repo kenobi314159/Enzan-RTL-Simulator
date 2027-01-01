@@ -14,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -37,7 +38,7 @@ struct Shape {
     std::vector<std::optional<std::int64_t>> values;
 
     /// For a parameter whose type's element is an unconstrained array, its elements' bounds.
-    std::vector<std::optional<Folder::Range>> elementBounds;
+    std::vector<Folder::Ranges> elementBounds;
 
     /// For a string parameter whose actual's length only the run knows, the direction it runs:
     /// the body is made for any length, and takes a string in the kernel's scratch.
@@ -71,9 +72,10 @@ public:
     DefinitionScope& operator=(DefinitionScope&&) = delete;
     virtual ~DefinitionScope() = default;
 
-    /// The EIR object holding `declaration`, a signal or a port of this architecture's entity, or
-    /// nothing when it has none.
-    [[nodiscard]] virtual std::optional<std::uint32_t> objectFor(tree_t declaration) const = 0;
+    /// The EIR object holding `declaration`, a signal, a port of this architecture's entity or a
+    /// shared variable, or nothing when it has none. A signal or a shared variable of a package,
+    /// which is one however many units use it, gets its object the first time it is asked for.
+    [[nodiscard]] virtual std::optional<std::uint32_t> objectFor(tree_t declaration) = 0;
 
     /// Static evaluation, with this instance's generics bound.
     [[nodiscard]] virtual const Folder& folder() const = 0;
@@ -82,6 +84,10 @@ public:
 
     /// Reports a construct the adapter does not translate yet.
     virtual void unsupported(tree_t where, std::string_view what) = 0;
+
+    /// Reports `what`, an error the standard says a design may not have, that only the generics'
+    /// values show.
+    virtual void illegal(tree_t where, std::string_view what) = 0;
 
     /// Reports what translating `where` changed of what the design says, as a warning.
     virtual void warn(tree_t where, std::string_view what) = 0;
@@ -118,12 +124,14 @@ struct SubprogramBindings {
 
 /// The parameters of a subprogram whose values its specialisations are made for.
 struct ShapeParameters {
-    /// Those its bounds depend on: named in the constraints of what it declares, or in the values
-    /// of its constants, which such a constraint may use. A call has to give each a static value.
+    /// Those its bounds depend on: named in the constraints of what it declares, in the values of
+    /// the constants those name, or in the values of its array constants. A call has to give each a
+    /// static value.
     std::vector<bool> required;
 
     /// Those that reach the bounds of what it calls, in an actual or through a variable an actual
-    /// names, which only a value of theirs makes static: `deser(v, items, v'length / items)`. A
+    /// names, which only a value of theirs makes static: `deser(v, items, v'length / items)`; its
+    /// scalar constants; or the `if` that picks which `return` gives the result its length. A
     /// call gives each the value it has where it has one, and the specialisation is made without
     /// it otherwise.
     std::vector<bool> wanted;
@@ -199,7 +207,10 @@ public:
         std::optional<Layout> result;
     };
 
-    std::optional<Translated> translateSubprogram();
+    /// Calls `known` with a function's result layout as soon as it is known, before what its
+    /// body calls is translated, which may be the function again.
+    std::optional<Translated>
+    translateSubprogram(const std::function<void(const Layout& result)>& known);
 
     // --- operators of std_logic_1164 and numeric_std, run natively --------------------------
 
@@ -259,8 +270,11 @@ private:
     /// What a name designates: a signal, a port or a variable, or a part of one, an element or a
     /// slice, through indices that may be known only at run time.
     struct Place {
-        /// A variable's register, or else a signal or a port.
+        /// A variable, or else a signal or a port. A variable is in the register `variable` holds,
+        /// but a shared one, like a signal, is the object `objectIndex`: what one process assigns
+        /// it, every other reads at once.
         bool isVariable = false;
+        bool isShared = false;
         Value variable;
         std::uint32_t objectIndex = 0;
 
@@ -280,6 +294,11 @@ private:
         /// True for a null slice, which designates nothing: assigning it does nothing, as VHDL has
         /// it, and the adapter has no value to read from it.
         bool empty = false;
+
+        /// True for an element or a slice outside the bounds of its array, which is `empty` too:
+        /// the run fails where it reaches the code naming it, and reading it gives zeros that
+        /// nothing goes on to use.
+        bool outside = false;
 
         /// True for a slice whose bounds only the run knows (`slidingSlice`). Its layout is
         /// indexed from 0 rather than by its bounds, so nothing may be selected within it.
@@ -330,14 +349,16 @@ private:
     /// A register holding `bits`, an array value laid out as `layout`.
     Value constantArray(const eir::BitVector& bits, const Layout& layout, type_t vhdlType);
 
+    /// A register of zeros laid out as `layout`, a null array's placeholder among them.
+    Value zeros(const Layout& layout, type_t vhdlType);
+
     /// How a value of `type` is laid out, with this instance's generics bound.
     [[nodiscard]] std::optional<Layout> layoutFor(type_t type) const;
 
     /// The bounds each element of an actual laid out as `actual` has, for a formal of
     /// `formalType`, whose element type is an unconstrained array that takes them from it; nothing
     /// for any other formal.
-    [[nodiscard]] std::optional<Folder::Range> elementBoundsOf(type_t formalType,
-                                                               const Layout& actual) const;
+    [[nodiscard]] Folder::Ranges elementBoundsOf(type_t formalType, const Layout& actual) const;
 
     /// The body being built: the process's, or the subprogram's.
     eir::Body& body() { return isProcess ? static_cast<eir::Body&>(process) : subprogram; }
@@ -362,6 +383,9 @@ private:
     /// found without translating anything of it. Nothing for a name of nothing that is driven, a
     /// variable's or a null slice.
     [[nodiscard]] std::optional<Place> drivenPrefix(tree_t name) const;
+
+    /// True for a part of a signal that is known to lie outside its bounds, or to be a null slice.
+    [[nodiscard]] bool designatesNothing(tree_t name) const;
 
     /// Records that the process writes `place`: the bits it designates when they are known, and
     /// the whole object when an index is not.
@@ -400,6 +424,10 @@ private:
     /// Stores `value`, as wide as it, in `target`, a variable or part of one.
     void assignVariable(const Place& target, const Value& value);
 
+    /// Whether a signal assignment is inertial rather than transport, or nothing for one whose
+    /// rejection limit is not handled.
+    std::optional<bool> isInertial(tree_t statement);
+
     /// Drives `value` onto `target`, a whole signal or part of one: in the next delta cycle when
     /// `after` is nothing, else after it, inertially when `rejects`.
     void driveTarget(const Place& target, const Value& value, const std::optional<Value>& after,
@@ -424,20 +452,90 @@ private:
     bool loopJump(tree_t statement, bool isExit);
     bool waitStatement(tree_t statement);
 
+    // --- slices whose length only the run knows (Slices.cpp) -----------------------------------
+
     /// Where a slice whose bounds are known only at run time lies in an array laid out as
-    /// `layout`: the offset of its lowest bit, and how many bits it holds, which is not positive
-    /// for a null slice. Both are 64-bit signed registers.
+    /// `layout`: the offset of its lowest bit, and how many bits it holds, 0 for a null slice.
+    /// Both are 64-bit signed registers.
     struct MovingSlice {
         Value lowBit;
         Value bits;
     };
 
+    /// The slice `range` of an array laid out as `layout`, its bounds checked against the array's
+    /// unless it is null.
     std::optional<MovingSlice> movingSlice(tree_t range, const Layout& layout);
+
+    /// An array value whose length only the run knows: its elements from bit 0 up in a register,
+    /// the right one lowest and nothing above them, and how many bits they are.
+    struct MovingValue {
+        Value aligned;
+        Value bits;
+    };
+
+    /// True when `name` is a slice of moving bounds whose length does not fold, or is none.
+    [[nodiscard]] bool isMovingSlice(tree_t name) const;
+
+    /// What `expression` concatenates, from the left: the operands of `&`, or the elements of the
+    /// aggregate NVC makes of a chain of them. Empty for anything else.
+    static std::vector<tree_t> concatenated(tree_t expression);
+
+    /// True when the length of `expression` is such a slice's, being one or made from one by
+    /// concatenation, qualification or conversion.
+    [[nodiscard]] bool hasMovingLength(tree_t expression) const;
+
+    /// The value of `expression`, in a register of `width` bits. Its length may exceed them, and
+    /// only its lowest elements are then there. `element` is the layout of a single element, when
+    /// it is one, that a concatenation joins to an array.
+    std::optional<MovingValue> movingValue(tree_t expression, std::uint32_t width,
+                                           const Layout* element = nullptr);
+
+    /// What an assignment to a slice of `layout` is given: `movingValue`, or an aggregate of
+    /// `others` alone, as many as the slice has.
+    std::optional<MovingValue> movingSource(tree_t valueTree, const Layout& layout,
+                                            const MovingSlice& target);
+
+    /// Reports at run time a value of another length than the slice it is assigned to.
+    void checkMovingLength(tree_t where, const MovingValue& value, const MovingSlice& target);
+
+    /// `count` ones from bit 0 up, in a register of type `wide`.
+    Value lowOnes(const Value& count, eir::Type wide);
+
+    /// Emits a binary operation on registers, whose result is of type `type`.
+    Value binary(eir::Opcode opcode, const Value& left, const Value& right, eir::Type type);
 
     /// A variable assignment to a slice whose bounds are known only at run time, as numeric_std's
     /// shifts by a count have, `r(l downto n) := a(l - n downto 0)`: its value shifted into place
     /// and merged under a mask of the slice's bits.
     bool movingSliceAssignment(tree_t statement);
+
+    /// A signal assignment to a slice whose length is known only at run time, which drives the
+    /// slice's elements one after another and leaves the driver's others as they are.
+    bool movingSignalAssignment(tree_t statement);
+
+    /// `or value(n downto 0)` and the other reductions of a value whose length only the run knows:
+    /// that of a value of a fixed length, with elements that change nothing above.
+    std::optional<Value> movingReduction(tree_t call, tree_t operand);
+
+    /// The array `operand`, a slice of run-time length, is of, which bounds what it can hold.
+    std::optional<Layout> slicedArray(tree_t operand);
+
+    /// How many elements of its operand a character of `call` stands for, when it is a call of
+    /// `to_string`, `to_ostring` or `to_hstring` with a value of run-time length; otherwise
+    /// nothing.
+    [[nodiscard]] std::optional<unsigned> movingDigits(tree_t call) const;
+
+    /// What `call`, one `movingDigits` says is, makes of `operand`, as a new string in scratch.
+    /// Each character stands for `digit` elements. For one, `call` may be null.
+    std::optional<Value> movingDigitsToScratch(tree_t call, tree_t operand, unsigned digit);
+
+    /// Runs `statement`, a call of one of ieee's `write`, `owrite` and `hwrite`, of a value of
+    /// run-time length; nothing when it is no such call.
+    std::optional<bool> movingWrite(tree_t statement, tree_t declaration,
+                                    const std::vector<tree_t>& actuals);
+
+    /// True when `call` is such a reduction.
+    [[nodiscard]] bool isMovingReduction(tree_t call) const;
 
     // --- strings of run-time length, held in the kernel's scratch (Strings.cpp) -----------------
 
@@ -496,12 +594,40 @@ private:
     /// length only the run knows, `m_string(1 to i)`, which a call takes as a string in scratch.
     [[nodiscard]] bool isRunTimeSlice(tree_t expression) const;
 
+    /// True when `expression` is a string made of pieces one of whose lengths only the run knows,
+    /// `"n is " & integer'image(n)`.
+    [[nodiscard]] bool isComposedString(tree_t expression) const;
+
+    /// The string `expression` is, as `isComposedString` says, made as a message is, as a new
+    /// string in scratch.
+    std::optional<Value> composedToScratch(tree_t expression);
+
     /// True when `actual`, of a parameter of `formalType`, is a string whose length only the run
-    /// knows, or a slice of one that `isRunTimeSlice` is, which the call passes in scratch.
+    /// knows, or a slice of one that `isRunTimeSlice` is, or is composed of such, which the call
+    /// passes in scratch.
     [[nodiscard]] bool passesInScratch(tree_t actual, type_t formalType) const;
 
     /// The slice `expression` is, as `isRunTimeSlice` says, copied into a new string in scratch.
     std::optional<Value> sliceToScratch(tree_t expression);
+
+    /// The slice `expression` is, of a string in scratch or one composed there, as a new string in
+    /// scratch.
+    std::optional<Value> cutToScratch(tree_t expression);
+
+    /// The characters of `string`, one in scratch, from the index `left` to `right`, as a new one.
+    Value cutString(const Value& string, const Value& left, const Value& right, tree_t where);
+
+    /// The mark of the subprogram being translated, taken now if it has none, which what it holds
+    /// in scratch is released to as it returns.
+    std::optional<Value>& holdScratch();
+
+    /// The string `expression`, one `passesInScratch` says is, as a value of `layout`, one of a
+    /// fixed length: a string of another length ends the run with a failure.
+    std::optional<Value> fixedString(tree_t expression, const Layout& layout);
+
+    /// The characters of `array`, an array of characters, from the index `left` to `right`, in the
+    /// array's direction, as a new string in scratch.
+    Value arrayToScratch(const Value& array, const Value& left, const Value& right, tree_t where);
 
     /// Writes `string` back into the slice `expression` is, an `out` or `inout` actual's.
     bool sliceFromScratch(tree_t expression, const Value& string);
@@ -545,9 +671,14 @@ private:
     /// `output` or `input`.
     std::optional<Value> fileDescriptor(tree_t name);
 
+    /// The file name `name` is: its characters, or a string in scratch where only the run knows
+    /// its length, after taking `mark`, for the caller to release, if it made a copy.
+    std::optional<Value> fileName(tree_t name, std::optional<Value>& mark);
+
     /// Opens the file `name` holds in `mode`, a position of `file_open_kind`, and returns its
     /// descriptor.
-    Value openFile(const Value& name, std::int64_t mode, tree_t where);
+    Value openFile(const Value& name, std::int64_t mode, tree_t where,
+                   const std::optional<Value>& held = std::nullopt);
 
     /// Emits a system function and returns its result, of `type`.
     Value systemFunction(eir::SysTaskCall call, eir::Type type);
@@ -560,7 +691,15 @@ private:
 
     /// True when `expression` is a call of a function whose string result has a length only the
     /// run shows.
-    bool isBuiltString(tree_t expression);
+    [[nodiscard]] bool isBuiltString(tree_t expression) const;
+
+    /// True when `expression` is such a call, of a function that makes its result of images,
+    /// lines or other strings whose lengths only the run shows, rather than returning a variable of
+    /// a length its specialisation knows.
+    [[nodiscard]] bool buildsString(tree_t expression) const;
+
+    /// What the call `expression`, one `buildsString` says is, returns, as a new string in scratch.
+    std::optional<Value> builtToScratch(tree_t expression);
 
     /// Appends the string `expression` makes to the line in the register `sink`: its pieces as a
     /// message's are, and a call among them of a function whose result has a length only the run
@@ -643,15 +782,23 @@ private:
     bool messageParts(tree_t message, std::string& format,
                       std::vector<eir::SysTaskArgument>& arguments);
 
+    /// Adds to a message the image of the real or, with `isTime`, the time `operand` is: with the
+    /// digits after its point, or in the unit, that `detail` says, or as `'image` has it without.
+    bool measuredImage(tree_t operand, tree_t detail, bool isTime, std::string& format,
+                       std::vector<eir::SysTaskArgument>& arguments);
+
+    /// The text of the static string `expression`, or nothing when it is not one.
+    [[nodiscard]] std::optional<std::string> staticText(tree_t expression) const;
+
     /// The `'path_name`, or with `instanceName` the `'instance_name`, of what `attribute`'s prefix
     /// names, appended to a message as a string the kernel makes: the instance's path and after
     /// it where in the instance it is declared (IEEE 1076 section 16.2.5).
     bool pathName(tree_t attribute, bool instanceName, std::string& format,
                   std::vector<eir::SysTaskArgument>& arguments);
 
-    /// `to_string(v)` of `expression`, a vector of an enumeration of characters: a string of the
+    /// `to_string` of `operand`, a vector of an enumeration of characters: a `string` of the
     /// characters its elements are.
-    std::optional<Value> characterString(tree_t expression);
+    std::optional<Value> characterString(tree_t operand, type_t string);
 
     /// `to_hstring` or `to_ostring` of a `bit_vector`, `expression`, for `bitsPerDigit` 4 or 3:
     /// the vector padded on the left with '0' to a whole number of digits, and each group of bits
@@ -689,6 +836,11 @@ private:
     struct Offset {
         std::int64_t staticOffset = 0;
         std::optional<Value> dynamic;
+
+        /// True when it is known to be outside the array, for which the run fails where it
+        /// reaches the code computing it. A design may hold such code that never runs:
+        /// `if i > 0 and v(i - 1) = '1'` where `i` is a generate statement's parameter.
+        bool outside = false;
     };
 
     std::optional<Offset> elementOffset(const Layout& layout, tree_t index);
@@ -733,7 +885,7 @@ private:
 
     /// The layout of a slice by `range` of an array laid out as `layout`, and the offset of its
     /// bits, or nothing having reported why.
-    std::optional<std::pair<Layout, std::int64_t>> sliceOf(const Layout& layout, tree_t range);
+    std::optional<std::pair<Layout, Offset>> sliceOf(const Layout& layout, tree_t range);
 
     /// The layout of the part of an array laid out as `layout` that `bounds` span, its elements
     /// keeping the bounds they have in the whole.
@@ -749,6 +901,22 @@ private:
 
     /// A register holding `delay`, a value of `time` in femtoseconds, as a count of EIR's unit.
     std::optional<Value> delay(tree_t delay);
+
+    /// The values the choices of a `case` have covered so far, of those known here.
+    struct CoveredChoices {
+        std::vector<Folder::Range> scalars;
+        std::vector<eir::BitVector> arrays;
+        /// Whether every choice so far is known here and none is `others`.
+        bool complete = true;
+    };
+
+    /// Adds what `choice` covers to `covered`. False, having reported it, when some of it was
+    /// covered already.
+    bool coverChoice(const Value& selector, tree_t choice, CoveredChoices& covered);
+
+    /// False when `covered`, what every choice of a `case` covers, leaves out a value of the scalar
+    /// `selector`'s type. True when that is not known, or for an array, whose choices NVC counts.
+    bool coversEvery(const Value& selector, const CoveredChoices& covered);
 
     /// The test of one choice of a `case` against `selector`.
     std::optional<Value> choiceTest(const Value& selector, tree_t choice);
@@ -827,6 +995,10 @@ private:
     std::vector<Layout> parameterLayouts;
     std::optional<Layout> resultLayout;
 
+    /// The layout of what the function returns when every `return` of it names a variable or a
+    /// parameter, and all of one length.
+    [[nodiscard]] std::optional<Layout> returnedLayout() const;
+
     std::vector<Folder> folders;
 
     /// Set by an `if` whose branch was chosen by a condition that folded and leaves the sequence
@@ -900,6 +1072,9 @@ private:
     /// which may assign the index, and every block, which may be reached without this one.
     std::map<std::tuple<std::uint32_t, std::int64_t, std::int64_t, bool, std::uint32_t>, Offset>
         elementOffsets;
+
+    /// Values computed already for expressions about to be translated, which stand for them.
+    std::map<tree_t, Value> standingFor;
 
     std::vector<Loop> loops;
 };

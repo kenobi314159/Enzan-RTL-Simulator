@@ -11,10 +11,13 @@
 #include "frontend/vhdl/BodyTranslator.h"
 #include "frontend/vhdl/Types.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <format>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace enzan::frontend::vhdl {
 
@@ -61,6 +64,17 @@ void BodyTranslator::releaseScratch(const Value& mark) {
                                 eir::Operand::sysCall(addSysCall(std::move(call)))));
 }
 
+std::optional<BodyTranslator::Value>& BodyTranslator::holdScratch() {
+    // Released as the subprogram returns: an inlined one's frame holds the mark, and a wait
+    // while it does would release what it holds.
+    std::optional<Value>& mark = inlined.empty() ? ownScratchMark : inlined.back().scratchMark;
+    if (!mark) {
+        mark = scratchMark();
+        if (!inlined.empty()) ++scratchHeld;
+    }
+    return mark;
+}
+
 std::optional<bool> BodyTranslator::declareRunTimeString(tree_t declaration) {
     // A process's variables last as long as it does, past every suspension; a subprogram's are
     // made anew at each call.
@@ -68,11 +82,26 @@ std::optional<bool> BodyTranslator::declareRunTimeString(tree_t declaration) {
     if (!isStringType(type) || (isProcess && inlined.empty())) return std::nullopt;
 
     // The nearest index constraint among the subtypes it is declared through. One of an
-    // unconstrained subtype takes its bounds from its value, which is not held yet.
+    // unconstrained subtype takes its bounds from its value.
     type_t constrained = type;
     while (type_kind(constrained) == T_SUBTYPE && !type_has_constraint(constrained))
         constrained = type_base(constrained);
-    if (type_kind(constrained) != T_SUBTYPE) return std::nullopt;
+    if (type_kind(constrained) != T_SUBTYPE) {
+        if (!tree_has_value(declaration) || !passesInScratch(tree_value(declaration), type))
+            return std::nullopt;
+        std::optional<Value>& mark = holdScratch();
+        std::optional<Value> string = scratchActual(tree_value(declaration), mark);
+        if (!string) return false;
+        // A copy of another's, since a variable's characters may be assigned.
+        if (runTimeString(tree_value(declaration)) != nullptr) {
+            const StringBounds bounds = stringBounds(*string, declaration);
+            string->reg = cutString(*string, bounds.left, bounds.right, declaration).reg;
+        }
+        Value held = *string;
+        held.vhdlType = type;
+        locals[declaration] = held;
+        return true;
+    }
     tree_t range = range_of(constrained, 0);
 
     Value left;
@@ -117,14 +146,7 @@ std::optional<bool> BodyTranslator::declareRunTimeString(tree_t declaration) {
         fill = resize(*character, 8);
     }
 
-    // Released as the subprogram returns: an inlined one's frame holds the mark, and a wait
-    // while it does would release what it holds.
-    std::optional<Value>& mark = inlined.empty() ? ownScratchMark : inlined.back().scratchMark;
-    if (!mark) {
-        mark = scratchMark();
-        if (!inlined.empty()) ++scratchHeld;
-    }
-
+    holdScratch();
     eir::SysTaskCall call;
     call.kind = eir::SysTaskKind::StringNew;
     call.location = owner.locate(declaration);
@@ -277,6 +299,7 @@ bool BodyTranslator::runTimeStringAssignment(tree_t name, const Value& string, t
 std::optional<BodyTranslator::Value> BodyTranslator::inScratch(tree_t expression) {
     if (const Value* string = runTimeString(expression)) return *string;
     if (isRunTimeSlice(expression)) return sliceToScratch(expression);
+    if (isComposedString(expression)) return composedToScratch(expression);
     const std::optional<Value> value = this->expression(expression);
     if (!value) return std::nullopt;
     const Layout& layout = value->layout;
@@ -332,12 +355,56 @@ bool BodyTranslator::isRunTimeSlice(tree_t expression) const {
 
 bool BodyTranslator::passesInScratch(tree_t actual, type_t formalType) const {
     return isStringType(formalType) && !layoutFor(formalType)
-           && (runTimeString(actual) != nullptr || isRunTimeSlice(actual));
+           && (runTimeString(actual) != nullptr || isRunTimeSlice(actual)
+               || isComposedString(actual));
+}
+
+bool BodyTranslator::isComposedString(tree_t expression) const {
+    const auto composes = [&](const auto& self, tree_t piece) -> bool {
+        while (tree_kind(piece) == T_QUALIFIED || tree_kind(piece) == T_TYPE_CONV)
+            piece = tree_value(piece);
+        if (runTimeString(piece) != nullptr || isRunTimeSlice(piece) || isDereferencedLine(piece))
+            return true;
+        if (movingDigits(piece) || buildsString(piece)) return true;
+        if (const std::vector<tree_t> operands = concatenated(piece); !operands.empty())
+            return std::ranges::any_of(operands,
+                                       [&](tree_t operand) { return self(self, operand); });
+        bool image = tree_kind(piece) == T_ATTR_REF && tree_subkind(piece) == ATTR_IMAGE;
+        if (tree_kind(piece) == T_FCALL && tree_has_ref(piece)) {
+            const unsigned kind = tree_subkind(tree_ref(piece));
+            image = kind == S_TO_STRING || kind == S_TO_STRING_TIME
+                    || kind == S_TO_STRING_REAL_DIGITS || kind == S_TO_STRING_REAL_FORMAT;
+        }
+        return image && !constantBounds(piece, tree_type(piece), folder());
+    };
+    return isStringType(tree_type(expression)) && runTimeString(expression) == nullptr
+           && !isRunTimeSlice(expression) && composes(composes, expression);
+}
+
+std::optional<BodyTranslator::Value> BodyTranslator::composedToScratch(tree_t expression) {
+    // What its pieces copy into scratch stays there with it, until the caller's mark is released.
+    const std::optional<Value> held = std::exchange(messageScratch, scratchMark());
+    eir::SysTaskCall call;
+    call.kind = eir::SysTaskKind::StringFormat;
+    call.location = owner.locate(expression);
+    std::string format;
+    const bool made = messageParts(expression, format, call.arguments);
+    messageScratch = held;
+    if (!made) return std::nullopt;
+    call.formatIndex = addString(std::move(format));
+    type_t type = tree_type(expression);
+    return Value{.reg = systemFunction(std::move(call), Handle).reg,
+                 .type = Handle,
+                 .vhdlType = type,
+                 .layout = runTimeStringLayout(type, true)};
 }
 
 std::optional<BodyTranslator::Value> BodyTranslator::sliceToScratch(tree_t expression) {
     tree_t range = tree_range(expression, 0);
-    const std::optional<Value> array = this->expression(tree_value(expression));
+    tree_t prefix = tree_value(expression);
+    if (runTimeString(prefix) != nullptr || isComposedString(prefix))
+        return cutToScratch(expression);
+    const std::optional<Value> array = this->expression(prefix);
     if (!array) return std::nullopt;
     const Layout& layout = array->layout;
     if (!layout.isArray() || !layout.inner.empty() || layout.elementBits != 8) {
@@ -353,24 +420,94 @@ std::optional<BodyTranslator::Value> BodyTranslator::sliceToScratch(tree_t expre
     const std::optional<Value> left = this->expression(tree_left(range));
     const std::optional<Value> right = this->expression(tree_right(range));
     if (!left || !right) return std::nullopt;
+    Value made = arrayToScratch(*array, *left, *right, expression);
+    made.vhdlType = tree_type(expression);
+    return made;
+}
 
+std::optional<BodyTranslator::Value> BodyTranslator::fixedString(tree_t expression,
+                                                                 const Layout& layout) {
+    std::optional<Value> mark;
+    const std::optional<Value> string = scratchActual(expression, mark);
+    if (!string) return std::nullopt;
+    const StringBounds bounds = stringBounds(*string, expression);
+    const Value length = constant(layout.index.length(), Index, nullptr);
+    const std::uint32_t wrong = newBlock("string-length-differs");
+    const std::uint32_t right = newBlock("string-length-fits");
+    const std::uint32_t join = newBlock("string-fixed");
+    const std::uint32_t same = compare(eir::Opcode::Equal, bounds.length, length);
+    Value result = zeros(layout, tree_type(expression));
+    emit(eir::Instruction::make(eir::Opcode::BranchIf, {}, eir::Operand::reg(same),
+                                eir::Operand::block(right), eir::Operand::block(wrong)));
+    selectBlock(wrong);
+    failAtRun(expression,
+              std::format("a string of length %0d is used where one of length {} is",
+                          layout.index.length()),
+              &bounds.length);
+    jump(join);
+    selectBlock(right);
+    eir::SysTaskCall call;
+    call.kind = eir::SysTaskKind::StringSlice;
+    call.location = owner.locate(expression);
+    call.arguments = {argumentOf(string->reg, Handle), argumentOf(bounds.left.reg, Index)};
+    const Value characters = systemFunction(std::move(call), layout.storage);
+    emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(result.reg),
+                                eir::Operand::reg(characters.reg)));
+    jump(join);
+    selectBlock(join);
+    if (mark) releaseScratch(*mark);
+    return result;
+}
+
+BodyTranslator::Value BodyTranslator::arrayToScratch(const Value& array, const Value& left,
+                                                     const Value& right, tree_t where) {
+    const Layout& layout = array.layout;
     eir::SysTaskCall call;
     call.kind = eir::SysTaskKind::StringFromArray;
-    call.location = owner.locate(expression);
+    call.location = owner.locate(where);
     const Value up =
         constant(layout.index.ascending ? 1 : 0, eir::Type::bits(1, false, false), nullptr);
-    call.arguments = {argumentOf(array->reg, array->type),
+    call.arguments = {argumentOf(array.reg, array.type),
                       argumentOf(constant(layout.index.left, Index, nullptr).reg, Index),
                       argumentOf(constant(layout.index.right, Index, nullptr).reg, Index),
-                      argumentOf(resize(*left, 64).reg, Index),
-                      argumentOf(resize(*right, 64).reg, Index),
+                      argumentOf(resize(left, 64).reg, Index),
+                      argumentOf(resize(right, 64).reg, Index),
                       argumentOf(up.reg, up.type)};
     const Value made = systemFunction(std::move(call), Handle);
-    type_t type = tree_type(expression);
+    type_t type = std_type(nullptr, STD_STRING);
     return Value{.reg = made.reg,
                  .type = Handle,
                  .vhdlType = type,
                  .layout = runTimeStringLayout(type, layout.index.ascending)};
+}
+
+std::optional<BodyTranslator::Value> BodyTranslator::cutToScratch(tree_t expression) {
+    tree_t range = tree_range(expression, 0);
+    const std::optional<Value> string = inScratch(tree_value(expression));
+    if (!string) return std::nullopt;
+    const bool ascending = string->layout.index.ascending;
+    if (tree_subkind(range) != (ascending ? RANGE_TO : RANGE_DOWNTO)) {
+        fail(range, "a slice whose bounds are not static and run the other way than its array's");
+        return std::nullopt;
+    }
+    const std::optional<Value> left = this->expression(tree_left(range));
+    const std::optional<Value> right = this->expression(tree_right(range));
+    if (!left || !right) return std::nullopt;
+    Value cut = cutString(*string, *left, *right, expression);
+    cut.vhdlType = tree_type(expression);
+    return cut;
+}
+
+BodyTranslator::Value BodyTranslator::cutString(const Value& string, const Value& left,
+                                                const Value& right, tree_t where) {
+    eir::SysTaskCall call;
+    call.kind = eir::SysTaskKind::StringCut;
+    call.location = owner.locate(where);
+    call.arguments = {argumentOf(string.reg, Handle), argumentOf(resize(left, 64).reg, Index),
+                      argumentOf(resize(right, 64).reg, Index)};
+    Value cut = string;
+    cut.reg = systemFunction(std::move(call), Handle).reg;
+    return cut;
 }
 
 bool BodyTranslator::sliceFromScratch(tree_t expression, const Value& string) {
@@ -395,7 +532,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::scratchActual(tree_t actual
                                                                    std::optional<Value>& mark) {
     if (const Value* string = runTimeString(actual)) return *string;
     if (!mark) mark = scratchMark();
-    return sliceToScratch(actual);
+    return isComposedString(actual) ? composedToScratch(actual) : sliceToScratch(actual);
 }
 
 BodyTranslator::Value BodyTranslator::stringComparison(const Value& left, const Value& right,

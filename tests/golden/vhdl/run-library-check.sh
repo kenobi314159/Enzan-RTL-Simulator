@@ -261,6 +261,7 @@ package body picks is
         variable x : integer;
     begin
         choose(x);
+        report "picked";
         return x;
     end function;
 end package body;

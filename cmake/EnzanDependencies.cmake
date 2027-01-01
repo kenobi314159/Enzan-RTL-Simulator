@@ -207,6 +207,54 @@ set(ENZAN_SLANG_GIT_TAG
     "v11.0"
     CACHE STRING "slang revision built when no system package is available")
 
+# ---------------------------------------------------------------------------
+# enzan_correct_slang
+# ---------------------------------------------------------------------------
+#
+# slang 11 lists the elements of an assignment pattern with indices, `'{2: a, default: b}`, from the
+# lowest index up, where everything that reads them, its own evaluation of constants too, takes the
+# first for the leftmost: in an array with a descending range each lands on the mirrored element.
+# slang 12.0 lists them from the left (its commit 9e1503752e). Until the pin is that, the file is
+# compiled from a copy made here with that correction, as NVC's are in third_party/nvc-analysis, so
+# that the sources stay as fetched, or as a release's tarball carries them. A slang without the
+# statement, such as a later one tried through ENZAN_SLANG_GIT_TAG, is compiled as it is.
+function(enzan_correct_slang source_dir binary_dir)
+  set(_file ast/expressions/AssignmentExpressions.cpp)
+  set(_ascending
+      [=[
+    for (int32_t i = arrayRange.lower(); i <= arrayRange.upper(); i++) {
+        // If we already have a setter for this index we don't have to do anything else.
+]=])
+  set(_from_left
+      [=[
+    const int32_t step = arrayRange.left <= arrayRange.right ? 1 : -1;
+    int32_t i = arrayRange.left;
+    for (bitwidth_t count = arrayRange.width(); count > 0; count--, i += step) {
+        // If we already have a setter for this index we don't have to do anything else.
+]=])
+  file(READ "${source_dir}/source/${_file}" _text)
+  string(FIND "${_text}" "${_ascending}" _at)
+  if(_at EQUAL -1)
+    message(STATUS "slang: the order of an assignment pattern's indices needs no correction")
+    return()
+  endif()
+  string(REPLACE "${_ascending}" "${_from_left}" _text "${_text}")
+  set(_corrected "${binary_dir}/corrected/AssignmentExpressions.cpp")
+  file(CONFIGURE OUTPUT "${_corrected}" CONTENT "${_text}" @ONLY)
+
+  # slang adds the file from a subdirectory, which names it by its whole path.
+  get_target_property(_sources slang_slang SOURCES)
+  set(_kept ${_sources})
+  list(FILTER _kept EXCLUDE REGEX "(^|/)expressions/AssignmentExpressions\\.cpp$")
+  list(LENGTH _sources _before)
+  list(LENGTH _kept _after)
+  math(EXPR _removed "${_before} - ${_after}")
+  if(NOT _removed EQUAL 1)
+    message(FATAL_ERROR "slang no longer compiles ${_file} as enzan_correct_slang() expects.")
+  endif()
+  set_property(TARGET slang_slang PROPERTY SOURCES ${_kept} "${_corrected}")
+endfunction()
+
 if(ENZAN_ENABLE_SYSTEMVERILOG)
   find_package(slang ${ENZAN_SLANG_VERSION} QUIET CONFIG)
   if(NOT slang_FOUND)
@@ -280,6 +328,7 @@ if(ENZAN_ENABLE_SYSTEMVERILOG)
     set(BUILD_SHARED_LIBS OFF)
     FetchContent_MakeAvailable(slang)
     set(BUILD_SHARED_LIBS ${_enzan_build_shared_libs})
+    enzan_correct_slang("${slang_SOURCE_DIR}" "${slang_BINARY_DIR}")
 
     # slang and the dependencies it brings with it are third-party code; their headers must
     # not be held to Enzan's warning set.

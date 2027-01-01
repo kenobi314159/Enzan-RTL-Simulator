@@ -413,6 +413,119 @@ TEST_F(VhdlAnalysisTest, LeavesOutWarningsOfLegalCodeGivingNothingToActOn) {
         << transcript();
 }
 
+TEST_F(VhdlAnalysisTest, WarnsOfASharedVariableThatIsNotProtected) {
+    // Only this rule of those NVC's `--relaxed` relaxes, so another still fails. This also pins
+    // the NVC wording the frontend recognises.
+    constexpr const char* Source = "package p is\n"
+                                   "  shared variable first : integer;\n"
+                                   "  shared variable second : integer;\n"
+                                   "end package;\n";
+    EXPECT_TRUE(analyse(Source)) << transcript();
+    EXPECT_EQ(std::ranges::count(consumer.received, DiagCode::VhdlWarning, &Diagnostic::code), 2)
+        << transcript();
+    ASSERT_NE(first(DiagCode::VhdlWarning), nullptr);
+    EXPECT_EQ(first(DiagCode::VhdlWarning)->message,
+              "shared variable FIRST is not of a protected type, which VHDL-2000 and later "
+              "require");
+    EXPECT_TRUE(first(DiagCode::VhdlWarning)->notes.empty());
+
+    // In VHDL-1993 they are what the language has.
+    consumer.received.clear();
+    EXPECT_TRUE(analyse(Source, "work", Standard::Vhdl1993)) << transcript();
+    EXPECT_TRUE(consumer.received.empty()) << transcript();
+
+    consumer.received.clear();
+    EXPECT_FALSE(analyse("package q is\n"
+                         "  shared variable count : integer;\n"
+                         "  impure function next_count return integer;\n"
+                         "  function wrong return integer;\n"
+                         "end package;\n"
+                         "package body q is\n"
+                         "  impure function next_count return integer is\n"
+                         "  begin\n"
+                         "    count := count + 1;\n"
+                         "    return count;\n"
+                         "  end function;\n"
+                         "  function wrong return integer is\n"
+                         "  begin\n"
+                         "    return next_count;\n"
+                         "  end function;\n"
+                         "end package body;\n"));
+    ASSERT_NE(first(DiagCode::VhdlError), nullptr) << transcript();
+    EXPECT_NE(first(DiagCode::VhdlError)->message.find("cannot call impure function"),
+              std::string::npos)
+        << transcript();
+}
+
+TEST_F(VhdlAnalysisTest, WarnsOfChoicesOnlyElaborationKnows) {
+    constexpr const char* Generics = "entity e is\n"
+                                     "  generic (N : natural := 2);\n"
+                                     "end entity;\n";
+    const auto body = [&](const std::string& statements) {
+        return std::string(Generics)
+               + "architecture a of e is\n"
+                 "  signal s : integer;\n"
+                 "  signal v : bit_vector(3 downto 0);\n"
+                 "begin\n"
+                 "  process begin\n"
+               + statements + "    wait;\n  end process;\nend architecture;\n";
+    };
+    EXPECT_TRUE(analyse(body("    case s is\n"
+                             "      when N => null;\n"
+                             "      when others => null;\n"
+                             "    end case;\n"
+                             "    v <= (N => '1', others => '0');\n")))
+        << transcript();
+    ASSERT_EQ(std::ranges::count(consumer.received, DiagCode::VhdlWarning, &Diagnostic::code), 2)
+        << transcript();
+    EXPECT_EQ(consumer.received[0].message,
+              "a case choice that is not locally static, which the standard requires");
+    EXPECT_EQ(consumer.received[1].message,
+              "a choice that is not locally static in an array aggregate of several, which the "
+              "standard requires");
+
+    // What only the run knows is still refused.
+    consumer.received.clear();
+    EXPECT_FALSE(analyse(body("    case s is\n"
+                              "      when s => null;\n"
+                              "      when others => null;\n"
+                              "    end case;\n")));
+    ASSERT_NE(first(DiagCode::VhdlError), nullptr) << transcript();
+    EXPECT_EQ(first(DiagCode::VhdlError)->message, "case choice must be locally static");
+    consumer.received.clear();
+    EXPECT_FALSE(analyse(body("    v <= (s => '1', others => '0');\n")));
+    EXPECT_NE(first(DiagCode::VhdlError), nullptr) << transcript();
+
+    // And the checks after the one relaxed still run.
+    consumer.received.clear();
+    EXPECT_FALSE(analyse(body("    case s is\n"
+                              "      when N => null;\n"
+                              "      when 1 | 1 => null;\n"
+                              "      when others => null;\n"
+                              "    end case;\n")));
+    ASSERT_NE(first(DiagCode::VhdlError), nullptr) << transcript();
+    EXPECT_EQ(first(DiagCode::VhdlError)->message, "value 1 is already covered");
+}
+
+TEST_F(VhdlAnalysisTest, WarnsOfAFileInAPureFunction) {
+    EXPECT_TRUE(analyse("package p is\n"
+                        "  function f return integer;\n"
+                        "end package;\n"
+                        "package body p is\n"
+                        "  function f return integer is\n"
+                        "    file source : std.textio.text;\n"
+                        "  begin\n"
+                        "    return 1;\n"
+                        "  end function;\n"
+                        "end package body;\n"))
+        << transcript();
+    ASSERT_EQ(consumer.received.size(), 1U) << transcript();
+    EXPECT_EQ(consumer.received[0].code, DiagCode::VhdlWarning);
+    EXPECT_EQ(consumer.received[0].message,
+              "a file is declared in a pure function, which the standard does not allow");
+    EXPECT_TRUE(consumer.received[0].notes.empty());
+}
+
 TEST_F(VhdlAnalysisTest, ReportsAMissingLibraryOnce) {
     // NVC reports it at the library clause and again, as the fatal error that stops it, where
     // the use clause needs it.

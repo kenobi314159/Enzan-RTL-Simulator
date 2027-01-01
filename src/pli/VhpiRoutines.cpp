@@ -61,14 +61,14 @@ int vhpi_remove_cb(vhpiHandleT cb_obj) {
     return current != nullptr ? current->vhpiRemoveCallback(cb_obj) : -1;
 }
 
-int vhpi_disable_cb(vhpiHandleT /*cb_obj*/) {
-    unsupported("vhpi_disable_cb");
-    return -1;
+int vhpi_disable_cb(vhpiHandleT cb_obj) {
+    PliContext* current = context();
+    return current != nullptr ? current->vhpiEnableCallback(cb_obj, false) : -1;
 }
 
-int vhpi_enable_cb(vhpiHandleT /*cb_obj*/) {
-    unsupported("vhpi_enable_cb");
-    return -1;
+int vhpi_enable_cb(vhpiHandleT cb_obj) {
+    PliContext* current = context();
+    return current != nullptr ? current->vhpiEnableCallback(cb_obj, true) : -1;
 }
 
 int vhpi_get_cb_info(vhpiHandleT /*object*/, vhpiCbDataT* /*cb_data_p*/) {

@@ -7,6 +7,7 @@
 #include "common/Diagnostics.h"
 #include "common/Names.h"
 #include "common/SourceManager.h"
+#include "common/VhdlImage.h"
 #include "eir/BitOps.h"
 #include "eir/Process.h"
 #include "runtime/Format.h"
@@ -15,7 +16,9 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <iostream>
@@ -345,6 +348,7 @@ void Kernel::initialize() {
     }
     scheduler.clear();
     for (ProcessState& state : processes) state.queued = false;
+    initialEvents = designImage->initialEvents();
 
     // Before its first change, a signal's 'last_value is its value.
     std::ranges::fill(lastChange, NeverChanged);
@@ -455,8 +459,9 @@ bool Kernel::runTimeSlot() {
         // updates: either way, after every process of this iteration has run. The processes
         // waiting no time resume after them, in the cycle they begin.
         if (scheduler.hasNonBlockingUpdates() || !deltaTransactions.empty()
-            || !nextCycleResumes.empty()) {
+            || !nextCycleResumes.empty() || !initialEvents.empty()) {
             ++cycle;
+            announceInitialEvents();
             applyNonBlockingUpdates();
             if (halted()) return false;
             applyDeltaTransactions();
@@ -754,6 +759,22 @@ void Kernel::changeSignal(std::uint32_t signalIndex, eir::ConstBitRef value) {
     // before that can happen, so a second write is a second change rather than one that
     // rewrites the first behind its back.
     if (pliHooks != nullptr) pliHooks->valueChanged(signalIndex);
+}
+
+void Kernel::announceInitialEvents() {
+    const std::span<const elab::Slot> slots = designImage->elaboratedDesign().slots();
+    for (const std::uint32_t signalIndex : std::exchange(initialEvents, {})) {
+        if (isOverridden(signalIndex)) continue;
+        const Signal& signal = designImage->signals()[signalIndex];
+        const eir::ConstBitRef current = stateArena.at(signal.wordOffset, signal.bitWidth);
+
+        // What a variable of its type holds before anything assigns it is what it changes from.
+        const eir::Logic start =
+            slots[signalIndex].type.isFourState() ? eir::Logic::Unknown : eir::Logic::Zero;
+        const eir::BitVector before = eir::BitVector::filled(signal.bitWidth, start);
+        if (current.identicalTo(before.ref())) continue;
+        notifyChange(signalIndex, start, lowestBit(current), before.ref(), current);
+    }
 }
 
 void Kernel::recordEvent(std::uint32_t signalIndex, eir::ConstBitRef current) {
@@ -1759,6 +1780,7 @@ void Kernel::runSystemTask(std::uint32_t processIndex, const Activation& activat
     case eir::SysTaskKind::LineLength:
     case eir::SysTaskKind::LineElement:
     case eir::SysTaskKind::LineSlice:
+    case eir::SysTaskKind::LineText:
     case eir::SysTaskKind::FileEnd:
     case eir::SysTaskKind::LineAppend:
     case eir::SysTaskKind::FileReadValue:
@@ -1766,11 +1788,15 @@ void Kernel::runSystemTask(std::uint32_t processIndex, const Activation& activat
     case eir::SysTaskKind::StringBounds:
     case eir::SysTaskKind::StringSlice:
     case eir::SysTaskKind::StringFromArray:
+    case eir::SysTaskKind::StringCut:
     case eir::SysTaskKind::StringIntoArray:
     case eir::SysTaskKind::StringCompare:
     case eir::SysTaskKind::StringRead:
     case eir::SysTaskKind::StringMark:
+    case eir::SysTaskKind::StringFormat:
     case eir::SysTaskKind::PathName:
+    case eir::SysTaskKind::RealImage:
+    case eir::SysTaskKind::TimeImage:
         ENZAN_ASSERT(false, "a system function run as a system task; run the EIR verifier");
         return;
     }
@@ -1797,38 +1823,41 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
     if (descriptor.kind == eir::SysTaskKind::FileOpen) {
         const auto text = [&](std::size_t index) {
             const codegen::SysTaskDescriptor::Argument& compiled = descriptor.arguments[index];
+            if (compiled.isString) return scratchAt(argument(index)).text;
             return toAsciiString(
                 compiled.isConstant
                     ? body.constant(compiled.location)
                     : frameAt(activation.frameOffset + compiled.location, compiled.bitWidth));
         };
-        const std::uint32_t opened =
-            openFile(text(0), descriptor.arguments.size() > 1 ? text(1) : std::string(),
-                     descriptor.location);
+        const std::string mode = descriptor.arguments.size() > 1 ? text(1) : std::string();
         std::ranges::fill(result.avalWords(), 0);
         std::ranges::fill(result.bvalWords(), 0);
-        result.aval()[0] = opened;
+        if (descriptor.arguments.size() > 2) {
+            const auto held = static_cast<std::uint32_t>(argument(2));
+            result.aval()[0] = openFileWithStatus(text(0), mode, held);
+        } else {
+            const std::uint32_t opened = openFile(text(0), mode);
+            if (opened == 0) reportNotOpened(text(0), mode, descriptor.location);
+            result.aval()[0] = opened;
+        }
         result.canonicalize();
         return;
     }
 
-    std::uint64_t value = 0;
-    switch (descriptor.kind) {
-    // std.textio over the heap: the line `write` appends to, justified in its field.
-    case eir::SysTaskKind::LineWrite:
-    case eir::SysTaskKind::LineAppend: {
-        std::vector<FormatArgument> rest;
-        for (std::size_t index = 3; index < descriptor.arguments.size(); ++index) {
+    // What the format string makes of the arguments from `first` on.
+    const auto formatted = [&](std::size_t first) {
+        std::vector<FormatArgument> shown;
+        for (std::size_t index = first; index < descriptor.arguments.size(); ++index) {
             const codegen::SysTaskDescriptor::Argument& compiled = descriptor.arguments[index];
-            const eir::ConstBitRef shown =
+            const eir::ConstBitRef held =
                 compiled.isConstant
                     ? body.constant(compiled.location)
                     : frameAt(activation.frameOffset + compiled.location, compiled.bitWidth);
-            rest.push_back(FormatArgument{
-                .value = shown,
+            shown.push_back(FormatArgument{
+                .value = held,
                 .isSigned = compiled.isSigned,
                 .isReal = compiled.isReal,
-                .text = compiled.isString ? &scratchAt(shown.aval()[0]).text : nullptr});
+                .text = compiled.isString ? &scratchAt(held.aval()[0]).text : nullptr});
         }
         const elab::Instance& instance =
             designImage->elaboratedDesign().instances()[state.instanceIndex];
@@ -1837,14 +1866,28 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
                                     .timeScale = options.timeScale,
                                     .argumentUnit = argumentUnit(descriptor),
                                     .scopeName = scope};
+        return descriptor.hasFormat()
+                   ? formatSystemTask(body.strings[descriptor.formatIndex], shown, context)
+                   : formatDefault(shown);
+    };
+    const auto newString = [this](std::string text) -> std::uint64_t {
+        const auto length = static_cast<std::int64_t>(text.size());
+        scratch.push_back(
+            ScratchString{.left = 1, .right = length, .ascending = true, .text = std::move(text)});
+        return scratch.size();
+    };
+
+    std::uint64_t value = 0;
+    switch (descriptor.kind) {
+    // std.textio over the heap: the line `write` appends to, justified in its field.
+    case eir::SysTaskKind::LineWrite:
+    case eir::SysTaskKind::LineAppend: {
         std::string text;
         if (descriptor.kind == eir::SysTaskKind::LineAppend) {
             if (const std::string* source = lineAt(argument(3))) text = *source;
             freeLine(argument(3));
         } else {
-            text = descriptor.hasFormat()
-                       ? formatSystemTask(body.strings[descriptor.formatIndex], rest, context)
-                       : formatDefault(rest);
+            text = formatted(3);
         }
         const std::size_t field = argument(2);
         if (text.size() < field) {
@@ -1933,6 +1976,14 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
             report(eir::SeverityFailure, descriptor.location, "'length of a null line");
         }
         break;
+
+    case eir::SysTaskKind::LineText: {
+        const std::string* line = lineAt(argument(0));
+        if (line == nullptr)
+            report(eir::SeverityFailure, descriptor.location, "the string of a null line");
+        value = newString(line == nullptr ? std::string() : *line);
+        break;
+    }
 
     case eir::SysTaskKind::LineElement: {
         const auto index = static_cast<std::int64_t>(argument(1));
@@ -2073,6 +2124,23 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
         return;
     }
 
+    case eir::SysTaskKind::StringCut: {
+        const ScratchString& string = scratchAt(argument(0));
+        const auto left = static_cast<std::int64_t>(argument(1));
+        const auto right = static_cast<std::int64_t>(argument(2));
+        const std::int64_t span = string.ascending ? right - left : left - right;
+        const std::uint32_t count = span < 0 ? 0 : static_cast<std::uint32_t>(span) + 1;
+        ScratchString cut{.left = left,
+                          .right = right,
+                          .ascending = string.ascending,
+                          .text = std::string(count, '\0')};
+        if (count > 0 && withinOrFailure(string, left, count, descriptor.location))
+            cut.text = string.text.substr(static_cast<std::size_t>(string.position(left)), count);
+        scratch.push_back(std::move(cut));
+        value = scratch.size();
+        break;
+    }
+
     // A slice of an array, whose bounds the run gives, as a string of its own; its elements are
     // where they are in the array, the right bound's lowest.
     case eir::SysTaskKind::StringFromArray:
@@ -2163,12 +2231,24 @@ void Kernel::runSystemFunction(std::uint32_t processIndex, const Activation& act
             vhdlPath(designImage->analysedDesign(), designImage->elaboratedDesign().instances(),
                      state.instanceIndex, argument(0) != 0);
         if (descriptor.hasFormat()) text += body.strings[descriptor.formatIndex];
-        const auto length = static_cast<std::int64_t>(text.size());
-        scratch.push_back(
-            ScratchString{.left = 1, .right = length, .ascending = true, .text = std::move(text)});
-        value = scratch.size();
+        value = newString(std::move(text));
         break;
     }
+
+    case eir::SysTaskKind::StringFormat: value = newString(formatted(0)); break;
+    case eir::SysTaskKind::RealImage:
+        if (descriptor.hasFormat()) {
+            value = newString(formattedReal(std::bit_cast<double>(argument(0)),
+                                            body.strings[descriptor.formatIndex])
+                                  .value_or(std::string()));
+        } else {
+            value = newString(realImage(std::bit_cast<double>(argument(0)), argument(1)));
+        }
+        break;
+    case eir::SysTaskKind::TimeImage:
+        value = newString(timeImage(static_cast<std::int64_t>(argument(0)),
+                                    static_cast<std::int64_t>(argument(1))));
+        break;
 
     case eir::SysTaskKind::Random:
         if (descriptor.arguments.empty()) {
@@ -2242,46 +2322,57 @@ void Kernel::readMemory(std::span<const std::uint32_t> objectSignals,
     writeSignal(signalIndex, memory.ref());
 }
 
-std::uint32_t Kernel::openFile(const std::string& name, const std::string& mode,
-                               SourceLocation location) {
+std::uint32_t Kernel::openFile(const std::string& name, const std::string& mode) {
     // Writing, or reading, for `$fgetc` and for VHDL's textio.
     const bool channel = mode.empty();
     if (mode.starts_with('r')) {
         auto input = std::make_unique<std::ifstream>(name);
-        if (!input->is_open()) {
-            diagnostics.report(DiagCode::FileNotOpened, location, name, mode,
-                               "the file could not be opened");
-            return 0;
-        }
+        if (!input->is_open()) return 0;
         const std::uint32_t descriptor = 0x8000'0000U | nextFileNumber++;
         openFiles.push_back(
             OpenFile{.descriptor = descriptor, .stream = {}, .input = std::move(input)});
         return descriptor;
     }
-    if (!channel && !mode.starts_with('w') && !mode.starts_with('a')) {
-        diagnostics.report(DiagCode::FileNotOpened, location, name, mode,
-                           "reading a file with $fopen is not supported yet");
-        return 0;
-    }
-    if (channel && nextChannel > 30) {
-        diagnostics.report(DiagCode::FileNotOpened, location, name, mode,
-                           "all 30 channels of a multichannel descriptor are in use");
-        return 0;
-    }
+    if (!channel && !mode.starts_with('w') && !mode.starts_with('a')) return 0;
+    if (channel && nextChannel > LastChannel) return 0;
 
     auto stream = std::make_unique<std::ofstream>(
         name, mode.starts_with('a') ? std::ios::out | std::ios::app : std::ios::out);
-    if (!stream->is_open()) {
-        diagnostics.report(DiagCode::FileNotOpened, location, name, mode,
-                           "the file could not be created");
-        return 0;
-    }
+    if (!stream->is_open()) return 0;
 
     const std::uint32_t descriptor =
         channel ? std::uint32_t{1} << nextChannel++ : 0x8000'0000U | nextFileNumber++;
     openFiles.push_back(
         OpenFile{.descriptor = descriptor, .stream = std::move(stream), .input = {}});
     return descriptor;
+}
+
+void Kernel::reportNotOpened(const std::string& name, const std::string& mode,
+                             const SourceLocation& location) {
+    std::string_view why = "the file could not be created";
+    if (mode.starts_with('r'))
+        why = "the file could not be opened";
+    else if (!mode.empty() && !mode.starts_with('w') && !mode.starts_with('a'))
+        why = "reading a file with $fopen is not supported yet";
+    else if (mode.empty() && nextChannel > LastChannel)
+        why = "all 30 channels of a multichannel descriptor are in use";
+    diagnostics.report(DiagCode::FileNotOpened, location, name, mode, why);
+}
+
+std::uint64_t Kernel::openFileWithStatus(const std::string& name, const std::string& mode,
+                                         std::uint32_t held) {
+    // The positions of std.standard's `file_open_status` (IEEE 1076 section 5.5.2).
+    enum Status : std::uint8_t { OpenOk, StatusError, NameError, ModeError };
+
+    const auto outcome = [](Status status, std::uint32_t descriptor) {
+        return (static_cast<std::uint64_t>(status) << 32) | descriptor;
+    };
+    if (held != 0) return outcome(StatusError, held);
+    if (const std::uint32_t opened = openFile(name, mode); opened != 0)
+        return outcome(OpenOk, opened);
+    // A file that is there and does not open is one this mode may not open.
+    std::error_code ignored;
+    return outcome(std::filesystem::exists(name, ignored) ? ModeError : NameError, 0);
 }
 
 void Kernel::report(std::uint64_t severity, const SourceLocation& location,

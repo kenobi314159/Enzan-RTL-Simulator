@@ -29,6 +29,21 @@ architecture test of tb is
     end loop;
     return result;
   end function;
+
+  procedure echo (what : in string := ""; ended : in boolean := true) is
+  begin
+    if ended then
+      write(output, what & lf);
+    else
+      write(output, what);
+    end if;
+    report what;
+  end procedure;
+
+  function length_of (what : string) return natural is
+  begin
+    return what'length;
+  end function;
 begin
   process
     file f : text;
@@ -78,6 +93,14 @@ begin
     end loop;
     file_close(f);
     report "depth " & integer'image(total);
+    -- Strings of images, whose length only the run shows, as actuals.
+    echo("n is " & integer'image(n) & " and " & boolean'image(n > 100));
+    echo(integer'image(-n));
+    echo(key(1 to 2) & to_string(n) & '.');
+    assert length_of("n " & integer'image(n * 1000)) = 6
+      report "length_of" severity failure;
+    assert integer'image(n) & "!" = integer'image(n) & "!" and integer'image(n) /= "none"
+      report "comparisons" severity failure;
     report "PASS strings";
     std.env.finish;
   end process;

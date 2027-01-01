@@ -2,9 +2,11 @@
 
 #include "frontend/vhdl/Types.h"
 
+#include "common/VhdlImage.h"
 #include "eir/BitOps.h"
 
 #include <algorithm>
+#include <bit>
 #include <cctype>
 #include <cstddef>
 #include <limits>
@@ -160,15 +162,9 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
                                                              std::optional<std::int64_t> length,
                                                              const Folder& folder) {
     // A named association names an index, so it needs the bounds of the type the aggregate has;
-    // a positional one counts from the left. A choice that is not locally static is an aggregate's
-    // only one (IEEE 1076 section 9.3.3.3), whose range is the aggregate's: NVC leaves the type
-    // unconstrained then, as in `(ITEMS - 1 downto 0 => PIPE)`.
-    std::optional<Folder::Range> bounds = folder.rangeOf(tree_type(aggregate));
-    if (!bounds && tree_assocs(aggregate) == 1) {
-        tree_t association = tree_assoc(aggregate, 0);
-        if (tree_subkind(association) == A_RANGE || tree_subkind(association) == A_SLICE)
-            bounds = folder.range(tree_range(association, 0));
-    }
+    // a positional one counts from the left. NVC leaves the type unconstrained where a choice is
+    // not locally static, as in `(ITEMS - 1 downto 0 => PIPE)`, and the choices give the bounds.
+    const std::optional<Folder::Range> bounds = folder.boundsOf(aggregate);
     const auto positionOf = [&bounds](std::int64_t index) -> std::optional<std::size_t> {
         if (!bounds) return std::nullopt;
         const std::int64_t offset = bounds->ascending ? index - bounds->left : bounds->left - index;
@@ -177,9 +173,13 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
     };
 
     std::vector<std::optional<eir::BitVector>> slots;
+    // False for an element given twice, which only a generic's value can show here and
+    // `BodyTranslator::aggregate` reports.
     const auto place = [&slots](std::size_t position, eir::BitVector value) {
         if (slots.size() <= position) slots.resize(position + 1);
+        if (slots[position]) return false;
         slots[position] = std::move(value);
+        return true;
     };
 
     std::size_t next = 0;
@@ -191,23 +191,23 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
         switch (tree_subkind(association)) {
         case A_POS: {
             std::optional<eir::BitVector> bits = constantBits(value, element.layout, folder);
-            if (!bits) return std::nullopt;
-            place(next++, std::move(*bits));
+            if (!bits || !place(next++, std::move(*bits))) return std::nullopt;
             break;
         }
         case A_CONCAT: {
             std::optional<std::vector<eir::BitVector>> pieces =
                 elementsOf(value, element, std::nullopt, folder);
             if (!pieces) return std::nullopt;
-            for (eir::BitVector& piece : *pieces) place(next++, std::move(piece));
+            for (eir::BitVector& piece : *pieces) {
+                if (!place(next++, std::move(piece))) return std::nullopt;
+            }
             break;
         }
         case A_NAMED: {
             const std::optional<std::int64_t> at = folder.integer(tree_name(association));
             const std::optional<std::size_t> position = at ? positionOf(*at) : std::nullopt;
             std::optional<eir::BitVector> bits = constantBits(value, element.layout, folder);
-            if (!position || !bits) return std::nullopt;
-            place(*position, std::move(*bits));
+            if (!position || !bits || !place(*position, std::move(*bits))) return std::nullopt;
             break;
         }
         case A_RANGE: {
@@ -218,8 +218,7 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
             const eir::BitVector& one = *bits;
             for (std::int64_t at = span.low(); at <= span.high(); ++at) {
                 const std::optional<std::size_t> position = positionOf(at);
-                if (!position) return std::nullopt;
-                place(*position, one);
+                if (!position || !place(*position, one)) return std::nullopt;
             }
             break;
         }
@@ -231,12 +230,18 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
             if (!pieces || static_cast<std::int64_t>(pieces->size()) != range->length())
                 return std::nullopt;
             if (pieces->empty()) break;
+            // One running against the array, which the standard does not allow, would be placed
+            // the wrong way round.
+            if (bounds && range->length() > 1 && range->ascending != bounds->ascending)
+                return std::nullopt;
             const std::optional<std::size_t> low = positionOf(range->low());
             const std::optional<std::size_t> high = positionOf(range->high());
             if (!low || !high) return std::nullopt;
             const std::size_t first = std::min(*low, *high);
             std::vector<eir::BitVector>& values = *pieces;
-            for (std::size_t i = 0; i < values.size(); ++i) place(first + i, std::move(values[i]));
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                if (!place(first + i, std::move(values[i]))) return std::nullopt;
+            }
             break;
         }
         case A_OTHERS: others = value; break;
@@ -259,6 +264,20 @@ std::optional<std::vector<eir::BitVector>> aggregateElements(tree_t aggregate,
     for (std::optional<eir::BitVector>& slot : slots) {
         if (!slot) return std::nullopt;
         elements.push_back(std::move(*slot));
+    }
+    return elements;
+}
+
+/// The elements, `width` bits each, of an array held as `bits`, left to right.
+std::vector<eir::BitVector> split(const eir::BitVector& bits, std::uint32_t width) {
+    std::vector<eir::BitVector> elements;
+    const std::uint32_t count = bits.width() / width;
+    elements.reserve(count);
+    for (std::uint32_t position = 0; position < count; ++position) {
+        eir::BitVector one(width);
+        eir::bitops::partSelectAt(one.mutableRef(), bits.ref(),
+                                  static_cast<std::uint64_t>(count - 1 - position) * width);
+        elements.push_back(std::move(one));
     }
     return elements;
 }
@@ -299,17 +318,18 @@ std::optional<std::vector<eir::BitVector>> elementsOf(tree_t expression, const E
         if (const eir::BitVector* bits = folder.compositeOf(declaration)) {
             const std::uint32_t width = element.layout.storage.bitWidth();
             if (width == 0 || bits->width() % width != 0) return std::nullopt;
-            std::vector<eir::BitVector> elements;
-            const std::uint32_t count = bits->width() / width;
-            for (std::uint32_t position = 0; position < count; ++position) {
-                eir::BitVector one(width);
-                eir::bitops::partSelectAt(one.mutableRef(), bits->ref(),
-                                          static_cast<std::uint64_t>(count - 1 - position) * width);
-                elements.push_back(std::move(one));
-            }
-            return elements;
+            return split(*bits, width);
         }
         return std::nullopt;
+    }
+
+    // An array that is itself an element of a static array, or a field of a static record.
+    case T_ARRAY_REF:
+    case T_RECORD_REF: {
+        const std::optional<StaticValue> value = staticValue(expression, folder);
+        if (!value || !value->layout.isArray()) return std::nullopt;
+        if (value->layout.isNull()) return std::vector<eir::BitVector>{};
+        return split(value->bits, value->layout.elementBits);
     }
 
     // The image of a static scalar: an integer in decimal, an enumeration value as its literal,
@@ -333,6 +353,8 @@ std::optional<std::vector<eir::BitVector>> elementsOf(tree_t expression, const E
             text = std::to_string(*value);
         } else if (type_is_physical(base) && type_units(base) > 0) {
             text = std::to_string(*value) + " " + simpleName(tree_ident(type_unit(base, 0)));
+        } else if (type_is_real(base)) {
+            text = realImage(std::bit_cast<double>(*value));
         } else {
             return std::nullopt;
         }
@@ -455,14 +477,15 @@ bool holdsNothing(const Layout& layout) {
 
 std::optional<Layout> arrayLayout(const Folder::Range& index, type_t elementType,
                                   const Folder& folder, const std::vector<Folder::Range>& inner,
-                                  const std::optional<Folder::Range>& elementIndex) {
+                                  const Folder::Ranges& elementIndex) {
     // A row of the further dimensions is laid out as an array of its own, and so is an element
     // whose type leaves its bounds to the object.
     std::optional<Layout> element;
-    if (inner.empty() && elementIndex) {
-        element = elementIndex->length() == 0
-                      ? nullLayout(*elementIndex, type_elem(elementType), folder)
-                      : arrayLayout(*elementIndex, type_elem(elementType), folder);
+    if (inner.empty() && !elementIndex.empty() && type_is_array(elementType)) {
+        const Folder::Range& own = elementIndex.front();
+        const Folder::Ranges within(elementIndex.begin() + 1, elementIndex.end());
+        element = own.length() == 0 ? nullLayout(own, type_elem(elementType), folder, within)
+                                    : arrayLayout(own, type_elem(elementType), folder, {}, within);
     } else if (inner.empty()) {
         element = componentLayout(elementType, folder);
     } else {
@@ -482,17 +505,18 @@ std::optional<Layout> arrayLayout(const Folder::Range& index, type_t elementType
 }
 
 std::optional<Layout> nullLayout(const Folder::Range& index, type_t elementType,
-                                 const Folder& folder,
-                                 const std::optional<Folder::Range>& elementIndex,
-                                 const std::vector<Folder::Range>& inner) {
+                                 const Folder& folder, const Folder::Ranges& elementIndex,
+                                 const Folder::Ranges& inner) {
     const bool null =
         index.length() == 0 || std::ranges::any_of(inner, [](const Folder::Range& range) {
             return range.length() == 0;
         });
     if (!null) return std::nullopt;
     const std::optional<Layout> element =
-        elementIndex ? arrayLayout(*elementIndex, type_elem(elementType), folder)
-                     : layoutOf(elementType, folder);
+        elementIndex.empty()
+            ? layoutOf(elementType, folder)
+            : arrayLayout(elementIndex.front(), type_elem(elementType), folder, {},
+                          Folder::Ranges(elementIndex.begin() + 1, elementIndex.end()));
     if (!element) return std::nullopt;
     return Layout{.storage = eir::Type::bits(1, false, false),
                   .array = true,
@@ -541,7 +565,7 @@ std::optional<Layout> nullLayoutOfType(type_t type, const Folder& folder) {
         ranges.push_back(*range);
     }
     if (ranges.empty()) return std::nullopt;
-    return nullLayout(ranges.front(), type_elem(type), folder, std::nullopt,
+    return nullLayout(ranges.front(), type_elem(type), folder, {},
                       std::vector<Folder::Range>(ranges.begin() + 1, ranges.end()));
 }
 
@@ -552,7 +576,7 @@ std::optional<Layout> declaredNullLayout(tree_t declaration, const Folder& folde
     std::optional<Folder::Range> bounds = folder.boundOf(declaration);
     if (!bounds) bounds = folder.rangeOf(type);
     if (!bounds) return std::nullopt;
-    return nullLayout(*bounds, type_elem(type), folder);
+    return nullLayout(*bounds, type_elem(type), folder, folder.elementBoundOf(declaration));
 }
 
 std::optional<Layout> elementLayout(const Layout& layout, const Folder& folder) {
@@ -610,7 +634,7 @@ std::optional<Layout> declaredLayout(tree_t declaration, const Folder& folder) {
     if (!type_is_array(type) || dimension_of(type) != 1) return std::nullopt;
     const std::optional<Folder::Range> bounds = folder.boundOf(declaration);
     if (!bounds) return std::nullopt;
-    return arrayLayout(*bounds, type_elem(type), folder);
+    return arrayLayout(*bounds, type_elem(type), folder, {}, folder.elementBoundOf(declaration));
 }
 
 eir::Encoding encodingOf(type_t type) {
@@ -914,16 +938,22 @@ std::optional<eir::BitVector> recordBits(tree_t expression, const Layout& layout
     return bits;
 }
 
-} // namespace
-
-std::optional<eir::BitVector> constantBits(tree_t expression, const Layout& layout,
-                                           const Folder& folder) {
+/// `constantBits` of anything but a constant whose bits are kept.
+std::optional<eir::BitVector> foldedBits(tree_t expression, const Layout& layout,
+                                         const Folder& folder) {
     if (tree_kind(expression) == T_RECORD_REF && layout.isComposite()) {
         std::optional<eir::BitVector> bits = fieldBits(expression, folder);
         if (!bits || bits->width() != layout.storage.bitWidth()) return std::nullopt;
         return bits;
     }
-    if (layout.isRecord()) return recordBits(expression, layout, folder);
+    if (layout.isRecord()) {
+        if (tree_kind(expression) == T_ARRAY_REF) {
+            std::optional<StaticValue> element = staticValue(expression, folder);
+            if (!element || element->bits.width() != layout.storage.bitWidth()) return std::nullopt;
+            return std::move(element->bits);
+        }
+        return recordBits(expression, layout, folder);
+    }
     if (!layout.isArray()) {
         const std::optional<std::int64_t> value = folder.integer(expression);
         if (!value) return std::nullopt;
@@ -939,6 +969,25 @@ std::optional<eir::BitVector> constantBits(tree_t expression, const Layout& layo
     return pack(*elements, layout);
 }
 
+} // namespace
+
+std::optional<eir::BitVector> constantBits(tree_t expression, const Layout& layout,
+                                           const Folder& folder) {
+    if (!layout.isComposite() || tree_kind(expression) != T_REF || !tree_has_ref(expression)
+        || !isPackageConstant(tree_ref(expression)))
+        return foldedBits(expression, layout, folder);
+
+    // An array's elements match those of `layout` by position, so where its indexes start does not
+    // change its bits.
+    static std::map<std::pair<tree_t, std::uint32_t>, eir::BitVector> known;
+    const std::pair key(tree_ref(expression), layout.storage.bitWidth());
+    if (const auto found = known.find(key); found != known.end()) return found->second;
+    const std::size_t overflows = overflowCount();
+    std::optional<eir::BitVector> bits = foldedBits(expression, layout, folder);
+    if (bits && overflowCount() == overflows) known.emplace(key, *bits);
+    return bits;
+}
+
 std::optional<eir::BitVector> fieldBits(tree_t expression, const Folder& folder) {
     if (tree_kind(expression) != T_RECORD_REF || !tree_has_ref(expression)) return std::nullopt;
     tree_t prefix = tree_value(expression);
@@ -946,11 +995,68 @@ std::optional<eir::BitVector> fieldBits(tree_t expression, const Folder& folder)
     if (!record || !record->isRecord()) return std::nullopt;
     const unsigned position = tree_pos(tree_ref(expression));
     if (position >= record->fields.size()) return std::nullopt;
-    const std::optional<eir::BitVector> whole = constantBits(prefix, *record, folder);
+    std::optional<eir::BitVector> whole = constantBits(prefix, *record, folder);
+    if (!whole && tree_kind(prefix) == T_ARRAY_REF) {
+        // A field of an element of a static array of records, `a(i).x`.
+        if (std::optional<StaticValue> element = staticValue(prefix, folder))
+            whole = std::move(element->bits);
+    }
     if (!whole) return std::nullopt;
     eir::BitVector bits(record->fields[position].storage.bitWidth());
     eir::bitops::partSelectAt(bits.mutableRef(), whole->ref(), record->fieldOffsets[position]);
     return bits;
+}
+
+std::optional<StaticValue> staticValue(tree_t expression, const Folder& folder) {
+    const auto part = [](const StaticValue& whole, Layout layout, std::uint64_t offset) {
+        eir::BitVector bits(layout.storage.bitWidth());
+        if (!layout.isNull())
+            eir::bitops::partSelectAt(bits.mutableRef(), whole.bits.ref(), offset);
+        return StaticValue{.layout = std::move(layout), .bits = std::move(bits)};
+    };
+
+    switch (tree_kind(expression)) {
+    case T_RECORD_REF: {
+        const std::optional<StaticValue> whole = staticValue(tree_value(expression), folder);
+        if (!whole || !whole->layout.isRecord() || !tree_has_ref(expression)) return std::nullopt;
+        const unsigned position = tree_pos(tree_ref(expression));
+        if (position >= whole->layout.fields.size()) return std::nullopt;
+        return part(*whole, whole->layout.fields[position], whole->layout.fieldOffsets[position]);
+    }
+
+    case T_ARRAY_REF: {
+        std::optional<StaticValue> value = staticValue(tree_value(expression), folder);
+        for (unsigned index = 0; value && index < tree_params(expression); ++index) {
+            const std::optional<std::int64_t> at =
+                folder.integer(tree_value(tree_param(expression, index)));
+            if (!at || !value->layout.isArray() || *at < value->layout.index.low()
+                || *at > value->layout.index.high())
+                return std::nullopt;
+            std::optional<Layout> element = elementLayout(value->layout, folder);
+            if (!element) return std::nullopt;
+            const auto offset = static_cast<std::uint64_t>(value->layout.bitOffset(*at));
+            value = part(*value, std::move(*element), offset);
+        }
+        return value;
+    }
+
+    // Anything else whose bounds fold: a name, a slice, a function's result or an aggregate.
+    default: {
+        if (!tree_has_type(expression)) return std::nullopt;
+        type_t type = tree_type(expression);
+        std::optional<Layout> layout = layoutOf(type, folder);
+        if (!layout && type_is_array(type) && dimension_of(type) == 1) {
+            const std::optional<Folder::Range> bounds = folder.boundsOf(expression);
+            if (!bounds || bounds->length() == 0) return std::nullopt;
+            layout = arrayLayout(*bounds, type_elem(type), folder, {},
+                                 folder.elementBoundsOf(expression));
+        }
+        if (!layout || !layout->isComposite()) return std::nullopt;
+        std::optional<eir::BitVector> bits = constantBits(expression, *layout, folder);
+        if (!bits) return std::nullopt;
+        return StaticValue{.layout = std::move(*layout), .bits = std::move(*bits)};
+    }
+    }
 }
 
 std::optional<Folder::Range> constantBounds(tree_t expression, type_t type, const Folder& folder) {

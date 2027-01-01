@@ -123,10 +123,10 @@ struct Layout {
 /// when that is not known, or no dimension is null. Every element is a byte or more, so the
 /// placeholder is the width of no other array's value, and a value of it put where one of another
 /// length is expected is refused as such.
-[[nodiscard]] std::optional<Layout>
-nullLayout(const Folder::Range& index, type_t elementType, const Folder& folder,
-           const std::optional<Folder::Range>& elementIndex = std::nullopt,
-           const std::vector<Folder::Range>& inner = {});
+[[nodiscard]] std::optional<Layout> nullLayout(const Folder::Range& index, type_t elementType,
+                                               const Folder& folder,
+                                               const Folder::Ranges& elementIndex = {},
+                                               const Folder::Ranges& inner = {});
 
 /// `nullLayout` for an array type whose bounds are all known, when any dimension is a null range;
 /// nothing for any other type.
@@ -147,11 +147,11 @@ nullLayout(const Folder::Range& index, type_t elementType, const Folder& folder,
 
 /// The layout of an array with `index` as its bounds and elements of `elementType`, and with the
 /// further dimensions `inner` when it has more than one; or, of one dimension whose element type
-/// is an unconstrained array, with `elementIndex` as each element's bounds.
-[[nodiscard]] std::optional<Layout>
-arrayLayout(const Folder::Range& index, type_t elementType, const Folder& folder,
-            const std::vector<Folder::Range>& inner = {},
-            const std::optional<Folder::Range>& elementIndex = std::nullopt);
+/// leaves bounds to the object, with `elementIndex` as its elements' and theirs inward.
+[[nodiscard]] std::optional<Layout> arrayLayout(const Folder::Range& index, type_t elementType,
+                                                const Folder& folder,
+                                                const std::vector<Folder::Range>& inner = {},
+                                                const Folder::Ranges& elementIndex = {});
 
 /// The layout of one element of the first dimension of an array laid out as `layout`: its element
 /// type's, or a row of the dimensions after it.
@@ -218,6 +218,17 @@ resolutionRangesOf(type_t type, const Layout& layout, const Folder& folder);
 /// The bits of `expression`, a field of a static record, `r.x` of a generic or of a constant;
 /// nothing when the record does not fold.
 [[nodiscard]] std::optional<eir::BitVector> fieldBits(tree_t expression, const Folder& folder);
+
+/// A static value, and how it is laid out.
+struct StaticValue {
+    Layout layout;
+    eir::BitVector bits;
+};
+
+/// The value of `expression`, which says its own bounds: a constant, a generic or a variable of a
+/// constant function, a part of one, or an array or record a function returns. Nothing for
+/// anything else, or when it does not fold.
+[[nodiscard]] std::optional<StaticValue> staticValue(tree_t expression, const Folder& folder);
 
 /// The bounds of `expression`, a static array of `type`: its own, or for one that has none, a
 /// concatenation say, as many elements as it folds to from the left of the index subtype.

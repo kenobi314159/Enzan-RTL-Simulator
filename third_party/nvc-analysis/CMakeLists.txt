@@ -101,6 +101,168 @@ endforeach()
 
 list(TRANSFORM _nvc_sources PREPEND "${_nvc}/")
 
+# Two rules of NVC's that Enzan relaxes to a warning, as commercial simulators do: a choice of a
+# case statement, and one of several of an array aggregate, need only be known at elaboration.
+#
+# NVC has no option for either, and leaves out the rest of a statement's checks once it reports an
+# error, so lowering the error afterwards would let real mistakes through. The two files are
+# therefore compiled from copies made here from the pinned sources, as the C++ headers below are,
+# with these statements replaced; a third file is, for a form NVC stops at. A pin whose text differs
+# stops the configuration.
+function(enzan_nvc_relax file)
+  file(READ "${_nvc}/src/${file}" _text)
+  set(_pairs ${ARGN})
+  while(_pairs)
+    list(POP_FRONT _pairs _from _to)
+    string(FIND "${_text}" "${${_from}}" _at)
+    if(_at EQUAL -1)
+      message(FATAL_ERROR "third_party/nvc/src/${file} no longer holds the text ${_from} replaces; "
+                          "see third_party/nvc-analysis/README.md.")
+    endif()
+    string(REPLACE "${${_from}}" "${${_to}}" _text "${_text}")
+  endwhile()
+  file(CONFIGURE OUTPUT "${_generated}/relaxed/${file}" CONTENT "${_text}" @ONLY)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_nvc}/src/${file}")
+endfunction()
+
+set(_case_choice
+    [=[
+            else if (!(*static_fn)(name))
+               sem_error(name, "case choice must be %s static", static_str);
+]=])
+set(_case_choice_relaxed
+    [=[
+            else if (!(*static_fn)(name)) {
+               if (static_fn == sem_locally_static && sem_globally_static(name))
+                  warn_at(tree_loc(name), "a case choice that is not locally static, which the "
+                          "standard requires");
+               else
+                  sem_error(name, "case choice must be %s static", static_str);
+            }
+]=])
+set(_aggregate_choice
+    [=[
+         if (choice && !sem_locally_static(choice))
+            sem_error(]=])
+set(_aggregate_choice_relaxed
+    [=[
+         if (choice && !sem_locally_static(choice) && sem_globally_static(choice))
+            warn_at(tree_loc(choice), "a choice that is not locally static in an array aggregate "
+                    "of several, which the standard requires");
+         else if (choice && !sem_locally_static(choice))
+            sem_error(]=])
+enzan_nvc_relax(sem.c _case_choice _case_choice_relaxed _aggregate_choice
+                _aggregate_choice_relaxed)
+
+# What is known only at elaboration cannot be checked for coverage here; the translator does.
+set(_covered_choice
+    [=[
+            else
+               low = high = assume_int(tree_name(a));
+]=])
+set(_covered_choice_relaxed
+    [=[
+            else if (folded_int(name, &low))
+               high = low;
+            else {
+               have_unknown = true;
+               continue;
+            }
+]=])
+set(_case_coverage
+    [=[
+   bool have_others = false;
+   interval_t *covered = NULL;
+]=])
+set(_case_coverage_relaxed
+    [=[
+   bool have_others = false, have_unknown = false;
+   interval_t *covered = NULL;
+]=])
+set(_missing_choices
+    [=[
+   if (!have_others)
+      bounds_check_missing_choices(t, type, NULL,]=])
+set(_missing_choices_relaxed
+    [=[
+   if (!have_others && !have_unknown)
+      bounds_check_missing_choices(t, type, NULL,]=])
+set(_compared_choice
+    [=[
+            hashes[hptr] = encode_case_choice(name, choice_length, 0);
+]=])
+set(_compared_choice_relaxed
+    [=[
+            extern bool enzan_choice_known(tree_t value);
+            if (!enzan_choice_known(name))
+               continue;
+            hashes[hptr] = encode_case_choice(name, choice_length, 0);
+]=])
+# A concatenation of null arrays has no element 0 to miss, which NVC's count of one takes for one.
+set(_null_piece
+    [=[
+      case A_POS:
+      case A_CONCAT:
+         if (dir == RANGE_TO) {
+]=])
+set(_null_piece_checked
+    [=[
+      case A_POS:
+      case A_CONCAT:
+         if (count == 0) {
+            known_elem_count = false;
+            break;
+         }
+         if (dir == RANGE_TO) {
+]=])
+enzan_nvc_relax(
+  bounds.c
+  _covered_choice
+  _covered_choice_relaxed
+  _case_coverage
+  _case_coverage_relaxed
+  _missing_choices
+  _missing_choices_relaxed
+  _compared_choice
+  _compared_choice_relaxed
+  _null_piece
+  _null_piece_checked)
+
+# A generic associated slice by slice, which NVC's simplification makes one value of and stops at.
+set(_generic_slice
+    [=[
+         default:
+            fatal_at(tree_loc(name), "sorry, this form of generic map is not "
+]=])
+set(_generic_slice_gathered
+    [=[
+         case T_ARRAY_SLICE:
+            if (tree_kind(tree_value(name)) == T_REF) {
+               tree_t a = tree_new(T_ASSOC);
+               tree_set_loc(a, tree_loc(mj));
+               tree_set_subkind(a, A_SLICE);
+               tree_set_value(a, tree_value(mj));
+               tree_add_range(a, tree_range(name, 0));
+
+               if (value == NULL) {
+                  value = tree_new(T_AGGREGATE);
+                  tree_set_loc(value, tree_loc(mj));
+                  tree_set_type(value, tree_type(g));
+               }
+               tree_add_assoc(value, a);
+               break;
+            }
+            // Fall-through
+
+         default:
+            fatal_at(tree_loc(name), "sorry, this form of generic map is not "
+]=])
+enzan_nvc_relax(simp.c _generic_slice _generic_slice_gathered)
+
+list(REMOVE_ITEM _nvc_sources "${_nvc}/src/sem.c" "${_nvc}/src/bounds.c" "${_nvc}/src/simp.c")
+list(APPEND _nvc_sources "${_generated}/relaxed/sem.c" "${_generated}/relaxed/bounds.c"
+     "${_generated}/relaxed/simp.c")
+
 add_library(enzan_nvc STATIC ${_nvc_sources} ${FLEX_enzan_nvc_lexer_OUTPUTS} enzan_nvc_seam.c)
 add_library(enzan::nvc ALIAS enzan_nvc)
 

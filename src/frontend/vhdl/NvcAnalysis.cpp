@@ -127,6 +127,32 @@ MissingLibrary missingLibrary(std::string_view message) {
     return {};
 }
 
+/// The warning Enzan gives in place of an NVC error about code the standard refuses and other
+/// simulators run, or an empty string for an error that stays one.
+///
+/// Only rules NVC checks last are here, after which it carries on with what it has, so that the
+/// error alone would stop the design. Its own `--relaxed` lets a score of others go as well. The
+/// two it does not carry on from are relaxed where they are checked
+/// (third_party/nvc-analysis/CMakeLists.txt).
+///
+/// - A shared variable not of a protected type, which VHDL-2000 and later require (IEEE 1076
+///   section 6.4.2.4): a memory of two write ports has no other way to be described that
+///   synthesises.
+/// - A file declared in a pure function (section 4.3): how a memory's initial contents are read.
+///
+/// NVC gives no more than its wording, so the wording is matched, and a unit test pins it.
+std::string acceptedWith(std::string_view message) {
+    if (message == "cannot declare a file object in a pure function")
+        return "a file is declared in a pure function, which the standard does not allow";
+
+    constexpr std::string_view Prefix = "shared variable ";
+    constexpr std::string_view Suffix = " must have protected type";
+    if (!message.starts_with(Prefix) || !message.ends_with(Suffix)) return {};
+    return std::format(
+        "shared variable {} is not of a protected type, which VHDL-2000 and later require",
+        message.substr(Prefix.size(), message.size() - Prefix.size() - Suffix.size()));
+}
+
 /// One of NVC's hints as Enzan's user should read it, or nothing for one to leave out.
 ///
 /// NVC's hints name the options of its own command line, a word starting with a dash: `-L`,
@@ -219,8 +245,9 @@ bool codeFor(diag_level_t level, DiagCode& code) {
 
 /// NVC's diagnostic consumer: translates one of NVC's diagnostics and hands it to the sink.
 ///
-/// Registering a consumer stops NVC printing the diagnostic itself, and it still counts it, so
-/// error_count() goes on meaning what NVC's analysis loop relies on it meaning.
+/// Registering a consumer stops NVC printing the diagnostic itself, and it still counts it, at the
+/// level the consumer leaves it at, so error_count() goes on meaning what NVC's analysis loop
+/// relies on it meaning.
 void translate(diag_t* nvcDiagnostic, void* context) {
     Translation& translation = *static_cast<Translation*>(context);
 
@@ -237,6 +264,16 @@ void translate(diag_t* nvcDiagnostic, void* context) {
         diagnostic.severity = defaultSeverity(DiagCode::VhdlVital);
         diagnostic.message =
             std::vformat(formatString(DiagCode::VhdlVital), std::make_format_args(vital));
+    }
+
+    if (code == DiagCode::VhdlError) {
+        if (std::string accepted = acceptedWith(diagnostic.message); !accepted.empty()) {
+            constexpr diag_level_t Warning = DIAG_WARN;
+            diag_level(nvcDiagnostic, &Warning);
+            diagnostic.code = DiagCode::VhdlWarning;
+            diagnostic.severity = defaultSeverity(DiagCode::VhdlWarning);
+            diagnostic.message = std::move(accepted);
+        }
     }
 
     const loc_t* const location = diag_get_loc(nvcDiagnostic);

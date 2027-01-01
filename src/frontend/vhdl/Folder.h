@@ -5,6 +5,7 @@
 #include "eir/BitVector.h"
 #include "frontend/vhdl/NvcApi.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -26,6 +27,10 @@ namespace enzan::frontend::vhdl {
 /// its own.
 void setIeeeWarnings(bool reported) noexcept;
 
+/// The integer arithmetic folded since the last call whose result did not fit its type, each once,
+/// in the order it was met. Its value wraps, which the standard makes an error.
+[[nodiscard]] std::vector<tree_t> takeOverflows();
+
 /// The body of the subprogram `declaration` declares: itself when it is one, and otherwise the one
 /// its package body or its declarative region holds. Null when the body has not been analysed, and
 /// for a foreign subprogram, whose body only stands in for what NVC's runtime does.
@@ -39,6 +44,17 @@ void setIeeeWarnings(bool reported) noexcept;
 /// constant's in its full declaration in the package body (IEEE 1076 section 6.4.2.2). Null for
 /// anything else, and for a deferred constant whose package body has not been analysed.
 [[nodiscard]] tree_t constantValue(tree_t declaration);
+
+/// True when `declaration` is a constant declared directly in a package, or in its body, that has
+/// no generics. Its value is then the same wherever it is folded, whatever is bound there, so it is
+/// computed once and kept for the rest of the process, which translates one design. Computing it at
+/// every use would take time exponential in how deep the constants of a package build on each other
+/// through functions.
+[[nodiscard]] bool isPackageConstant(tree_t declaration);
+
+/// How many overflows `takeOverflows` would return. A value whose folding raises it is not kept,
+/// so that each use of it is still warned of.
+[[nodiscard]] std::size_t overflowCount() noexcept;
 
 /// Evaluates VHDL's static expressions: the values of generics, constants, bounds and delays that
 /// the adapter has to know rather than compute at run time.
@@ -75,15 +91,6 @@ public:
     /// Binds `declaration`, a generic of an array type, to the bits of its value.
     void bindComposite(tree_t declaration, eir::BitVector bits) {
         composites.insert_or_assign(declaration, std::move(bits));
-    }
-
-    /// The same bindings, folding at elaboration: a signal's initial value, which is computed once
-    /// before the run, may call an impure function, as a memory read from a file is. Elsewhere one
-    /// does not fold, since what it returns may depend on the run: `now` above all.
-    [[nodiscard]] Folder elaborating() const {
-        Folder copy = *this;
-        copy.impureAllowed = true;
-        return copy;
     }
 
     /// Binds everything `other` binds as well, replacing what both bind: an instance's generics
@@ -155,6 +162,11 @@ public:
         }
     };
 
+    /// The bounds of an array's elements, of theirs where they are arrays of arrays, and so on,
+    /// from the outside in: what an object of a type that leaves some of them open takes from its
+    /// context, as `slv_array_2d_t`'s two levels are. Empty where the type gives them.
+    using Ranges = std::vector<Range>;
+
     /// `range`, a T_RANGE, folded, or nothing when either bound is not static.
     [[nodiscard]] std::optional<Range> range(tree_t range) const;
 
@@ -177,12 +189,16 @@ public:
 
     [[nodiscard]] const Generics& bindings() const noexcept { return generics; }
 
-    /// Runs `call`, a call of a pure function of the design whose arguments fold, as the adapter
-    /// runs a constant function, and gives `use` the expression its `return` names with the
+    /// Runs `call`, a call of a function of the design whose arguments fold, as the adapter runs a
+    /// constant function, and gives `use` the expression its `return` names with the
     /// bindings to fold it in, its parameters' and variables' values: a scalar's value or an
     /// array's elements are folded from those. The call still counts as running while `use`
     /// folds, so a recursion through the value is bounded too. False when the call does not fold,
     /// or `use` returns false.
+    ///
+    /// An impure function folds as a pure one does. What it reads of the run, a signal or `now`,
+    /// does not fold, and it stops at what would change anything but its own variables, so one that
+    /// folds is one that did not use being impure.
     bool returned(tree_t call,
                   const std::function<bool(tree_t value, const Folder& frame)>& use) const;
 
@@ -198,9 +214,19 @@ public:
 
     /// Gives `declaration`, an object of an array type whose element type is an unconstrained
     /// array, the bounds each of its elements takes from its context, so that `a(0)'length` folds.
-    void bindElementBounds(tree_t declaration, const Range& bounds) {
+    void bindElementBounds(tree_t declaration, const Ranges& bounds) {
         elementBounds[declaration] = bounds;
     }
+
+    /// What `bindElementBounds` gave `declaration`; empty when it gave nothing.
+    [[nodiscard]] Ranges elementBoundOf(tree_t declaration) const {
+        const auto found = elementBounds.find(declaration);
+        return found == elementBounds.end() ? Ranges{} : found->second;
+    }
+
+    /// The bounds of the elements of the static array `expression`, those its type gives or, where
+    /// it leaves them open, its value's; empty when they are not arrays, or do not fold.
+    [[nodiscard]] Ranges elementBoundsOf(tree_t expression) const;
 
     /// The bounds of dimension `dimension` of the array `name` designates: those bound to the
     /// object it names, or its subtype's.
@@ -214,17 +240,38 @@ public:
         return found->second;
     }
 
+    /// Binds the parameters of `body`, the body of the subprogram `declaration`, in `frame` as
+    /// `call`, a function's or a procedure's, gives them: each its actual's value or its default,
+    /// and one of mode `out` its type's default value. False when one does not fold.
+    [[nodiscard]] bool bindParameters(tree_t call, tree_t declaration, tree_t body,
+                                      Folder& frame) const;
+
+    /// The actual `call` gives the parameter `index` of `declaration`, or null where it gives none:
+    /// one left out or `open`, or one associated in parts.
+    [[nodiscard]] static tree_t actualOf(tree_t call, tree_t declaration, unsigned index);
+
 private:
-    /// An integer expression as a constant plus a multiple of each name in it that does not fold,
-    /// by what the name refers to.
+    /// An integer expression as a constant plus a multiple of each expression in it that does not
+    /// fold and is not a sum itself: a name, or a call of a pure function.
     struct Linear {
         std::int64_t constant = 0;
-        std::map<tree_t, std::int64_t> multiples;
+        std::vector<std::pair<tree_t, std::int64_t>> multiples;
     };
 
-    /// `expression` as a `Linear`: what folds, a name, and sums, differences, negations and
-    /// products by a constant of those. Nothing for anything else, and on overflow.
+    /// `expression` as a `Linear`: what folds, a name, a call, and sums, differences, negations
+    /// and products by a constant of those. Nothing for anything else, and on overflow.
     [[nodiscard]] std::optional<Linear> linear(tree_t expression) const;
+
+    /// Adds `multiple` times `term` to `form`, to the multiple of the same value where it has
+    /// one. False on overflow.
+    [[nodiscard]] bool addTerm(Linear& form, tree_t term, std::int64_t multiple) const;
+
+    /// Whether `left` and `right` are one value wherever one expression holds both: the same
+    /// name, part of an object, or call of a pure function on the same values.
+    [[nodiscard]] bool sameValue(tree_t left, tree_t right) const;
+
+    /// The bounds of an array aggregate whose choices are all named and static.
+    [[nodiscard]] std::optional<Range> aggregateBounds(tree_t aggregate) const;
 
     [[nodiscard]] std::optional<std::int64_t> call(tree_t expression) const;
 
@@ -247,8 +294,7 @@ private:
     Generics generics;
     std::map<tree_t, eir::BitVector> composites;
     std::map<tree_t, Range> objectBounds;
-    std::map<tree_t, Range> elementBounds;
-    bool impureAllowed = false;
+    std::map<tree_t, Ranges> elementBounds;
 };
 
 /// Where a constant call that did not fold stopped.
@@ -261,7 +307,7 @@ private:
 struct FoldStop {
     /// What stopped the call.
     enum class Reason : std::uint8_t {
-        /// `at` is a statement the run does not run: a procedure call, a report.
+        /// `at` is a statement the run does not run: a report, a call of a predefined procedure.
         Statement,
         /// `at` is a declaration the run does not run.
         Declaration,
@@ -273,8 +319,6 @@ struct FoldStop {
         VariableType,
         /// The run reached its bound on statements at `at`.
         TooLong,
-        /// The function is impure, and the value is not an object's initial value.
-        Impure,
         /// Calls nest deeper than the run's bound.
         TooDeep,
         /// The function's body has not been analysed.

@@ -10,9 +10,10 @@ entity flags is
     generic ( ENABLED : boolean := true;
               INVERTED : boolean := false;
               MODE : string := "SYNC";
+              INIT : string := "";
               COUNT : integer := 0;
               SHOW_LAYOUT : string := "OFF" );
-    port ( is_enabled, is_valid, is_inverted, is_sync : out std_logic;
+    port ( is_enabled, is_valid, is_inverted, is_sync, is_blank : out std_logic;
            value : out std_logic_vector(7 downto 0) );
 end entity;
 
@@ -22,5 +23,6 @@ begin
     is_valid <= '1';
     is_inverted <= '1' when INVERTED else '0';
     is_sync <= '1' when MODE = "SYNC" else '0';
+    is_blank <= '1' when INIT = "" else '0';
     value <= std_logic_vector(to_unsigned(COUNT, 8));
 end architecture;

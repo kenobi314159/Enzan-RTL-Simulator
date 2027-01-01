@@ -7,14 +7,15 @@
 # an assertion of severity error is reported and the run goes on, so the line alone would not.
 
 # ---------------------------------------------------------------------------
-# enzan_add_vhdl_golden_test(<name> [GENERICS <NAME=VALUE>...])
+# enzan_add_vhdl_golden_test(<name> [NO_REFERENCE] [GENERICS <NAME=VALUE>...])
 # ---------------------------------------------------------------------------
 #
 # Registers `golden.vhdl.<name>`, which runs <name>.vhd and requires the PASS line, and
 # `golden.vhdl.<name>.differential`, which compares the run against GHDL's. GENERICS sets the
-# top's generics, with -G for Enzan and -g for GHDL.
+# top's generics, with -G for Enzan and -g for GHDL. NO_REFERENCE leaves the comparison out, for
+# what GHDL refuses.
 function(enzan_add_vhdl_golden_test name)
-  cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "GENERICS")
+  cmake_parse_arguments(PARSE_ARGV 1 arg "NO_REFERENCE" "" "GENERICS")
   set(source "${CMAKE_CURRENT_SOURCE_DIR}/${name}.vhd")
   if(NOT EXISTS "${source}")
     message(FATAL_ERROR "golden test '${name}' has no source at ${source}")
@@ -31,7 +32,7 @@ function(enzan_add_vhdl_golden_test name)
                FAIL_REGULAR_EXPRESSION ": (error|fatal): "
                TIMEOUT 60)
 
-  if(NOT ENZAN_VHDL_REFERENCE_SIMULATOR)
+  if(arg_NO_REFERENCE OR NOT ENZAN_VHDL_REFERENCE_SIMULATOR)
     return()
   endif()
   add_test(
@@ -138,6 +139,19 @@ enzan_add_vhdl_golden_test(reals)
 
 # std.textio, run natively: lines to output and to a file, and read back.
 enzan_add_vhdl_golden_test(textio)
+
+# What write and 'image make of values of each type.
+enzan_add_vhdl_golden_test(images)
+
+# Slices bounded by calls, rotations by a count the run gives, recursive functions, and a line's
+# characters as a string.
+enzan_add_vhdl_golden_test(computed_lengths)
+
+# Functions whose string result has a length only the run knows.
+enzan_add_vhdl_golden_test(string_functions)
+
+# Vectors of run-time length written and shown in binary, octal and hexadecimal.
+enzan_add_vhdl_golden_test(moving_digits)
 
 # Strings whose lengths only the run knows, held in the kernel's scratch, as a file is parsed.
 enzan_add_vhdl_golden_test(strings)
@@ -253,6 +267,15 @@ enzan_add_vhdl_golden_test(active)
 # Signals of null ranges, declared but holding nothing.
 enzan_add_vhdl_golden_test(nulls)
 
+# Ports and signals a generic makes null, and what is computed of them.
+enzan_add_vhdl_golden_test(null_ports)
+
+# Constants, generics and bounds that functions compute before the run.
+enzan_add_vhdl_golden_test(computed_constants)
+
+# Constants of a package that build on each other, each computed once.
+enzan_add_vhdl_golden_test(package_constants)
+
 # Ports of unconstrained types, which take their bounds from their actuals.
 enzan_add_vhdl_golden_test(unconstrained)
 
@@ -261,6 +284,27 @@ enzan_add_vhdl_golden_test(aliases)
 
 # Deferred constants, given their values by their package's body.
 enzan_add_vhdl_golden_test(deferred)
+
+# Shared variables that are not of a protected type, of architectures, generate statements, blocks
+# and packages. GHDL refuses them as VHDL-2008 does unless told to be relaxed.
+enzan_add_vhdl_golden_test(shared_variables)
+if(ENZAN_VHDL_REFERENCE_SIMULATOR)
+  set_tests_properties(golden.vhdl.shared_variables.differential PROPERTIES ENVIRONMENT
+                                                                            "GHDL_FLAGS=-frelaxed")
+endif()
+
+# Choices only elaboration knows and a file in a pure function, which the standard refuses.
+enzan_add_vhdl_golden_test(relaxed_rules NO_REFERENCE)
+
+# Generics associated in slices, one running against its index type, and with signals, which the
+# standard refuses; GHDL 4.1 stops at the slices.
+enzan_add_vhdl_golden_test(generic_actuals NO_REFERENCE)
+
+# Slices whose length only the run knows.
+enzan_add_vhdl_golden_test(moving_slices)
+
+# Signals of packages.
+enzan_add_vhdl_golden_test(package_signals)
 
 # Generics of record types, and their fields folded.
 enzan_add_vhdl_golden_test(record_generics)

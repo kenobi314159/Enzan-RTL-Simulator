@@ -121,14 +121,22 @@ std::optional<std::string> systemVerilogLiteral(const Folder& generics, tree_t g
     // std_ulogic's codes, U X 0 1 Z W L H -, as four-state bits.
     static constexpr std::string_view Logic = "xx01zx01x";
     type_t type = tree_type(generic);
+    const auto isCharacter = [](type_t element) {
+        type_t base = type_base_recur(element);
+        return type_has_ident(base)
+               && std::string_view(istr(type_ident(base))) == "STD.STANDARD.CHARACTER";
+    };
+
+    // A string of no characters is one all the same, where SystemVerilog has no other array of
+    // nothing.
+    if (type_is_array(type) && dimension_of(type) == 1 && isCharacter(type_elem(type))
+        && declaredNullLayout(generic, generics))
+        return "\"\"";
 
     if (const eir::BitVector* bits = generics.compositeOf(generic)) {
         if (!type_is_array(type) || dimension_of(type) != 1) return std::nullopt;
         type_t element = type_elem(type);
-        type_t base = type_base_recur(element);
-        const bool characters =
-            type_has_ident(base)
-            && std::string_view(istr(type_ident(base))) == "STD.STANDARD.CHARACTER";
+        const bool characters = isCharacter(element);
         const eir::Encoding encoding = encodingOf(element);
         const std::optional<eir::Type> storage = scalarStorage(element);
         if (!storage || bits->width() == 0 || bits->width() % storage->bitWidth() != 0)
@@ -311,6 +319,68 @@ std::optional<eir::UnitInterface::Kind> kindOf(type_t type) {
     return *elements == Kind::Bit ? Kind::BitVector : Kind::LogicVector;
 }
 
+/// Says in `parameter` what a generic of `type` is as a SystemVerilog parameter: an array of bits
+/// is a vector, and one of anything else that crosses, vectors or integers say, an unpacked array.
+void setKind(eir::UnitInterface::Parameter& parameter, type_t type) {
+    if (const std::optional<eir::UnitInterface::Kind> kind = kindOf(type)) {
+        parameter.kind = *kind;
+    } else if (type_is_array(type) && dimension_of(type) == 1) {
+        setKind(parameter, type_elem(type));
+        ++parameter.dimensions;
+    } else {
+        parameter.kind = eir::UnitInterface::Kind::Other;
+    }
+}
+
+/// A literal `parameter` can be declared with, standing for a default that is not known until an
+/// instance's other values are, or that no literal is.
+std::string standInLiteral(const eir::UnitInterface::Parameter& parameter) {
+    using Kind = eir::UnitInterface::Kind;
+    if (parameter.dimensions != 0) return "0";
+    switch (parameter.kind) {
+    case Kind::Real: return "0.0";
+    case Kind::String: return "\"\"";
+    case Kind::Integer:
+    case Kind::Other: return "0";
+    case Kind::Bit:
+    case Kind::Logic:
+    case Kind::BitVector:
+    case Kind::LogicVector: break;
+    }
+    return "1'b0";
+}
+
+/// The elements of an array literal (`eir::UnitRequest`), `'{8'b1, 8'b0}`, each a literal, left
+/// first; nothing when it is not one.
+std::optional<std::vector<std::string_view>> arrayLiteral(std::string_view text) {
+    if (!text.starts_with("'{") || !text.ends_with('}')) return std::nullopt;
+    text = text.substr(2, text.size() - 3);
+    std::vector<std::string_view> elements;
+    std::size_t start = 0;
+    unsigned depth = 0;
+    bool quoted = false;
+    for (std::size_t at = 0; at < text.size(); ++at) {
+        if (quoted) {
+            if (text[at] == '\\') {
+                ++at;
+            } else if (text[at] == '"') {
+                quoted = false;
+            }
+        } else if (text[at] == '"') {
+            quoted = true;
+        } else if (text[at] == '{') {
+            ++depth;
+        } else if (text[at] == '}') {
+            --depth;
+        } else if (text[at] == ',' && depth == 0) {
+            elements.push_back(text.substr(start, at - start));
+            start = at + 2;
+        }
+    }
+    elements.push_back(text.substr(std::min(start, text.size())));
+    return elements;
+}
+
 /// Whether a value of `type` has a `std_ulogic` in it, which makes it four-state in SystemVerilog.
 bool holdsLogic(type_t type) {
     if (type_is_array(type)) return holdsLogic(type_elem(type));
@@ -324,6 +394,252 @@ bool holdsLogic(type_t type) {
     return encodingOf(type) == eir::Encoding::VhdlLogic;
 }
 
+/// The tables a definition keeps of the enumerations and the VHDL types of its objects.
+class TypeTables {
+public:
+    explicit TypeTables(eir::ModuleDefinition& definition) : module(definition) {}
+
+    /// The index of the enumeration `type` is in the definition's table, adding it the first
+    /// time, or `NoEnum`.
+    std::uint32_t enumFor(type_t type);
+
+    /// The index of `type`, laid out as `layout`, in the definition's table of VHDL types, adding
+    /// it and the types it is made of the first time; VhdlType::None for one the table cannot
+    /// describe.
+    std::uint32_t vhdlTypeFor(type_t type, const Layout& layout, const Folder& folding);
+
+private:
+    eir::ModuleDefinition& module;
+    std::map<type_t, std::uint32_t> enums;
+};
+
+std::uint32_t TypeTables::enumFor(type_t type) {
+    type_t base = type_base_recur(type);
+    if (const auto known = enums.find(base); known != enums.end()) return known->second;
+    std::optional<eir::EnumDefinition> enumeration = enumerationOf(base);
+    if (!enumeration) return eir::Object::NoEnum;
+    const auto index = static_cast<std::uint32_t>(module.enums.size());
+    module.enums.push_back(std::move(*enumeration));
+    enums.emplace(base, index);
+    return index;
+}
+
+std::uint32_t TypeTables::vhdlTypeFor(type_t type, const Layout& layout, const Folder& folding) {
+    if (type == nullptr) return eir::VhdlType::None;
+    type_t base = type_base_recur(type);
+    // Names as VHPI gives a basic identifier's, in upper case.
+    const auto upperName = [](ident_t identifier) {
+        std::string name = simpleName(identifier);
+        std::ranges::transform(name, name.begin(), [](unsigned char letter) {
+            return static_cast<char>(std::toupper(letter));
+        });
+        return name;
+    };
+    eir::VhdlType described;
+    // A named subtype is known by its own name, `NATURAL`; an anonymous one by its base type's.
+    described.name = upperName(type_has_ident(type) ? type_ident(type) : type_ident(base));
+    // The placeholder bits of an array with no elements, or of elements that have none, are no
+    // part of it.
+    described.width = holdsNothing(layout) && !layout.isRecord() ? 0 : layout.storage.bitWidth();
+    const auto rangeOf = [](const Folder::Range& range) {
+        return eir::VhdlType::Range{
+            .left = range.left, .right = range.right, .ascending = range.ascending};
+    };
+
+    if (layout.isRecord()) {
+        described.kind = eir::VhdlType::Kind::Record;
+        for (std::size_t index = 0; index < layout.fields.size(); ++index) {
+            tree_t field = type_field(layout.recordType, static_cast<unsigned>(index));
+            const std::uint32_t fieldType =
+                vhdlTypeFor(tree_type(field), layout.fields[index], folding);
+            if (fieldType == eir::VhdlType::None) return eir::VhdlType::None;
+            described.fields.push_back(eir::VhdlType::Field{.name = upperName(tree_ident(field)),
+                                                            .type = fieldType,
+                                                            .offset = layout.fieldOffsets[index]});
+        }
+    } else if (layout.isArray()) {
+        described.kind = eir::VhdlType::Kind::Array;
+        described.ranges.push_back(rangeOf(layout.index));
+        for (const Folder::Range& inner : layout.inner) described.ranges.push_back(rangeOf(inner));
+        // The element is the scalar or the record or vector it is, whatever the dimensions.
+        std::optional<Layout> element;
+        if (layout.inner.empty() && layout.element)
+            element = *layout.element;
+        else
+            element = componentLayout(layout.elementType, folding);
+        if (!element) return eir::VhdlType::None;
+        described.element = vhdlTypeFor(layout.elementType, *element, folding);
+        if (described.element == eir::VhdlType::None) return eir::VhdlType::None;
+    } else {
+        switch (type_kind(base)) {
+        case T_ENUM:
+            described.kind = eir::VhdlType::Kind::Enumeration;
+            described.enumIndex = enumFor(type);
+            if (described.enumIndex == eir::Object::NoEnum) return eir::VhdlType::None;
+            break;
+        case T_INTEGER: described.kind = eir::VhdlType::Kind::Integer; break;
+        case T_PHYSICAL: described.kind = eir::VhdlType::Kind::Physical; break;
+        case T_REAL: described.kind = eir::VhdlType::Kind::Floating; break;
+        default: return eir::VhdlType::None;
+        }
+        described.encoding = encodingOf(type);
+        if (const std::optional<Folder::Range> range = folding.rangeOf(type)) {
+            if (described.kind == eir::VhdlType::Kind::Floating)
+                described.realRange = rangeOf(*range);
+            else
+                described.ranges.push_back(rangeOf(*range));
+        }
+    }
+
+    // One entry for each type there is, however many objects are of it.
+    const auto found = std::ranges::find(module.vhdlTypes, described);
+    if (found != module.vhdlTypes.end())
+        return static_cast<std::uint32_t>(found - module.vhdlTypes.begin());
+    module.vhdlTypes.push_back(std::move(described));
+    return static_cast<std::uint32_t>(module.vhdlTypes.size() - 1);
+}
+
+/// How an object is held, and what it holds from the start.
+struct Storage {
+    Layout layout;
+    eir::BitVector initial;
+
+    /// True when it holds nothing, being of a null range, and `initial` is a placeholder.
+    bool null = false;
+};
+
+/// The storage of the object `declaration` declares, or nothing having reported why through
+/// `scope`, which calls it `what`.
+std::optional<Storage> storageOf(tree_t declaration, const Folder& folding, DefinitionScope& scope,
+                                 std::string_view what) {
+    type_t type = tree_type(declaration);
+    std::optional<Layout> layout = declaredLayout(declaration, folding);
+
+    // An object of a null range holds nothing, and is declared all the same, with a placeholder
+    // bit, since a bit vector has at least one: what names its bounds reads them from its type, or
+    // from its actual for a port of an unconstrained type, and VHPI shows it as the empty array it
+    // is. Nothing else of it is translated.
+    bool null = false;
+    if (!layout) {
+        layout = declaredNullLayout(declaration, folding);
+        null = layout.has_value();
+    }
+    if (!layout) {
+        scope.unsupported(declaration, std::format("{} of type {}", what, type_pp(type)));
+        return std::nullopt;
+    }
+    // An array of vectors of no elements holds nothing either, and so does a record of such.
+    null = null || holdsNothing(*layout);
+
+    // Every VHDL object has a value from the start: its own initial value, or its type's left
+    // bound (IEEE 1076 section 14.4.2.5). A port's is the default it declares, which is what an
+    // unconnected port reads; a connected one is the signal it connects.
+    std::optional<eir::BitVector> initial;
+    if (null) {
+        initial = eir::BitVector::filled(layout->storage.bitWidth(), eir::Logic::Zero);
+    } else if (tree_has_value(declaration)) {
+        initial = constantBits(tree_value(declaration), *layout, folding);
+        if (!initial) {
+            scope.unsupported(tree_value(declaration), "an initial value that is not static");
+            return std::nullopt;
+        }
+    } else {
+        initial = defaultBits(type, *layout, folding);
+        if (!initial) {
+            scope.unsupported(declaration, std::format("the initial value of a {}", type_pp(type)));
+            return std::nullopt;
+        }
+    }
+    return Storage{.layout = std::move(*layout), .initial = std::move(*initial), .null = null};
+}
+
+/// The object `declaration` declares, named `name` and held as `storage`, resolved by nothing.
+eir::Object objectOf(tree_t declaration, std::string name, Storage storage, TypeTables& types,
+                     const Folder& folding, const DefinitionScope& scope) {
+    type_t type = tree_type(declaration);
+    eir::Object object;
+    object.name = std::move(name);
+    object.type = storage.layout.storage;
+    object.kind = eir::ObjectKind::Variable;
+    object.location = scope.locate(declaration);
+    object.initialValue = std::move(storage.initial);
+    object.enumIndex = storage.layout.isArray() ? eir::Object::NoEnum : types.enumFor(type);
+    object.vhdlType = types.vhdlTypeFor(type, storage.layout, folding);
+    object.holdsNothing = storage.null;
+    object.encoding = encodingOf(type);
+    return object;
+}
+
+/// The object a shared variable is. No process is a driver of it, whoever assigns it, and nothing
+/// waits for it, which is what a SystemVerilog subroutine's static variable is too.
+std::optional<eir::Object> sharedVariable(tree_t declaration, std::string name, TypeTables& types,
+                                          const Folder& folding, DefinitionScope& scope) {
+    std::optional<Storage> storage = storageOf(declaration, folding, scope, "a shared variable");
+    if (!storage) return std::nullopt;
+    eir::Object object =
+        objectOf(declaration, std::move(name), std::move(*storage), types, folding, scope);
+    object.subroutineStatic = true;
+    return object;
+}
+
+/// The object a signal or a port is, resolved as its type is.
+std::optional<eir::Object> signalObject(tree_t declaration, std::string name, TypeTables& types,
+                                        const Folder& folding, DefinitionScope& scope) {
+    type_t type = tree_type(declaration);
+    std::optional<Storage> storage = storageOf(declaration, folding, scope, "a signal");
+    if (!storage) return std::nullopt;
+    const auto unresolvable = [&] {
+        scope.unsupported(declaration,
+                          std::format("the resolution of a signal of type {}", type_pp(type)));
+        return std::nullopt;
+    };
+    // Left unresolved, its lone driver's value would be its value, which the function need not
+    // return.
+    if (resolutionNotHeld(type, folding)) return unresolvable();
+
+    const Layout layout = storage->layout;
+    const bool null = storage->null;
+    eir::Object object =
+        objectOf(declaration, std::move(name), std::move(*storage), types, folding, scope);
+    if (null) return object;
+    object.resolution = resolutionOf(type, folding).value_or(eir::Resolution{});
+    if (!object.resolution.resolved()) {
+        std::optional<std::vector<eir::ResolutionRange>> ranges =
+            resolutionRangesOf(type, layout, folding);
+        if (!ranges) return unresolvable();
+        object.resolutionRanges = std::move(*ranges);
+    }
+    return object;
+}
+
+/// True when `declaration` is a signal or a shared variable a package declares, in itself or in
+/// its body.
+bool isPackageObject(tree_t declaration) {
+    const bool shared =
+        tree_kind(declaration) == T_VAR_DECL && (tree_flags(declaration) & TREE_F_SHARED) != 0;
+    if (!shared && tree_kind(declaration) != T_SIGNAL_DECL) return false;
+    const tree_kind_t unit = tree_kind(tree_container(declaration));
+    return unit == T_PACKAGE || unit == T_PACK_BODY;
+}
+
+/// The name of `declaration`, a signal or a shared variable of the package `unit` or of its body,
+/// within that package: `count`, or `inner.count` for one of a package nested in it, whose name
+/// another's may have too. Nothing for one that is not found.
+std::optional<std::string> nameWithin(tree_t unit, tree_t declaration) {
+    for (unsigned index = 0; index < tree_decls(unit); ++index) {
+        tree_t declared = tree_decl(unit, index);
+        if (declared == declaration) return simpleName(tree_ident(declaration));
+        const tree_kind_t kind = tree_kind(declared);
+        if (kind != T_PACKAGE && kind != T_PACK_BODY && kind != T_PACK_INST) continue;
+        if (const std::optional<std::string> inner = nameWithin(declared, declaration)) {
+            ident_t name = tree_ident(declared);
+            if (kind == T_PACK_BODY) name = ident_until(name, '-');
+            return simpleName(name) + '.' + *inner;
+        }
+    }
+    return std::nullopt;
+}
+
 class DesignTranslator;
 
 /// Translates one architecture, with its entity and its generics, into an EIR definition.
@@ -333,9 +649,10 @@ public:
 
     eir::ModuleDefinition translate();
 
-    [[nodiscard]] std::optional<std::uint32_t> objectFor(tree_t declaration) const override {
+    [[nodiscard]] std::optional<std::uint32_t> objectFor(tree_t declaration) override {
         if (const auto found = objects.find(declaration); found != objects.end())
             return found->second;
+        if (isPackageObject(declaration)) return packageObject(declaration);
         // An alias of a whole signal is that signal, so a port associated with one is collapsed
         // onto it as onto the signal.
         if (tree_kind(declaration) == T_ALIAS && tree_has_value(declaration)) {
@@ -376,6 +693,8 @@ public:
 
     void unsupported(tree_t where, std::string_view what) override;
 
+    void illegal(tree_t where, std::string_view what) override;
+
     /// Reports that computing `what` is not supported, as `DesignTranslator::uncomputed` does.
     void uncomputed(tree_t where, std::string_view what, const FoldTrace& trace);
 
@@ -399,6 +718,12 @@ private:
     /// Adds the object holding a port or a signal, and returns false having reported why it
     /// could not.
     bool addObject(tree_t declaration);
+
+    /// Adds the object of a shared variable.
+    void addSharedVariable(tree_t declaration);
+
+    /// Adds a reference to the signal or shared variable `declaration` of a package.
+    std::optional<std::uint32_t> packageObject(tree_t declaration);
 
     /// Records a constant the architecture declares, with its value folded, as a parameter local
     /// to the definition, which VHPI shows as a constant as it shows a generic. One whose value
@@ -464,21 +789,18 @@ private:
     /// declares them again.
     void nested(tree_t container, const std::string& name);
 
-    /// The index of the enumeration `type` is in this definition's table, adding it the first
-    /// time, or `NoEnum`.
-    std::uint32_t enumFor(type_t type);
-
-    /// The index of `type`, laid out as `layout`, in this definition's table of VHDL types,
-    /// adding it and the types it is made of the first time; VhdlType::None for one the table
-    /// cannot describe.
-    std::uint32_t vhdlTypeFor(type_t type, const Layout& layout);
+    /// The index of `type`, laid out as `layout`, in this definition's table of VHDL types
+    /// (`TypeTables::vhdlTypeFor`).
+    std::uint32_t vhdlTypeFor(type_t type, const Layout& layout) {
+        return types.vhdlTypeFor(type, layout, folding);
+    }
 
     DesignTranslator& design;
     const Specialisation& specialisation;
     Folder folding;
     eir::ModuleDefinition result;
+    TypeTables types{result};
     std::map<tree_t, std::uint32_t> objects;
-    std::map<type_t, std::uint32_t> enums;
 
     /// The objects associated as a whole with a port of an instance that is a source of them, of
     /// mode out, inout or buffer, which drives them whatever this architecture does.
@@ -496,16 +818,15 @@ private:
     [[nodiscard]] std::string region() const;
 };
 
-/// The definition a package's subprograms are translated into: one with no objects, which a call
-/// needs no instance of.
+/// The definition a package's subprograms are translated into. Its objects are the signals and
+/// shared variables something refers to, and a call into one with none needs no instance of it.
 class PackageScope final : public DefinitionScope {
 public:
     PackageScope(DesignTranslator& owner, eir::ModuleDefinition& package)
-        : design(owner), module(package) {}
+        : design(owner), module(package), types(package) {}
 
-    [[nodiscard]] std::optional<std::uint32_t> objectFor(tree_t /*declaration*/) const override {
-        return std::nullopt;
-    }
+    /// Only a signal or a shared variable has one: this package's own, or a reference to another's.
+    [[nodiscard]] std::optional<std::uint32_t> objectFor(tree_t declaration) override;
 
     [[nodiscard]] std::optional<std::string> regionOf(tree_t /*declaration*/) const override {
         return std::nullopt;
@@ -516,6 +837,8 @@ public:
     [[nodiscard]] SourceLocation locate(tree_t where) const override;
 
     void unsupported(tree_t where, std::string_view what) override;
+
+    void illegal(tree_t where, std::string_view what) override;
 
     void warn(tree_t where, std::string_view what) override;
 
@@ -535,7 +858,12 @@ public:
 private:
     DesignTranslator& design;
     eir::ModuleDefinition& module;
+    TypeTables types;
     Folder folding;
+
+    /// The object of each signal and shared variable, or nothing for one that could not be
+    /// translated.
+    std::map<tree_t, std::optional<std::uint32_t>> objects;
 };
 
 /// Walks the hierarchy from the top, translating each architecture and set of generics it reaches
@@ -579,10 +907,13 @@ public:
         // What SystemVerilog asks of the design: an entity it instantiates for its values, and the
         // interface of each it may.
         for (const eir::UnitRequest& asked : request.requests) answered.push_back(answer(asked));
+        warnOfOverflows();
         for (const std::string& name : request.described) {
             if (std::optional<eir::UnitInterface> unit = describe(name))
                 described.push_back(std::move(*unit));
         }
+        // A described entity's defaults are folded whether or not anything takes them.
+        static_cast<void>(takeOverflows());
 
         // Breadth first, so that a deep hierarchy does not recurse as deep, and in the order
         // instances are met, so that names and diagnostics come out the same on every run.
@@ -591,8 +922,19 @@ public:
             pending.pop_front();
             ArchitectureTranslator translator(*this, next);
             modules.push_back(translator.translate());
+            warnOfOverflows();
         }
         return takePackages();
+    }
+
+    /// Warns of the integer arithmetic folded so far that overflowed, each once.
+    void warnOfOverflows() {
+        for (tree_t expression : takeOverflows()) {
+            if (overflows.insert(expression).second)
+                engine.report(DiagCode::VhdlWarning, locate(expression),
+                              "this integer arithmetic overflows, which the standard makes an "
+                              "error, and its result wraps around");
+        }
     }
 
     /// Each requested resolution function, specialised to its driver count: an array parameter
@@ -743,13 +1085,15 @@ public:
         // scalars its own bounds are computed from, and those that reach the bounds of what it
         // calls where the call has them.
         const ShapeParameters& shaped = shapeParameters(body, shapes);
-        SpecialisationKey key{.body = body,
-                              .definition =
-                                  inPackage ? std::string() : architecture->definition().name,
-                              .bounds = {},
-                              .elementBounds = {},
-                              .values = {},
-                              .runTimeStrings = {}};
+        SpecialisationKey key{
+            .body = body,
+            .definition = inPackage ? std::string() : architecture->definition().name,
+            .region =
+                inPackage ? std::string() : architecture->regionOf(body).value_or(std::string()),
+            .bounds = {},
+            .elementBounds = {},
+            .values = {},
+            .runTimeStrings = {}};
         const auto asKey = [](const std::optional<Folder::Range>& range) {
             return range ? std::optional(std::tuple(range->left, range->right, range->ascending))
                          : std::nullopt;
@@ -757,8 +1101,11 @@ public:
         for (unsigned index = 0; index < tree_ports(body); ++index) {
             key.bounds.push_back(
                 asKey(index < shape.bounds.size() ? shape.bounds[index] : std::nullopt));
-            key.elementBounds.push_back(asKey(
-                index < shape.elementBounds.size() ? shape.elementBounds[index] : std::nullopt));
+            key.elementBounds.emplace_back();
+            if (index < shape.elementBounds.size()) {
+                for (const Folder::Range& range : shape.elementBounds[index])
+                    key.elementBounds.back().emplace_back(range.left, range.right, range.ascending);
+            }
             key.runTimeStrings.push_back(
                 index < shape.runTimeStrings.size() ? shape.runTimeStrings[index] : std::nullopt);
             const std::optional<std::int64_t> value =
@@ -804,12 +1151,10 @@ public:
                 const Folder::Range bounds{.left = left, .right = right, .ascending = ascending};
                 bindings.folder.bindBounds(parameter, bounds);
                 // Each element's bounds too, where the element type leaves them to the actual.
-                std::optional<Folder::Range> elements;
-                if (const auto& element = key.elementBounds[index]) {
-                    const auto& [low, high, up] = *element;
-                    elements = Folder::Range{.left = low, .right = high, .ascending = up};
-                    bindings.folder.bindElementBounds(parameter, *elements);
-                }
+                Folder::Ranges elements;
+                for (const auto& [low, high, up] : key.elementBounds[index])
+                    elements.push_back({.left = low, .right = high, .ascending = up});
+                if (!elements.empty()) bindings.folder.bindElementBounds(parameter, elements);
                 layout = arrayLayout(bounds, type_elem(type), bindings.folder, {}, elements);
             }
             if (!layout) {
@@ -830,7 +1175,12 @@ public:
         callee.definition = inPackage ? packageName(unit) : architecture->definition().name;
         callee.name = specialisationName(body, key);
         BodyTranslator translator(scope, body, callee.name, std::move(bindings));
-        std::optional<BodyTranslator::Translated> translated = translator.translateSubprogram();
+        std::optional<BodyTranslator::Translated> translated =
+            translator.translateSubprogram([&](const Layout& result) {
+                Callee called = callee;
+                called.result = result;
+                callees[key] = std::move(called);
+            });
         if (!translated) {
             failedCallees.insert(key);
             return std::nullopt;
@@ -1020,10 +1370,87 @@ public:
             tree_t actual = mappedActual(instance, generic, index);
             const bool fromParent = actual != nullptr;
             if (actual == nullptr && tree_has_value(generic)) actual = tree_value(generic);
+            if (fromParent) {
+                warnOfOpposedSlice(generic, actual);
+                if (bindSignalsStart(bound, generic, actual, parent)) continue;
+            }
             if (!bindGeneric(bound, generic, actual, fromParent ? parent : bound))
                 return std::nullopt;
         }
         return bound;
+    }
+
+    /// Binds `generic` to the value `actual`, which an instance maps, has with each signal it reads
+    /// at its initial value, with a warning; false, with nothing bound or reported, when it names
+    /// none or cannot be folded even so.
+    ///
+    /// No signal has a value to read while a design is elaborated (IEEE 1076 section 14.1), but
+    /// other simulators take the initial one.
+    bool bindSignalsStart(Folder& bound, tree_t generic, tree_t actual, const Folder& parent) {
+        struct Search {
+            Folder scope;
+            tree_t signal = nullptr;
+            bool folded = true;
+        } search{.scope = parent};
+
+        tree_visit_only(
+            actual,
+            [](tree_t reference, void* context) {
+                auto& found = *static_cast<Search*>(context);
+                if (!tree_has_ref(reference)) return;
+                tree_t signal = tree_ref(reference);
+                if (tree_kind(signal) != T_SIGNAL_DECL) return;
+                found.signal = signal;
+                type_t type = tree_type(signal);
+                if (tree_has_value(signal)) {
+                    found.folded = foldGeneric(found.scope, signal, tree_value(signal), found.scope)
+                                   && found.folded;
+                } else if (const std::optional<std::int64_t> left = found.scope.left(type);
+                           left && type_is_scalar(type)) {
+                    found.scope.bind(signal, *left);
+                } else {
+                    const std::optional<Layout> layout = layoutOf(type, found.scope);
+                    std::optional<eir::BitVector> bits =
+                        layout ? defaultBits(type, *layout, found.scope) : std::nullopt;
+                    found.folded = found.folded && bits.has_value();
+                    if (bits) found.scope.bindComposite(signal, std::move(*bits));
+                }
+            },
+            &search, T_REF);
+        if (search.signal == nullptr) return false;
+        // A signal named only for its bounds, `W => d'length`, has no value read.
+        if (foldGeneric(bound, generic, actual, parent)) return true;
+        if (!search.folded || !foldGeneric(bound, generic, actual, search.scope)) return false;
+        engine.report(DiagCode::VhdlWarning, locate(actual),
+                      std::format("the generic '{}' is given the initial value of the signal '{}', "
+                                  "whose value the standard does not allow to be read during "
+                                  "elaboration",
+                                  simpleName(tree_ident(generic)),
+                                  simpleName(tree_ident(search.signal))));
+        return true;
+    }
+
+    /// Warns when `actual` is what is associated with a slice of `generic`, of an unconstrained
+    /// type, running against its index subtype: `G(3 downto 0) => X"5"` for a `std_logic_vector`.
+    /// The generic has the slice's bounds, as other simulators take it, where the standard gives
+    /// it the index subtype's direction, which the slice then does not have (IEEE 1076 section
+    /// 5.3.2.2).
+    void warnOfOpposedSlice(tree_t generic, tree_t actual) {
+        type_t type = tree_type(generic);
+        if (tree_kind(actual) != T_AGGREGATE || tree_assocs(actual) != 1 || !type_is_array(type)
+            || !type_is_unconstrained(type) || tree_subkind(tree_assoc(actual, 0)) != A_SLICE)
+            return;
+        const std::optional<Folder::Range> index =
+            Folder().rangeOf(type_index(type_base_recur(type), 0));
+        const unsigned direction = tree_subkind(tree_range(tree_assoc(actual, 0), 0));
+        if (!index || (direction != RANGE_TO && direction != RANGE_DOWNTO)
+            || (direction == RANGE_TO) == index->ascending)
+            return;
+        engine.report(
+            DiagCode::VhdlWarning, locate(actual),
+            std::format("the slice of the generic '{}' runs against its index type, which "
+                        "the standard does not allow; the generic has the slice's bounds",
+                        simpleName(tree_ident(generic))));
     }
 
     /// The values of `entity`'s generics where it is bound to `component` by default, the
@@ -1099,6 +1526,25 @@ public:
             unsupported(generic, "a generic that is not a constant");
             return false;
         }
+        if (foldGeneric(bound, generic, actual, scope)) return true;
+        type_t type = tree_type(generic);
+        if (actual != nullptr
+            && (type_is_scalar(type) || type_is_array(type) || type_is_record(type))) {
+            uncomputed(
+                generic,
+                std::format("the value of the generic '{}'", simpleName(tree_ident(generic))),
+                trace);
+            return false;
+        }
+        unsupported(generic, std::format("the value of the generic '{}', which is not a static "
+                                         "value of a scalar, array or record type",
+                                         simpleName(tree_ident(generic))));
+        return false;
+    }
+
+    /// Binds `generic` to the value of `actual`, folded in `scope`; false, reporting nothing, when
+    /// it is not one the adapter can fold.
+    static bool foldGeneric(Folder& bound, tree_t generic, tree_t actual, const Folder& scope) {
         type_t type = tree_type(generic);
         if (actual != nullptr && type_is_array(type)) {
             // An array generic of an unconstrained type takes its actual's bounds. A null one,
@@ -1108,8 +1554,10 @@ public:
                 if (const std::optional<Folder::Range> bounds =
                         constantBounds(actual, type, scope)) {
                     bound.bindBounds(generic, *bounds);
+                    const Folder::Ranges elements = scope.elementBoundsOf(actual);
+                    if (!elements.empty()) bound.bindElementBounds(generic, elements);
                     if (bounds->length() == 0) return true;
-                    layout = arrayLayout(*bounds, type_elem(type), bound);
+                    layout = arrayLayout(*bounds, type_elem(type), bound, {}, elements);
                 }
             }
             if (layout) {
@@ -1132,17 +1580,6 @@ public:
                 return true;
             }
         }
-        if (actual != nullptr
-            && (type_is_scalar(type) || type_is_array(type) || type_is_record(type))) {
-            uncomputed(
-                generic,
-                std::format("the value of the generic '{}'", simpleName(tree_ident(generic))),
-                trace);
-            return false;
-        }
-        unsupported(generic, std::format("the value of the generic '{}', which is not a static "
-                                         "value of a scalar, array or record type",
-                                         simpleName(tree_ident(generic))));
         return false;
     }
 
@@ -1199,9 +1636,6 @@ public:
                                called);
         case FoldStop::Reason::TooLong:
             return std::format("computing '{}' ran a million statements without returning", called);
-        case FoldStop::Reason::Impure:
-            return std::format("'{}' is impure, so it is not computed before the simulation",
-                               called);
         case FoldStop::Reason::TooDeep:
             return std::format("computing '{}' nests calls more than 64 deep", called);
         case FoldStop::Reason::NoBody:
@@ -1290,12 +1724,14 @@ public:
     /// The index among request `index`'s ports of the one called `name`, added as connected in
     /// `direction` the first time.
     std::uint32_t requestPort(std::uint32_t index, const std::string& name,
-                              eir::PortDirection direction) {
+                              eir::PortDirection direction, bool defaulted) {
         std::vector<eir::UnitRequest::PortUse>& ports = moduleRequests[index].ports;
         for (std::uint32_t port = 0; port < ports.size(); ++port) {
-            if (ports[port].name == name) return port;
+            if (ports[port].name != name) continue;
+            ports[port].defaulted = ports[port].defaulted && defaulted;
+            return port;
         }
-        ports.push_back({.name = name, .direction = direction});
+        ports.push_back({.name = name, .direction = direction, .defaulted = defaulted});
         return static_cast<std::uint32_t>(ports.size() - 1);
     }
 
@@ -1311,6 +1747,63 @@ public:
     }
 
     [[nodiscard]] std::int8_t timeUnitExponent() const { return request.timeUnitExponent; }
+
+    /// The definition holding the subprograms of the package `unit` declares or defines, named
+    /// as a call names it: `<library>.<package>::`, a package's definition being `<package>::` in
+    /// its library, as a SystemVerilog package's is.
+    static std::string packageName(tree_t unit) {
+        ident_t name = tree_ident(unit);
+        if (tree_kind(unit) == T_PACK_BODY) name = ident_until(name, '-');
+        return std::format("{}.{}::", simpleName(ident_until(name, '.')), simpleName(name));
+    }
+
+    /// The scope of the package `unit` declares or defines, made with its definition the first
+    /// time.
+    PackageScope& packageScope(tree_t unit) {
+        const std::string name = packageName(unit);
+        auto found = packages.find(name);
+        if (found == packages.end()) {
+            found = packages.emplace(name, Package{}).first;
+            eir::ModuleDefinition& module = found->second.module;
+            ident_t identifier = tree_ident(unit);
+            if (tree_kind(unit) == T_PACK_BODY) identifier = ident_until(identifier, '-');
+            module.name = simpleName(identifier) + "::";
+            module.library = simpleName(ident_until(identifier, '.'));
+            module.sourceName = simpleName(identifier);
+            module.isPackage = true;
+            module.language = eir::Language::Vhdl;
+            module.location = locate(unit);
+            found->second.scope = std::make_unique<PackageScope>(*this, module);
+        }
+        return *found->second.scope;
+    }
+
+    /// A reference to the signal or shared variable `declaration` of a package, which is one
+    /// object however many units use it: `/<library>.<package>/<variable>`, an object of the
+    /// instance the package has at the root. Nothing, having reported why, when it cannot be
+    /// translated.
+    std::optional<eir::Object> referenceTo(tree_t declaration) {
+        PackageScope& package = packageScope(tree_container(declaration));
+        const std::optional<std::uint32_t> index = package.objectFor(declaration);
+        if (!index) return std::nullopt;
+        const eir::ModuleDefinition& declarer = package.definition();
+        const eir::Object& variable = declarer.objects[*index];
+        eir::Object reference;
+        reference.hierarchicalPath =
+            std::format("/{}.{}/{}", declarer.library, declarer.sourceName, variable.name);
+        // A `$` keeps the made-up name out of the user's namespace.
+        reference.name = "ref$" + reference.hierarchicalPath;
+        reference.type = variable.type;
+        reference.kind = variable.kind;
+        reference.location = variable.location;
+        reference.encoding = variable.encoding;
+        reference.initialValue = variable.initialValue;
+        reference.holdsNothing = variable.holdsNothing;
+        reference.resolution = variable.resolution;
+        reference.resolutionRanges = variable.resolutionRanges;
+        reference.subroutineStatic = variable.subroutineStatic;
+        return reference;
+    }
 
 private:
     /// The entities the design is translated from: the top named, or else the one entity this run
@@ -1501,7 +1994,7 @@ private:
                 std::ranges::find_if(values, [&name](const eir::UnitRequest::Parameter& value) {
                     return equalsIgnoringCase(value.name, name);
                 });
-            if (given == values.end()) {
+            if (given == values.end() || given->value == eir::UnitDefault) {
                 if (!tree_has_value(generic)) {
                     engine.report(DiagCode::VhdlError, locate(generic),
                                   std::format("the generic '{}' of '{}' has no default, and the "
@@ -1512,59 +2005,184 @@ private:
                 if (!bindGeneric(bound, generic, tree_value(generic), bound)) return std::nullopt;
                 continue;
             }
-            if (!bindLiteral(bound, generic, given->value)) {
+            switch (bindLiteral(bound, generic, given->value)) {
+            case Override::Bound: break;
+            case Override::NotOfItsType:
                 unsupported(generic, std::format("setting the generic '{}' to SystemVerilog's {}",
                                                  name, given->value));
+                return std::nullopt;
+            case Override::OutOfRange:
+                engine.report(DiagCode::VhdlError, locate(generic),
+                              std::format("the value {} SystemVerilog gives the generic '{}' is "
+                                          "outside the range of its type {}",
+                                          given->value, name,
+                                          lowered(type_pp(tree_type(generic)))));
                 return std::nullopt;
             }
         }
         return bound;
     }
 
-    /// Binds `generic` to the value of `text`, a literal (`eir::UnitRequest`); false when it is not
-    /// a value of the generic's type.
-    static bool bindLiteral(Folder& bound, tree_t generic, std::string_view text) {
-        type_t type = tree_type(generic);
-        if (type_is_integer(type)) {
-            const std::optional<std::int64_t> value = integerLiteral(text);
-            if (value) bound.bind(generic, *value);
-            return value.has_value();
-        }
-        if (type_is_real(type) && !type_is_array(type)) {
-            // Folded as the bits of the double, as the folder holds a real.
-            const std::optional<double> value = realOf(text);
-            if (value) bound.bind(generic, std::bit_cast<std::int64_t>(*value));
-            return value.has_value();
-        }
-        if (type_is_enum(type)) {
-            const std::optional<std::string> bits = bitsLiteral(text);
-            if (!bits || bits->size() != 1) return false;
-            const std::optional<std::uint64_t> position = positionOf(type, bits->front());
-            if (position) bound.bind(generic, static_cast<std::int64_t>(*position));
-            return position.has_value();
-        }
-        if (!type_is_array(type) || dimension_of(type) != 1) return false;
+    /// What became of a value a generic is given from outside VHDL, by SystemVerilog or by the
+    /// command line.
+    enum class Override : std::uint8_t { Bound, NotOfItsType, OutOfRange };
 
-        // An array's elements, left first, as positions of its element type's values: a string's
-        // characters are their codes, as `character`'s positions are.
-        type_t element = type_elem(type);
+    /// The value of a scalar of `type` a literal (`eir::UnitRequest`) is, as the folder holds it: a
+    /// real as the bits of its double, and an enumeration's as its position. Nothing when it is
+    /// not one of the type.
+    static std::optional<std::int64_t> scalarLiteral(type_t type, std::string_view text) {
+        if (type_is_integer(type)) return integerLiteral(text);
+        if (type_is_array(type)) return std::nullopt;
+        if (type_is_real(type)) {
+            const std::optional<double> value = realOf(text);
+            if (!value) return std::nullopt;
+            return std::bit_cast<std::int64_t>(*value);
+        }
+        if (!type_is_enum(type)) return std::nullopt;
+        const std::optional<std::string> bits = bitsLiteral(text);
+        if (!bits || bits->size() != 1) return std::nullopt;
+        const std::optional<std::uint64_t> position = positionOf(type, bits->front());
+        if (!position) return std::nullopt;
+        return static_cast<std::int64_t>(*position);
+    }
+
+    /// Whether `value` is outside the range of `type`, an integer's.
+    static bool outOfRange(type_t type, std::int64_t value) {
+        if (!type_is_integer(type)) return false;
+        const std::optional<Folder::Range> range = Folder().rangeOf(type);
+        return range
+               && (value < std::min(range->left, range->right)
+                   || value > std::max(range->left, range->right));
+    }
+
+    /// Binds `generic` to the value of `text`, a literal (`eir::UnitRequest`).
+    static Override bindLiteral(Folder& bound, tree_t generic, std::string_view text) {
+        type_t type = tree_type(generic);
+        if (!type_is_array(type)) {
+            const std::optional<std::int64_t> value = scalarLiteral(type, text);
+            if (!value) return Override::NotOfItsType;
+            if (outOfRange(type, *value)) return Override::OutOfRange;
+            bound.bind(generic, *value);
+            return Override::Bound;
+        }
+        if (dimension_of(type) != 1) return Override::NotOfItsType;
+        if (text.starts_with("'{")) return bindArray(bound, generic, text);
+        const std::optional<std::vector<std::uint64_t>> positions =
+            positionsOf(type_elem(type), text);
+        return positions && bindPositions(bound, generic, *positions) ? Override::Bound
+                                                                      : Override::NotOfItsType;
+    }
+
+    /// The elements of a string or a vector literal, left first, as positions of the values of
+    /// `element`: a string's characters are their codes, as `character`'s positions are.
+    static std::optional<std::vector<std::uint64_t>> positionsOf(type_t element,
+                                                                 std::string_view text) {
         std::vector<std::uint64_t> positions;
         if (text.starts_with('"')) {
-            if (baseName(element) != "STD.STANDARD.CHARACTER") return false;
+            if (baseName(element) != "STD.STANDARD.CHARACTER") return std::nullopt;
             const std::optional<std::string> characters = stringLiteral(text);
-            if (!characters) return false;
+            if (!characters) return std::nullopt;
             for (const char character : *characters)
                 positions.push_back(static_cast<unsigned char>(character));
-        } else {
-            const std::optional<std::string> bits = bitsLiteral(text);
-            if (!type_is_enum(element) || !bits) return false;
-            for (const char bit : *bits) {
-                const std::optional<std::uint64_t> position = positionOf(element, bit);
-                if (!position) return false;
-                positions.push_back(*position);
-            }
+            return positions;
         }
-        return bindPositions(bound, generic, positions);
+        const std::optional<std::string> bits = bitsLiteral(text);
+        if (!type_is_enum(element) || !bits) return std::nullopt;
+        for (const char bit : *bits) {
+            const std::optional<std::uint64_t> position = positionOf(element, bit);
+            if (!position) return std::nullopt;
+            positions.push_back(*position);
+        }
+        return positions;
+    }
+
+    /// The bounds an array of `type` has when its value, of `count` elements, gives them: from
+    /// the left of its index subtype in the direction it runs, as a string literal's are (IEEE
+    /// 1076 section 9.3.2).
+    static std::optional<Folder::Range> boundsFor(type_t type, std::size_t count) {
+        const std::optional<Folder::Range> index =
+            Folder().rangeOf(type_index(type_base_recur(type), 0));
+        if (!index) return std::nullopt;
+        const auto last = static_cast<std::int64_t>(count) - 1;
+        return Folder::Range{.left = index->left,
+                             .right = index->ascending ? index->left + last : index->left - last,
+                             .ascending = index->ascending};
+    }
+
+    /// Binds `generic`, of a one-dimensional array type, to the value of `text`, an array literal:
+    /// each index its type leaves open, its own and its elements', as long as the literal is there.
+    static Override bindArray(Folder& bound, tree_t generic, std::string_view text) {
+        type_t type = tree_type(generic);
+        std::optional<Layout> layout = layoutOf(type, bound);
+        if (!layout) {
+            Folder::Ranges bounds;
+            std::string_view level = text;
+            for (type_t at = type; type_is_array(at); at = type_elem(at)) {
+                if (dimension_of(at) != 1) return Override::NotOfItsType;
+                std::size_t count = 0;
+                const std::optional<std::vector<std::string_view>> elements = arrayLiteral(level);
+                if (elements) {
+                    count = elements->size();
+                } else if (const auto positions = positionsOf(type_elem(at), level)) {
+                    count = positions->size();
+                } else {
+                    return Override::NotOfItsType;
+                }
+                std::optional<Folder::Range> own = bound.rangeOf(at);
+                if (!own) own = boundsFor(at, count);
+                if (!own) return Override::NotOfItsType;
+                bounds.push_back(*own);
+                if (elements) level = elements->front();
+            }
+            const Folder::Ranges inner(bounds.begin() + 1, bounds.end());
+            layout = arrayLayout(bounds.front(), type_elem(type), bound, {}, inner);
+            if (!layout) return Override::NotOfItsType;
+            bound.bindBounds(generic, bounds.front());
+            if (!inner.empty()) bound.bindElementBounds(generic, inner);
+        }
+        eir::BitVector bits = eir::BitVector::filled(layout->storage.bitWidth(), eir::Logic::Zero);
+        const Override result = placeLiteral(bits, 0, type, *layout, text);
+        if (result == Override::Bound) bound.bindComposite(generic, std::move(bits));
+        return result;
+    }
+
+    /// Writes the value of `text`, of `type` laid out as `layout`, at `offset` of `bits`.
+    static Override placeLiteral(eir::BitVector& bits, std::uint32_t offset, type_t type,
+                                 const Layout& layout, std::string_view text) {
+        if (!layout.isArray()) {
+            const std::optional<std::int64_t> value = scalarLiteral(type, text);
+            if (!value) return Override::NotOfItsType;
+            if (outOfRange(type, *value)) return Override::OutOfRange;
+            eir::bitops::assignPartAt(bits.mutableRef(), encode(*value, layout.storage).ref(),
+                                      offset);
+            return Override::Bound;
+        }
+
+        type_t element = type_elem(type);
+        const auto at = [&](std::size_t index, std::size_t count) {
+            return offset + static_cast<std::uint32_t>(count - 1 - index) * layout.elementBits;
+        };
+        if (const std::optional<std::vector<std::string_view>> elements = arrayLiteral(text)) {
+            const std::size_t count = elements->size();
+            if (!layout.element || std::cmp_not_equal(layout.index.length(), count))
+                return Override::NotOfItsType;
+            for (std::size_t index = 0; index < count; ++index) {
+                const Override result = placeLiteral(bits, at(index, count), element,
+                                                     *layout.element, (*elements)[index]);
+                if (result != Override::Bound) return result;
+            }
+            return Override::Bound;
+        }
+        const std::optional<std::vector<std::uint64_t>> positions = positionsOf(element, text);
+        if (!positions || std::cmp_not_equal(layout.index.length(), positions->size()))
+            return Override::NotOfItsType;
+        for (std::size_t index = 0; index < positions->size(); ++index) {
+            eir::bitops::assignPartAt(
+                bits.mutableRef(),
+                eir::BitVector::fromUInt64((*positions)[index], layout.elementBits).ref(),
+                at(index, positions->size()));
+        }
+        return Override::Bound;
     }
 
     /// Binds `generic`, of a one-dimensional array type, to the elements at `positions` of its
@@ -1574,23 +2192,15 @@ private:
         type_t type = tree_type(generic);
         type_t element = type_elem(type);
 
-        // Its subtype's bounds, or for an unconstrained type the literal's, from the left of its
-        // index subtype in the direction it runs, as a string literal's are (IEEE 1076 section
-        // 9.3.2).
+        // Its subtype's bounds, or for an unconstrained type the literal's.
         std::optional<Layout> layout = layoutOf(type, bound);
         if (!layout) {
-            const std::optional<Folder::Range> index =
-                Folder().rangeOf(type_index(type_base_recur(type), 0));
-            if (!index) return false;
-            const auto last = static_cast<std::int64_t>(positions.size()) - 1;
-            const Folder::Range bounds{.left = index->left,
-                                       .right = index->ascending ? index->left + last
-                                                                 : index->left - last,
-                                       .ascending = index->ascending};
-            bound.bindBounds(generic, bounds);
+            const std::optional<Folder::Range> bounds = boundsFor(type, positions.size());
+            if (!bounds) return false;
+            bound.bindBounds(generic, *bounds);
             // A null one, `""` most often, holds nothing, and its bounds are all it has.
             if (positions.empty()) return true;
-            layout = arrayLayout(bounds, element, bound);
+            layout = arrayLayout(*bounds, element, bound);
         }
         if (!layout || !layout->isArray()
             || layout->index.length() != static_cast<std::int64_t>(positions.size()))
@@ -1605,9 +2215,6 @@ private:
         bound.bindComposite(generic, std::move(bits));
         return true;
     }
-
-    /// What became of a value the command line gives a generic.
-    enum class Override : std::uint8_t { Bound, NotOfItsType, OutOfRange };
 
     /// Binds `generic` to `text`, read as NVC's and GHDL's `-g` read a value of its type: an
     /// integer, a real, a physical value with its unit, an enumeration literal, or the elements of
@@ -1688,32 +2295,37 @@ private:
     }
 
     /// The interface of the entity SystemVerilog names `name`, which it is checked against as a
-    /// module of that name, or nothing when no entity has the name. A generic no SystemVerilog
-    /// parameter can hold is left out, so that one can only take its default.
+    /// module of that name, or nothing when no entity has the name.
     std::optional<eir::UnitInterface> describe(const std::string& name) {
         tree_t entity = entityNamed(name);
         if (entity == nullptr) return std::nullopt;
         eir::UnitInterface unit{.name = name, .parameters = {}, .ports = {}, .widths = {}};
 
         // The defaults, each folded where the generics before it are bound, as an instance setting
-        // none folds them.
+        // none folds them. One that cannot be is no error: every instance may set it.
         Folder defaults;
         bool folding = true;
         for (unsigned index = 0; index < tree_generics(entity); ++index) {
             tree_t generic = tree_generic(entity, index);
             type_t type = tree_type(generic);
-            const std::optional<eir::UnitInterface::Kind> kind = kindOf(type);
-            folding = folding && tree_has_value(generic)
-                      && bindGeneric(defaults, generic, tree_value(generic), defaults);
-            if (!kind) continue;
+            folding = folding && tree_class(generic) == C_CONSTANT && tree_has_value(generic)
+                      && foldGeneric(defaults, generic, tree_value(generic), defaults);
 
-            eir::UnitInterface::Parameter parameter{
-                .name = declaredName(generic), .kind = *kind, .length = 0, .value = std::nullopt};
-            if (type_is_array(type) && *kind != eir::UnitInterface::Kind::String) {
+            eir::UnitInterface::Parameter parameter{.name = declaredName(generic),
+                                                    .kind = eir::UnitInterface::Kind::Integer,
+                                                    .length = 0,
+                                                    .value = std::nullopt};
+            setKind(parameter, type);
+            if (parameter.dimensions == 0
+                && (parameter.kind == eir::UnitInterface::Kind::BitVector
+                    || parameter.kind == eir::UnitInterface::Kind::LogicVector)) {
                 if (const std::optional<Layout> layout = layoutOf(type, Folder()))
                     parameter.length = static_cast<std::uint32_t>(layout->index.length());
             }
-            if (folding) parameter.value = systemVerilogLiteral(defaults, generic);
+            if (folding && parameter.dimensions == 0)
+                parameter.value = systemVerilogLiteral(defaults, generic);
+            if (tree_has_value(generic) && !parameter.value)
+                parameter.value = standInLiteral(parameter);
             unit.parameters.push_back(std::move(parameter));
         }
 
@@ -1779,50 +2391,26 @@ private:
         }
     }
 
-    /// The definition holding the subprograms of the package `unit` declares or defines, named
-    /// as a call names it: `<library>.<package>::`, a package's definition being `<package>::` in
-    /// its library, as a SystemVerilog package's is.
-    static std::string packageName(tree_t unit) {
-        ident_t name = tree_ident(unit);
-        if (tree_kind(unit) == T_PACK_BODY) name = ident_until(name, '-');
-        return std::format("{}.{}::", simpleName(ident_until(name, '.')), simpleName(name));
-    }
-
-    /// The scope of the package `unit` declares or defines, made with its definition the first
-    /// time.
-    PackageScope& packageScope(tree_t unit) {
-        const std::string name = packageName(unit);
-        auto found = packages.find(name);
-        if (found == packages.end()) {
-            found = packages.emplace(name, Package{}).first;
-            eir::ModuleDefinition& module = found->second.module;
-            ident_t identifier = tree_ident(unit);
-            if (tree_kind(unit) == T_PACK_BODY) identifier = ident_until(identifier, '-');
-            module.name = simpleName(identifier) + "::";
-            module.library = simpleName(ident_until(identifier, '.'));
-            module.sourceName = simpleName(identifier);
-            module.isPackage = true;
-            module.language = eir::Language::Vhdl;
-            module.location = locate(unit);
-            found->second.scope = std::make_unique<PackageScope>(*this, module);
-        }
-        return *found->second.scope;
-    }
-
     /// What identifies a subprogram's specialisation: its body, the architecture definition it is
-    /// translated into when it is not a package's, and its shape.
+    /// translated into and the region of it declaring the body when it is not a package's, and its
+    /// shape.
     struct SpecialisationKey {
         tree_t body = nullptr;
         std::string definition;
+
+        /// Where in the architecture the body is declared (`DefinitionScope::regionOf`): each
+        /// iteration of a generate loop declares it again, over its own signals and parameter.
+        std::string region;
         std::vector<std::optional<std::tuple<std::int64_t, std::int64_t, bool>>> bounds;
-        std::vector<std::optional<std::tuple<std::int64_t, std::int64_t, bool>>> elementBounds;
+        std::vector<std::vector<std::tuple<std::int64_t, std::int64_t, bool>>> elementBounds;
         std::vector<std::optional<std::int64_t>> values;
         std::vector<std::optional<bool>> runTimeStrings;
 
         friend auto operator<=>(const SpecialisationKey&, const SpecialisationKey&) = default;
     };
 
-    /// The name of `body` specialised for `key`: its own name and signature, as NVC mangles the
+    /// The name of `body` specialised for `key`: the generate statement or block it is declared in
+    /// as a path names that, `g(0):`, its own name and signature, as NVC mangles the
     /// signature to tell overloads apart, then each parameter's bounds, its elements' after them
     /// where the actual gives those too, or value, `*to*` or `*downto*` for a string of any length,
     /// `_` for one the shape leaves free: `resolved(Y)U$0to1`, `ser(...)$0to2(3downto0)`,
@@ -1830,7 +2418,7 @@ private:
     /// two translations of one name one subprogram, as the second that elaboration asks for
     /// resolution functions does.
     [[nodiscard]] static std::string specialisationName(tree_t body, const SpecialisationKey& key) {
-        std::string name = simpleName(tree_ident(body));
+        std::string name = key.region + simpleName(tree_ident(body));
         const std::string_view mangled = istr(tree_ident2(body));
         if (const std::size_t signature = mangled.find('('); signature != std::string_view::npos)
             name += mangled.substr(signature);
@@ -1840,10 +2428,8 @@ private:
             if (const auto& bounds = key.bounds[index]) {
                 const auto& [left, right, ascending] = *bounds;
                 name += std::format("{}{}{}", left, ascending ? "to" : "downto", right);
-                if (const auto& element = key.elementBounds[index]) {
-                    const auto& [low, high, up] = *element;
+                for (const auto& [low, high, up] : key.elementBounds[index])
                     name += std::format("({}{}{})", low, up ? "to" : "downto", high);
-                }
             } else if (const std::optional<bool>& runTime = key.runTimeStrings[index]) {
                 name += *runTime ? "*to*" : "*downto*";
             } else if (const std::optional<std::int64_t>& value = key.values[index]) {
@@ -1880,6 +2466,8 @@ private:
     std::vector<eir::ModuleDefinition> modules;
     std::vector<eir::UnitRequest> moduleRequests;
     std::vector<std::string> answered;
+    /// The overflowing arithmetic warned of already.
+    std::set<tree_t> overflows;
     std::vector<eir::UnitInterface> described;
     std::map<std::pair<tree_t, std::vector<std::string>>, std::string> names;
     std::map<std::string, tree_t> baseOwners;
@@ -1903,6 +2491,10 @@ void ArchitectureTranslator::uncomputed(tree_t where, std::string_view what,
     design.uncomputed(where, what, trace);
 }
 
+void ArchitectureTranslator::illegal(tree_t where, std::string_view what) {
+    design.diagnostics().report(DiagCode::VhdlError, locate(where), what);
+}
+
 void ArchitectureTranslator::warn(tree_t where, std::string_view what) {
     design.diagnostics().report(DiagCode::VhdlWarning, locate(where), what);
 }
@@ -1916,12 +2508,45 @@ std::optional<Callee> ArchitectureTranslator::callee(tree_t declaration, const S
     return design.callee(declaration, shape, where, this);
 }
 
+std::optional<std::uint32_t> ArchitectureTranslator::packageObject(tree_t declaration) {
+    const std::optional<eir::Object> reference = design.referenceTo(declaration);
+    if (!reference) return std::nullopt;
+    const std::uint32_t index = result.addObject(*reference);
+    objects.emplace(declaration, index);
+    return index;
+}
+
+std::optional<std::uint32_t> PackageScope::objectFor(tree_t declaration) {
+    if (const auto found = objects.find(declaration); found != objects.end()) return found->second;
+    if (!isPackageObject(declaration)) return std::nullopt;
+    std::optional<eir::Object> object;
+    if (&design.packageScope(tree_container(declaration)) != this) {
+        object = design.referenceTo(declaration);
+    } else {
+        const auto made = tree_kind(declaration) == T_SIGNAL_DECL ? signalObject : sharedVariable;
+        std::optional<std::string> name = nameWithin(tree_container(declaration), declaration);
+        if (name) {
+            object = made(declaration, std::move(*name), types, folding, *this);
+        } else {
+            unsupported(declaration, "an object declared here in a package");
+        }
+    }
+    std::optional<std::uint32_t> index;
+    if (object) index = module.addObject(std::move(*object));
+    objects.emplace(declaration, index);
+    return index;
+}
+
 SourceLocation PackageScope::locate(tree_t where) const {
     return design.locate(where);
 }
 
 void PackageScope::unsupported(tree_t where, std::string_view what) {
     design.unsupported(where, what);
+}
+
+void PackageScope::illegal(tree_t where, std::string_view what) {
+    design.diagnostics().report(DiagCode::VhdlError, locate(where), what);
 }
 
 void PackageScope::warn(tree_t where, std::string_view what) {
@@ -1944,162 +2569,18 @@ std::int8_t ArchitectureTranslator::timeUnitExponent() const {
     return design.timeUnitExponent();
 }
 
-std::uint32_t ArchitectureTranslator::enumFor(type_t type) {
-    type_t base = type_base_recur(type);
-    if (const auto known = enums.find(base); known != enums.end()) return known->second;
-    std::optional<eir::EnumDefinition> enumeration = enumerationOf(base);
-    if (!enumeration) return eir::Object::NoEnum;
-    const auto index = static_cast<std::uint32_t>(result.enums.size());
-    result.enums.push_back(std::move(*enumeration));
-    enums.emplace(base, index);
-    return index;
-}
-
-std::uint32_t ArchitectureTranslator::vhdlTypeFor(type_t type, const Layout& layout) {
-    if (type == nullptr) return eir::VhdlType::None;
-    type_t base = type_base_recur(type);
-    // Names as VHPI gives a basic identifier's, in upper case.
-    const auto upperName = [](ident_t identifier) {
-        std::string name = simpleName(identifier);
-        std::ranges::transform(name, name.begin(), [](unsigned char letter) {
-            return static_cast<char>(std::toupper(letter));
-        });
-        return name;
-    };
-    eir::VhdlType described;
-    // A named subtype is known by its own name, `NATURAL`; an anonymous one by its base type's.
-    described.name = upperName(type_has_ident(type) ? type_ident(type) : type_ident(base));
-    // The placeholder bits of an array with no elements, or of elements that have none, are no
-    // part of it.
-    described.width = holdsNothing(layout) && !layout.isRecord() ? 0 : layout.storage.bitWidth();
-    const auto rangeOf = [](const Folder::Range& range) {
-        return eir::VhdlType::Range{
-            .left = range.left, .right = range.right, .ascending = range.ascending};
-    };
-
-    if (layout.isRecord()) {
-        described.kind = eir::VhdlType::Kind::Record;
-        for (std::size_t index = 0; index < layout.fields.size(); ++index) {
-            tree_t field = type_field(layout.recordType, static_cast<unsigned>(index));
-            const std::uint32_t fieldType = vhdlTypeFor(tree_type(field), layout.fields[index]);
-            if (fieldType == eir::VhdlType::None) return eir::VhdlType::None;
-            described.fields.push_back(eir::VhdlType::Field{.name = upperName(tree_ident(field)),
-                                                            .type = fieldType,
-                                                            .offset = layout.fieldOffsets[index]});
-        }
-    } else if (layout.isArray()) {
-        described.kind = eir::VhdlType::Kind::Array;
-        described.ranges.push_back(rangeOf(layout.index));
-        for (const Folder::Range& inner : layout.inner) described.ranges.push_back(rangeOf(inner));
-        // The element is the scalar or the record or vector it is, whatever the dimensions.
-        std::optional<Layout> element;
-        if (layout.inner.empty() && layout.element)
-            element = *layout.element;
-        else
-            element = componentLayout(layout.elementType, folding);
-        if (!element) return eir::VhdlType::None;
-        described.element = vhdlTypeFor(layout.elementType, *element);
-        if (described.element == eir::VhdlType::None) return eir::VhdlType::None;
-    } else {
-        switch (type_kind(base)) {
-        case T_ENUM:
-            described.kind = eir::VhdlType::Kind::Enumeration;
-            described.enumIndex = enumFor(type);
-            if (described.enumIndex == eir::Object::NoEnum) return eir::VhdlType::None;
-            break;
-        case T_INTEGER: described.kind = eir::VhdlType::Kind::Integer; break;
-        case T_PHYSICAL: described.kind = eir::VhdlType::Kind::Physical; break;
-        case T_REAL: described.kind = eir::VhdlType::Kind::Floating; break;
-        default: return eir::VhdlType::None;
-        }
-        described.encoding = encodingOf(type);
-        if (const std::optional<Folder::Range> range = folding.rangeOf(type)) {
-            if (described.kind == eir::VhdlType::Kind::Floating)
-                described.realRange = rangeOf(*range);
-            else
-                described.ranges.push_back(rangeOf(*range));
-        }
-    }
-
-    // One entry for each type there is, however many objects are of it.
-    const auto found = std::ranges::find(result.vhdlTypes, described);
-    if (found != result.vhdlTypes.end())
-        return static_cast<std::uint32_t>(found - result.vhdlTypes.begin());
-    result.vhdlTypes.push_back(std::move(described));
-    return static_cast<std::uint32_t>(result.vhdlTypes.size() - 1);
-}
-
 bool ArchitectureTranslator::addObject(tree_t declaration) {
-    type_t type = tree_type(declaration);
-    std::optional<Layout> layout = declaredLayout(declaration, folding);
-
-    // A signal of a null range holds nothing, and is declared all the same, with a placeholder
-    // bit, since a bit vector has at least one: what names its bounds reads them from its type, or
-    // from its actual for a port of an unconstrained type, and VHPI shows it as the empty array it
-    // is. Nothing else of it is translated.
-    bool null = false;
-    if (!layout) {
-        layout = declaredNullLayout(declaration, folding);
-        null = layout.has_value();
-    }
-    if (!layout) {
-        unsupported(declaration, std::format("a signal of type {}", type_pp(type)));
-        return false;
-    }
-    // An array of vectors of no elements holds nothing either, and so does a record of such.
-    null = null || holdsNothing(*layout);
-    // Left unresolved, its lone driver's value would be its value, which the function need not
-    // return.
-    if (resolutionNotHeld(type, folding)) {
-        unsupported(declaration,
-                    std::format("the resolution of a signal of type {}", type_pp(type)));
-        return false;
-    }
-
-    // Every VHDL object has a value from the start: its own initial value, or its type's left
-    // bound (IEEE 1076 section 14.4.2.5). A port's is the default it declares, which is what an
-    // unconnected port reads; a connected one is the signal it connects.
-    std::optional<eir::BitVector> initial;
-    if (null) {
-        initial = eir::BitVector::filled(layout->storage.bitWidth(), eir::Logic::Zero);
-    } else if (tree_has_value(declaration)) {
-        initial = constantBits(tree_value(declaration), *layout, folding.elaborating());
-        if (!initial) {
-            unsupported(tree_value(declaration), "an initial value that is not static");
-            return false;
-        }
-    } else {
-        initial = defaultBits(type, *layout, folding);
-        if (!initial) {
-            unsupported(declaration, std::format("the initial value of a {}", type_pp(type)));
-            return false;
-        }
-    }
-
-    eir::Object object;
-    object.name = prefix + simpleName(tree_ident(declaration));
-    object.type = layout->storage;
-    object.kind = eir::ObjectKind::Variable;
-    object.location = locate(declaration);
-    object.initialValue = std::move(initial);
-    object.enumIndex = layout->isArray() ? eir::Object::NoEnum : enumFor(type);
-    object.vhdlType = vhdlTypeFor(type, *layout);
-    object.holdsNothing = null;
-    object.encoding = encodingOf(type);
-    object.resolution =
-        null ? eir::Resolution{} : resolutionOf(type, folding).value_or(eir::Resolution{});
-    if (!null && !object.resolution.resolved()) {
-        std::optional<std::vector<eir::ResolutionRange>> ranges =
-            resolutionRangesOf(type, *layout, folding);
-        if (!ranges) {
-            unsupported(declaration,
-                        std::format("the resolution of a signal of type {}", type_pp(type)));
-            return false;
-        }
-        object.resolutionRanges = std::move(*ranges);
-    }
-    objects.emplace(declaration, result.addObject(std::move(object)));
+    std::optional<eir::Object> object = signalObject(
+        declaration, prefix + simpleName(tree_ident(declaration)), types, folding, *this);
+    if (!object) return false;
+    objects.emplace(declaration, result.addObject(std::move(*object)));
     return true;
+}
+
+void ArchitectureTranslator::addSharedVariable(tree_t declaration) {
+    if (std::optional<eir::Object> object = sharedVariable(
+            declaration, prefix + simpleName(tree_ident(declaration)), types, folding, *this))
+        objects.emplace(declaration, result.addObject(std::move(*object)));
 }
 
 void ArchitectureTranslator::addConstant(tree_t declaration) {
@@ -2110,7 +2591,8 @@ void ArchitectureTranslator::addConstant(tree_t declaration) {
     if (!layout && type_is_array(type) && dimension_of(type) == 1) {
         if (const std::optional<Folder::Range> bounds = constantBounds(value, type, folding);
             bounds && bounds->length() > 0)
-            layout = arrayLayout(*bounds, type_elem(type), folding);
+            layout =
+                arrayLayout(*bounds, type_elem(type), folding, {}, folding.elementBoundsOf(value));
     }
     if (!layout) return;
     std::optional<eir::BitVector> bits = constantBits(value, *layout, folding);
@@ -2153,11 +2635,7 @@ eir::ModuleDefinition ArchitectureTranslator::translate() {
         }
         if (!value) continue;
         // A generic of an unconstrained array type, `string`, has its value's bounds.
-        std::optional<Layout> layout = layoutOf(tree_type(generic), folding);
-        if (!layout && type_is_array(tree_type(generic))) {
-            if (const std::optional<Folder::Range> bounds = folding.boundOf(generic))
-                layout = arrayLayout(*bounds, type_elem(tree_type(generic)), folding);
-        }
+        const std::optional<Layout> layout = declaredLayout(generic, folding);
         result.parameters.push_back(eir::Parameter{
             .name = simpleName(tree_ident(generic)),
             .value = std::move(*value),
@@ -2256,6 +2734,7 @@ void ArchitectureTranslator::declarations(tree_t container) {
         switch (tree_kind(declaration)) {
         case T_SIGNAL_DECL: static_cast<void>(addObject(declaration)); break;
         case T_CONST_DECL: addConstant(declaration); break;
+        case T_VAR_DECL: addSharedVariable(declaration); break;
 
         // Folded where they are used, so they need nothing of their own; a generate loop's
         // parameter among them, bound to each iteration's value. A configuration specification
@@ -2638,6 +3117,21 @@ void ArchitectureTranslator::instance(tree_t statement) {
             associations.size() == 1
             && (tree_subkind(first) == P_POS || tree_kind(tree_name(first)) == T_REF);
 
+        // A port of a null range has nothing for its actual to be, only a length to agree with.
+        if (declaredNullLayout(port, childGenerics)) {
+            tree_t actual = tree_value(first);
+            const bool isObject =
+                tree_kind(actual) == T_REF && tree_has_ref(actual) && objectFor(tree_ref(actual));
+            if (whole && !isObject && tree_kind(actual) != T_OPEN) {
+                const std::optional<Folder::Range> bounds = folding.boundsOf(actual);
+                if (bounds && bounds->length() != 0)
+                    illegal(first, std::format("an actual of length {} for the port '{}' of a "
+                                               "null range",
+                                               bounds->length(), simpleName(tree_ident(port))));
+                continue;
+            }
+        }
+
         // An open port keeps its own storage and its default, so it needs no connection at all;
         // a whole signal is the port's storage itself.
         if (whole) {
@@ -2722,7 +3216,6 @@ void ArchitectureTranslator::moduleInstance(tree_t statement, tree_t component,
 
     for (unsigned portNumber = 0; portNumber < tree_ports(component); ++portNumber) {
         const std::vector<tree_t>& associations = byPort[portNumber];
-        if (associations.empty()) continue;
         tree_t port = tree_port(component, portNumber);
         eir::PortDirection direction = eir::PortDirection::Input;
         switch (static_cast<port_mode_t>(tree_subkind(port))) {
@@ -2731,19 +3224,25 @@ void ArchitectureTranslator::moduleInstance(tree_t statement, tree_t component,
         case PORT_BUFFER: direction = eir::PortDirection::Output; break;
         case PORT_INOUT: direction = eir::PortDirection::InOut; break;
         default:
+            if (associations.empty()) continue;
             unsupported(port, "a port of this mode bound to a SystemVerilog module's");
             continue;
         }
-        // An open port is not connected, and a whole signal is connected as itself; anything else
-        // is connected through an object of the component port's type standing for it, as an
-        // entity's port is.
-        tree_t first = associations.front();
+        // An open port is not connected, but for an input whose component gives it a default, which
+        // is its value then (IEEE 1076 section 6.5.6.3). A whole signal is connected as itself;
+        // anything else is connected through an object of the component port's type standing for
+        // it, as an entity's port is.
+        tree_t first = associations.empty() ? nullptr : associations.front();
         const bool whole =
             associations.size() == 1
             && (tree_subkind(first) == P_POS || tree_kind(tree_name(first)) == T_REF);
-        if (whole && tree_kind(tree_value(first)) == T_OPEN) continue;
+        const bool open = first == nullptr || (whole && tree_kind(tree_value(first)) == T_OPEN);
+        if (open
+            && (direction != eir::PortDirection::Input || !tree_has_value(port)
+                || !declaredLayout(port, formals)))
+            continue;
         const std::string portName = systemVerilogName(simpleName(tree_ident(port)));
-        const std::uint32_t portIndex = design.requestPort(request, portName, direction);
+        const std::uint32_t portIndex = design.requestPort(request, portName, direction, open);
         if (whole) {
             tree_t actual = tree_value(first);
             if (tree_kind(actual) == T_REF && tree_has_ref(actual)) {
@@ -2866,9 +3365,11 @@ std::optional<ArchitectureTranslator::Through>
 ArchitectureTranslator::connectThrough(std::string objectName, tree_t port, tree_t formalPort,
                                        const std::vector<tree_t>& associations,
                                        const Folder& childGenerics) {
+    // A port left open without an association of its own is at its declaration.
+    tree_t where = associations.empty() ? port : associations.front();
     const std::optional<Layout> layout = declaredLayout(port, childGenerics);
     if (!layout) {
-        unsupported(associations.front(), "associating a port of this type with this");
+        unsupported(where, "associating a port of this type with this");
         return std::nullopt;
     }
     if (resolutionNotHeld(tree_type(port), childGenerics)) {
@@ -2880,7 +3381,7 @@ ArchitectureTranslator::connectThrough(std::string objectName, tree_t port, tree
     const bool input = mode == PORT_IN;
     const bool inout = mode == PORT_INOUT;
     if (!input && !inout && mode != PORT_OUT && mode != PORT_BUFFER) {
-        unsupported(associations.front(), "associating a port of this mode with this");
+        unsupported(where, "associating a port of this mode with this");
         return std::nullopt;
     }
 
@@ -2889,11 +3390,12 @@ ArchitectureTranslator::connectThrough(std::string objectName, tree_t port, tree
     eir::Object through;
     through.name = std::move(objectName);
     through.type = layout->storage;
-    through.location = locate(associations.front());
+    through.location = locate(where);
     through.initialValue = tree_has_value(port)
                                ? constantBits(tree_value(port), *layout, childGenerics)
                                : defaultBits(tree_type(port), *layout, childGenerics);
-    through.enumIndex = layout->isComposite() ? eir::Object::NoEnum : enumFor(tree_type(port));
+    through.enumIndex =
+        layout->isComposite() ? eir::Object::NoEnum : types.enumFor(tree_type(port));
     through.vhdlType = vhdlTypeFor(tree_type(port), *layout);
     through.encoding = encodingOf(tree_type(port));
     if (!input && !inout) {

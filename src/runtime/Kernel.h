@@ -711,6 +711,7 @@ private:
     std::vector<OpenFile> openFiles;
     std::uint32_t nextFileNumber = 3;
     std::uint32_t nextChannel = 1;
+    static constexpr std::uint32_t LastChannel = 30;
 
     /// The heap of access values: what VHDL allocates, std.textio's lines so far, by handle. Handle
     /// `n` is entry `n - 1`, and 0 is `null`; a freed entry is empty until an allocation reuses it,
@@ -777,8 +778,17 @@ private:
 
     /// Opens `name` for `$fopen`, or for VHDL's `file_open` with `r` to read it, and returns its
     /// descriptor or 0.
-    std::uint32_t openFile(const std::string& name, const std::string& mode,
-                           SourceLocation location);
+    std::uint32_t openFile(const std::string& name, const std::string& mode);
+
+    /// Warns that `openFile` returned 0 for `name`, and says why.
+    void reportNotOpened(const std::string& name, const std::string& mode,
+                         const SourceLocation& location);
+
+    /// `file_open` with a status: opens `name` unless the file is open already, as the descriptor
+    /// `held`, and returns the descriptor the file holds then with the status above it
+    /// (eir::SysTaskKind::FileOpen).
+    std::uint64_t openFileWithStatus(const std::string& name, const std::string& mode,
+                                     std::uint32_t held);
 
     /// Writes `text` to every file and standard stream `descriptor` names. `task` and
     /// `location` are for the warning a descriptor that is not open gets.
@@ -847,6 +857,16 @@ private:
     /// process plus its write position. Flat, so that finding one costs an addition.
     std::vector<std::vector<Transaction>> projectedWaveforms;
     std::vector<std::uint32_t> driverBase;
+
+    /// Announces the changes `initialEvents` holds, to what waits for them, and empties it.
+    void announceInitialEvents();
+
+    /// The signals whose first value is an event of time zero yet to happen (Image::initialEvents).
+    ///
+    /// SystemVerilog has no initial value for a net: it takes one when its drivers first do, and
+    /// models rely on the event, as `always @(port) port_dly <= port;` does. It happens once every
+    /// process has started and so is waiting, with the slot's first updates.
+    std::vector<std::uint32_t> initialEvents;
 
     /// The transactions due in the next delta cycle, in the order they were made.
     struct DeltaTransaction {

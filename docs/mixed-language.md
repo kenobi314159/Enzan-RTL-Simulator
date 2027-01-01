@@ -34,10 +34,17 @@ depends on generics takes the width a translation for the instance's values give
 the analysis a second round; a hierarchy that keeps asking for new specialisations through both
 languages is stopped after eight rounds (ENZ6030).
 
-A parameter or a generic crosses when it is an integer, a `bit`, `boolean` or `std_ulogic`, a
-vector of these, a string, or a real; a `boolean` meeting a parameter that takes a string crosses
-as `"TRUE"` or `"FALSE"`, which is how vendors' models write one. Any other kind of generic set
-from SystemVerilog is refused (ENZ2005).
+A parameter or a generic crosses when it is an integer, a `bit`, `boolean` or `std_ulogic`, a vector
+of these, a string, or a real, and from SystemVerilog an unpacked array of any of these, whose left
+element is the VHDL array's left one; a `boolean` meeting a parameter that takes a string crosses as
+`"TRUE"` or `"FALSE"`, which is how vendors' models write one. A VHDL array of `boolean`, `bit` or
+`std_ulogic` takes a vector or an unpacked array of bits. The array has a type of its own in
+SystemVerilog, a parameter's or a cast's: a bare `'{1, 2}` in the instance has none. Any other kind
+of generic set from SystemVerilog, a record or a multidimensional array say, is refused by name
+(ENZ1004), and so is a value outside the range of the generic's type (ENZ2001).
+
+A generic SystemVerilog leaves alone has the default VHDL computes for the instance, from the values
+of the generics before it.
 
 ## Ports across the boundary
 
@@ -64,6 +71,11 @@ has just taken, a cycle early. It is the hazard of a VHDL clock passed through a
 assignment. Clock every register from the same side of the boundary, or give a clock that has to
 come back a delay.
 
+**The first value is an event in SystemVerilog.** What a VHDL signal, literal or default gives a
+SystemVerilog input from the start reaches it at time zero as a change from `x`, so an
+`always @(port)` runs for it, and one waiting for the edge does too: a VHDL clock that starts at
+`'1'` is a `posedge` there. An `initial` block already reads the value.
+
 **Values** convert as follows:
 
 | VHDL | SystemVerilog |
@@ -88,6 +100,14 @@ An `inout` port converts both ways. The inner side's own drivers, resolved, are 
 outer signal, which resolves them with its other drivers by its own language's rule; the outer
 signal's value is what the inner side reads. A port released to `'Z'` on one side therefore lets
 the other side's drivers through.
+
+A VHDL port takes an array or a structure of another shape than its own when it holds as many bits,
+`logic x [17:0]` for a `std_logic_vector(17 downto 0)`, bit by bit with the left element first. The
+standard does not allow it and other simulators do, so it comes with a warning (ENZ1015).
+
+A SystemVerilog input that a VHDL instance leaves open takes the default its component declares,
+and is not connected when the component declares none. A default for a port the module lacks is
+left out, as one of its generics is.
 
 A VHDL port that a SystemVerilog instance leaves unconnected keeps its default value, as a VHDL
 port left `open` does, and Enzan warns that it does (ENZ3019).
@@ -131,7 +151,9 @@ language's library with `--vpi` or `--vhpi` and names the other in `GPI_EXTRA`.
 
 | Code | Meaning |
 |---|---|
+| ENZ1004 | a parameter is set to what the VHDL generic of its name cannot take |
 | ENZ1011 | a module has no parameter for a generic the VHDL instance maps |
+| ENZ1015 | a VHDL port is connected to an array of as many bits in another shape |
 | ENZ2005 | a generic set from SystemVerilog, or a port of an unconstrained type, that is not supported yet |
 | ENZ3016 | a port of a type that cannot cross between the languages yet |
 | ENZ3017 | a module has no port of the name the instance of the other language connects |

@@ -2,6 +2,7 @@
 
 #include "frontend/vhdl/BodyTranslator.h"
 
+#include "common/VhdlImage.h"
 #include "eir/BitOps.h"
 
 #include "frontend/vhdl/Types.h"
@@ -11,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <format>
+#include <limits>
 #include <map>
 #include <optional>
 #include <ranges>
@@ -57,11 +59,20 @@ eir::ParameterMode modeOf(tree_t parameter) {
 struct ShapeSearch {
     tree_t body = nullptr;
     std::vector<bool> found;
+
+    /// The constants met, whose values are searched as what names them is.
+    std::set<tree_t> constants;
 };
 
 void noteParameter(tree_t reference, void* context) {
     auto& search = *static_cast<ShapeSearch*>(context);
-    if (!tree_has_ref(reference) || tree_kind(tree_ref(reference)) != T_PARAM_DECL) return;
+    if (!tree_has_ref(reference)) return;
+    // A bound that names a constant of the subprogram's is as static as the constant's value.
+    tree_t declaration = tree_ref(reference);
+    if (tree_kind(declaration) == T_CONST_DECL && tree_has_value(declaration)
+        && search.constants.insert(declaration).second)
+        tree_visit_only(tree_value(declaration), noteParameter, context, T_REF);
+    if (tree_kind(declaration) != T_PARAM_DECL) return;
     // An array parameter is named in a bound only through an attribute of its bounds, which the
     // shape holds anyway.
     if (type_is_array(tree_type(tree_ref(reference)))) return;
@@ -136,8 +147,21 @@ void noteCall(tree_t call, void* context) {
     }
 }
 
-void noteAssignment(tree_t assignment, void* context) {
-    static_cast<std::vector<tree_t>*>(context)->push_back(assignment);
+/// Notes what the conditions of `statement`, an `if`, name.
+void noteCondition(tree_t statement, void* context) {
+    for (unsigned index = 0; index < tree_conds(statement); ++index) {
+        tree_t branch = tree_cond(statement, index);
+        if (tree_has_value(branch)) tree_visit_only(tree_value(branch), noteWanted, context, T_REF);
+    }
+}
+
+/// Whether every value of `type` has the same bounds, a scalar's having none.
+bool isStaticallyBounded(type_t type) {
+    return !type_is_array(type) || !type_is_unconstrained(type);
+}
+
+void noteStatement(tree_t statement, void* context) {
+    static_cast<std::vector<tree_t>*>(context)->push_back(statement);
 }
 
 /// Whether a variable of `type` is one whose value translation follows: an integer, an
@@ -197,8 +221,10 @@ const ShapeParameters& shapeParameters(tree_t body, ShapeCache& cache) {
     for (unsigned index = 0; index < tree_decls(body); ++index) {
         tree_t declaration = tree_decl(body, index);
         switch (tree_kind(declaration)) {
+        // An array constant may take its bounds from its value. A scalar one that no bound names
+        // may be computed as the subprogram runs, as `constant n : integer := count mod 8`.
         case T_CONST_DECL:
-            if (tree_has_value(declaration))
+            if (tree_has_value(declaration) && !type_is_scalar(tree_type(declaration)))
                 tree_visit_only(tree_value(declaration), noteParameter, &search, T_REF);
             searchType(tree_type(declaration), search);
             break;
@@ -223,11 +249,23 @@ const ShapeParameters& shapeParameters(tree_t body, ShapeCache& cache) {
     tree_visit_only(body, noteCall, &wanted, T_FCALL);
     tree_visit_only(body, noteCall, &wanted, T_PCALL);
 
+    // A scalar constant's value folds where its parameters' do, and a slice it bounds with it.
+    for (unsigned index = 0; index < tree_decls(body); ++index) {
+        tree_t declaration = tree_decl(body, index);
+        if (tree_kind(declaration) == T_CONST_DECL && tree_has_value(declaration)
+            && type_is_scalar(tree_type(declaration)))
+            tree_visit_only(tree_value(declaration), noteWanted, &wanted, T_REF);
+    }
+
+    // Which `return` a function of an unconstrained type reaches gives its result's length,
+    // `if choose then return a; else return b; end if;`.
+    if (tree_kind(body) == T_FUNC_BODY && !isStaticallyBounded(type_result(tree_type(body))))
+        tree_visit_only(body, noteCondition, &wanted, T_IF);
+
     // A variable an actual names is as static as what it is given, at its declaration and at
     // each assignment to it.
     std::vector<tree_t> assignments;
-    if (!wanted.variables.empty())
-        tree_visit_only(body, noteAssignment, &assignments, T_VAR_ASSIGN);
+    if (!wanted.variables.empty()) tree_visit_only(body, noteStatement, &assignments, T_VAR_ASSIGN);
     for (std::size_t next = 0; next < wanted.variables.size(); ++next) {
         tree_t variable = wanted.variables[next];
         if (tree_has_value(variable))
@@ -394,16 +432,17 @@ std::optional<BodyTranslator::Place> BodyTranslator::drivenPrefix(tree_t name) c
             const std::optional<Layout> element = elementLayout(array, folder());
             if (!index.has_value() || !element.has_value()) return outer;
             const std::int64_t position = index.value();
-            if (position < array.index.low() || position > array.index.high()) return outer;
+            // An assignment outside the array cannot succeed, so it drives nothing.
+            if (position < array.index.low() || position > array.index.high()) return std::nullopt;
             part.layout = element.value();
             part.staticOffset = outer->staticOffset + array.bitOffset(position);
             return part;
         }
         const std::optional<Folder::Range> bounds = folder().range(tree_range(name, 0));
         if (bounds && bounds->length() == 0) return std::nullopt;
-        if (!bounds || bounds->low() < array.index.low() || bounds->high() > array.index.high()
-            || bounds->ascending != array.index.ascending)
-            return outer;
+        if (!bounds || bounds->ascending != array.index.ascending) return outer;
+        if (bounds->low() < array.index.low() || bounds->high() > array.index.high())
+            return std::nullopt;
         const std::optional<Layout> slice = arrayLayout(*bounds, array.elementType, folder());
         if (!slice) return outer;
         part.layout = *slice;
@@ -426,6 +465,16 @@ std::optional<BodyTranslator::Place> BodyTranslator::drivenPrefix(tree_t name) c
 
     default: return std::nullopt;
     }
+}
+
+bool BodyTranslator::designatesNothing(tree_t name) const {
+    if (tree_kind(name) == T_REF || drivenPrefix(name)) return false;
+    tree_t root = name;
+    while (tree_kind(root) == T_ARRAY_REF || tree_kind(root) == T_ARRAY_SLICE
+           || tree_kind(root) == T_RECORD_REF)
+        root = tree_value(root);
+    return tree_kind(root) == T_REF && tree_has_ref(root)
+           && tree_kind(tree_ref(root)) == T_SIGNAL_DECL && objectOf(tree_ref(root)).has_value();
 }
 
 void BodyTranslator::noteWrite(const Place& place) {
@@ -455,14 +504,23 @@ BodyTranslator::Value BodyTranslator::constantArray(const eir::BitVector& bits,
     return value;
 }
 
-std::optional<Folder::Range> BodyTranslator::elementBoundsOf(type_t formalType,
-                                                             const Layout& actual) const {
+BodyTranslator::Value BodyTranslator::zeros(const Layout& layout, type_t vhdlType) {
+    return constantArray(
+        eir::BitVector::filled(layout.isNull() ? 1 : layout.storage.bitWidth(), eir::Logic::Zero),
+        layout, vhdlType);
+}
+
+Folder::Ranges BodyTranslator::elementBoundsOf(type_t formalType, const Layout& actual) const {
     type_t element = type_elem(formalType);
-    if (!type_is_array(element) || layoutFor(element) || !actual.isArray() || !actual.inner.empty())
-        return std::nullopt;
-    const std::optional<Layout> each = elementLayout(actual, folder());
-    if (!each || !each->isArray()) return std::nullopt;
-    return each->index;
+    if (!type_is_array(element) || layoutFor(element)) return {};
+    Folder::Ranges bounds;
+    std::optional<Layout> each = actual;
+    while (each->isArray() && each->inner.empty()) {
+        each = elementLayout(*each, folder());
+        if (!each || !each->isArray()) break;
+        bounds.push_back(each->index);
+    }
+    return bounds;
 }
 
 std::optional<Layout> BodyTranslator::layoutFor(type_t type) const {
@@ -635,7 +693,29 @@ BodyTranslator::translateAssociation(tree_t target, tree_t value, std::uint32_t 
     return std::move(process);
 }
 
-std::optional<BodyTranslator::Translated> BodyTranslator::translateSubprogram() {
+std::optional<Layout> BodyTranslator::returnedLayout() const {
+    // A return of another subprogram the body declares would be met too.
+    if (declaresSubprograms(source)) return std::nullopt;
+    std::vector<tree_t> returns;
+    tree_visit_only(source, noteStatement, &returns, T_RETURN);
+    std::optional<Layout> layout;
+    for (tree_t statement : returns) {
+        tree_t value = tree_has_value(statement) ? tree_value(statement) : nullptr;
+        if (value == nullptr || tree_kind(value) != T_REF || !tree_has_ref(value))
+            return std::nullopt;
+        const auto local = locals.find(tree_ref(value));
+        if (local == locals.end() || !local->second.layout.isArray()
+            || local->second.layout.isNull())
+            return std::nullopt;
+        if (layout && layout->storage.bitWidth() != local->second.layout.storage.bitWidth())
+            return std::nullopt;
+        if (!layout) layout = local->second.layout;
+    }
+    return layout;
+}
+
+std::optional<BodyTranslator::Translated>
+BodyTranslator::translateSubprogram(const std::function<void(const Layout& result)>& known) {
     const std::uint32_t entry = newBlock("entry");
     selectBlock(entry);
     statementLocation = owner.locate(source);
@@ -657,17 +737,21 @@ std::optional<BodyTranslator::Translated> BodyTranslator::translateSubprogram() 
 
     // A function whose result type has bounds of its own has its result register from the start;
     // one whose has not takes its first `return`'s.
-    if (tree_kind(source) == T_FUNC_BODY) {
-        if (const std::optional<Layout> declared = layoutFor(type_result(tree_type(source)))) {
-            resultLayout = declared;
-            subprogram.resultRegister = newRegister(declared->storage);
-            subprogram.resultType = declared->storage;
-        }
-    }
+    const auto resultIs = [&](const std::optional<Layout>& layout) {
+        if (!layout) return;
+        resultLayout = layout;
+        subprogram.resultRegister = newRegister(layout->storage);
+        subprogram.resultType = layout->storage;
+        known(*layout);
+    };
+    if (tree_kind(source) == T_FUNC_BODY) resultIs(layoutFor(type_result(tree_type(source))));
 
     for (unsigned index = 0; index < tree_decls(source); ++index) {
         if (!declare(tree_decl(source, index))) return std::nullopt;
     }
+    // Where every `return` names a variable, its bounds are known before any is reached, and a
+    // call of the function in its own body has them.
+    if (tree_kind(source) == T_FUNC_BODY && !resultLayout) resultIs(returnedLayout());
     if (!statements(source)) return std::nullopt;
 
     // Running off the end of a function is an error (IEEE 1076 section 4.2.1); off a procedure's,
@@ -885,6 +969,8 @@ bool BodyTranslator::signalAssignment(tree_t statement) {
     if (!isProcess) return fail(statement, "a signal assignment in a function");
     tree_t name = tree_target(statement);
 
+    if (isMovingSlice(name)) return movingSignalAssignment(statement);
+
     // What is assigned: the one name, or each name of an aggregate with where its value lies in
     // what the aggregate is assigned.
     const bool aggregate = tree_kind(name) == T_AGGREGATE;
@@ -912,25 +998,9 @@ bool BodyTranslator::signalAssignment(tree_t statement) {
     const unsigned count = tree_waveforms(statement);
     if (count == 0) return fail(statement, "an assignment with no waveform");
 
-    // NVC records the delay mechanism as the rejection limit: none, or the first element's own
-    // delay, for the default inertial delay; zero for `transport`; anything else for an explicit
-    // `reject ... inertial`, which needs a limit other than the delay and is not handled yet.
-    bool inertial = true;
-    if (tree_has_reject(statement)) {
-        tree_t reject = tree_reject(statement);
-        tree_t first = tree_waveform(statement, 0);
-        if (!tree_has_delay(first) || reject != tree_delay(first)) {
-            const std::optional<std::int64_t> limit = folder().integer(reject);
-            const std::optional<std::int64_t> firstDelay = tree_has_delay(first)
-                                                               ? folder().integer(tree_delay(first))
-                                                               : std::optional<std::int64_t>(0);
-            if (limit == 0) {
-                inertial = false;
-            } else if (!limit || limit != firstDelay) {
-                return fail(reject, "a rejection limit other than the delay");
-            }
-        }
-    }
+    const std::optional<bool> mechanism = isInertial(statement);
+    if (!mechanism) return false;
+    const bool inertial = *mechanism;
 
     // Each element of the waveform is a transaction of this process's driver of the signal. The
     // first replaces what the driver had pending from its time on; the rest are appended after
@@ -975,6 +1045,24 @@ bool BodyTranslator::signalAssignment(tree_t statement) {
         if (!part.place.empty) noteWrite(part.place);
     }
     return true;
+}
+
+std::optional<bool> BodyTranslator::isInertial(tree_t statement) {
+    // NVC records the delay mechanism as the rejection limit: none, or the first element's own
+    // delay, for the default inertial delay; zero for `transport`; anything else for an explicit
+    // `reject ... inertial`, which needs a limit other than the delay and is not handled yet.
+    if (!tree_has_reject(statement)) return true;
+    tree_t reject = tree_reject(statement);
+    tree_t first = tree_waveform(statement, 0);
+    if (tree_has_delay(first) && reject == tree_delay(first)) return true;
+    const std::optional<std::int64_t> limit = folder().integer(reject);
+    const std::optional<std::int64_t> firstDelay = tree_has_delay(first)
+                                                       ? folder().integer(tree_delay(first))
+                                                       : std::optional<std::int64_t>(0);
+    if (limit == 0) return false;
+    if (limit && limit == firstDelay) return true;
+    fail(reject, "a rejection limit other than the delay");
+    return std::nullopt;
 }
 
 void BodyTranslator::driveTarget(const Place& target, const Value& value,
@@ -1195,6 +1283,19 @@ void BodyTranslator::forgetAssignedIn(tree_t statement) {
 }
 
 void BodyTranslator::assignVariable(const Place& target, const Value& value) {
+    if (target.isShared) {
+        const eir::Operand object = eir::Operand::object(target.objectIndex);
+        if (target.whole) {
+            emit(eir::Instruction::make(eir::Opcode::Store, {}, object,
+                                        eir::Operand::reg(value.reg)));
+        } else {
+            emit(eir::Instruction::make(eir::Opcode::StorePart, {}, object,
+                                        eir::Operand::reg(value.reg),
+                                        eir::Operand::reg(offsetRegister(target))));
+        }
+        noteWrite(target);
+        return;
+    }
     if (target.whole) {
         emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(target.variable.reg),
                                     eir::Operand::reg(value.reg)));
@@ -1278,6 +1379,51 @@ bool BodyTranslator::ifStatement(tree_t statement) {
     return true;
 }
 
+bool BodyTranslator::coverChoice(const Value& selector, tree_t choice, CoveredChoices& covered) {
+    const auto twice = [&] {
+        owner.illegal(choice, "an earlier choice of this case statement covers the same value");
+        return false;
+    };
+    if (selector.layout.isArray()) {
+        if (!tree_has_name(choice)) return true;
+        std::optional<eir::BitVector> bits =
+            constantBits(tree_name(choice), selector.layout, folder());
+        if (!bits) return true;
+        if (std::ranges::find(covered.arrays, *bits) != covered.arrays.end()) return twice();
+        covered.arrays.push_back(std::move(*bits));
+        return true;
+    }
+
+    std::optional<Folder::Range> span;
+    if (tree_has_name(choice)) {
+        if (const std::optional<std::int64_t> value = folder().integer(tree_name(choice)))
+            span = Folder::Range{.left = *value, .right = *value, .ascending = true};
+    } else if (tree_ranges(choice) == 1) {
+        span = folder().range(tree_range(choice, 0));
+    }
+    if (!span) covered.complete = false;
+    if (!span || span->length() == 0) return true;
+    for (const Folder::Range& earlier : covered.scalars) {
+        if (span->low() <= earlier.high() && earlier.low() <= span->high()) return twice();
+    }
+    covered.scalars.push_back(*span);
+    return true;
+}
+
+bool BodyTranslator::coversEvery(const Value& selector, const CoveredChoices& covered) {
+    if (!covered.complete || selector.layout.isArray()) return true;
+    const std::optional<Folder::Range> values = folder().rangeOf(selector.vhdlType);
+    if (!values) return true;
+    // No two choices cover the same value, so what they cover of the type is a sum.
+    std::int64_t missing = values->length();
+    for (const Folder::Range& span : covered.scalars) {
+        const std::int64_t low = std::max(span.low(), values->low());
+        const std::int64_t high = std::min(span.high(), values->high());
+        if (low <= high) missing -= high - low + 1;
+    }
+    return missing <= 0;
+}
+
 std::optional<BodyTranslator::Value> BodyTranslator::choiceTest(const Value& selector,
                                                                 tree_t choice) {
     if (tree_has_name(choice)) {
@@ -1327,7 +1473,9 @@ bool BodyTranslator::caseStatement(tree_t statement) {
 
     // A chain of tests in the order the alternatives are written. The choices of a case statement
     // cover every value once and only once (IEEE 1076 section 10.9), so the order changes nothing
-    // but how many tests a value passes on the way.
+    // but how many tests a value passes on the way. NVC checks that of the choices it knows, and
+    // this of those that take a generic's value.
+    CoveredChoices covered;
     const std::uint32_t join = newBlock("case-join");
     const KnownValues before = knownValues();
     std::optional<KnownValues> joined;
@@ -1345,9 +1493,11 @@ bool BodyTranslator::caseStatement(tree_t statement) {
             tree_t choice = tree_choice(alternative, choiceIndex);
             const bool others = !tree_has_name(choice) && tree_ranges(choice) == 0;
             if (others) {
+                covered.complete = false;
                 jump(body);
                 break;
             }
+            if (!coverChoice(*selector, choice, covered)) return false;
             const std::optional<Value> test = choiceTest(*selector, choice);
             if (!test) return false;
             const std::uint32_t next = newBlock("case-test");
@@ -1363,6 +1513,12 @@ bool BodyTranslator::caseStatement(tree_t statement) {
         jump(join);
         selectBlock(untested);
         restoreKnownValues(before);
+    }
+    if (!coversEvery(*selector, covered)) {
+        owner.illegal(statement, std::format("the choices of this case statement do not cover "
+                                             "every value of {}, and it has no others",
+                                             type_pp(selector->vhdlType)));
+        return false;
     }
     // What no choice matched, which only a case without `others` leaves reachable here.
     arrive();
@@ -1575,126 +1731,6 @@ bool BodyTranslator::unrolledLoop(tree_t statement, tree_t parameter, const Fold
     return true;
 }
 
-std::optional<BodyTranslator::MovingSlice> BodyTranslator::movingSlice(tree_t range,
-                                                                       const Layout& layout) {
-    const auto kind = static_cast<range_kind_t>(tree_subkind(range));
-    if ((kind != RANGE_TO && kind != RANGE_DOWNTO)
-        || (kind == RANGE_TO) != layout.index.ascending) {
-        fail(range, "a slice whose bounds are not static and run the other way than its array's");
-        return std::nullopt;
-    }
-    const eir::Type type = eir::Type::bits(64, true, false);
-    const std::optional<Value> left = expression(tree_left(range));
-    const std::optional<Value> right = expression(tree_right(range));
-    if (!left || !right) return std::nullopt;
-    const Value first = resize(*left, 64);
-    const Value last = resize(*right, 64);
-    const auto binary = [&](eir::Opcode opcode, const Value& a, const Value& b) {
-        const Value result{.reg = newRegister(type), .type = type, .vhdlType = nullptr};
-        emit(eir::Instruction::make(opcode, eir::Operand::reg(result.reg), eir::Operand::reg(a.reg),
-                                    eir::Operand::reg(b.reg)));
-        return result;
-    };
-
-    // Whichever way the array runs, the slice's right element is in its lowest bits, at the
-    // offset that element would have in the whole.
-    const Value right0 = constant(layout.index.right, type, nullptr);
-    const Value elementBits = constant(layout.elementBits, type, nullptr);
-    const Value fromRight = layout.index.ascending ? binary(eir::Opcode::Subtract, right0, last)
-                                                   : binary(eir::Opcode::Subtract, last, right0);
-    const Value span = layout.index.ascending ? binary(eir::Opcode::Subtract, last, first)
-                                              : binary(eir::Opcode::Subtract, first, last);
-    const Value length = binary(eir::Opcode::Add, span, constant(1, type, nullptr));
-    return MovingSlice{.lowBit = binary(eir::Opcode::Multiply, fromRight, elementBits),
-                       .bits = binary(eir::Opcode::Multiply, length, elementBits)};
-}
-
-bool BodyTranslator::movingSliceAssignment(tree_t statement) {
-    tree_t name = tree_target(statement);
-    const std::optional<Place> outer = place(tree_value(name));
-    if (!outer) return false;
-    if (!outer->isVariable || !outer->whole || !outer->layout.isArray()
-        || !outer->layout.inner.empty())
-        return fail(name, "a slice whose bounds are not static of anything but a whole variable "
-                          "of one dimension");
-    const Layout& layout = outer->layout;
-    const std::uint32_t width = layout.storage.bitWidth();
-    const std::optional<MovingSlice> to = movingSlice(tree_range(name, 0), layout);
-    if (!to) return false;
-
-    // The value's elements from bit 0 up, the right one lowest: a slice of an array that moves
-    // too, an `others` of one element, or a value of a length of its own.
-    tree_t valueTree = tree_value(statement);
-    std::optional<Value> aligned;
-    if (tree_kind(valueTree) == T_ARRAY_SLICE && !folder().range(tree_range(valueTree, 0))) {
-        const std::optional<Value> whole = expression(tree_value(valueTree));
-        if (!whole) return false;
-        if (!whole->layout.isArray() || !whole->layout.inner.empty())
-            return fail(valueTree, "a slice whose bounds are not static of this");
-        const std::optional<MovingSlice> from =
-            movingSlice(tree_range(valueTree, 0), whole->layout);
-        if (!from) return false;
-        const std::uint32_t shifted = newRegister(whole->type);
-        emit(eir::Instruction::make(eir::Opcode::ShiftRightLogical, eir::Operand::reg(shifted),
-                                    eir::Operand::reg(whole->reg),
-                                    eir::Operand::reg(from->lowBit.reg)));
-        aligned = resize(Value{.reg = shifted, .type = whole->type, .vhdlType = nullptr}, width);
-    } else if (tree_kind(valueTree) == T_AGGREGATE && tree_assocs(valueTree) == 1
-               && tree_subkind(tree_assoc(valueTree, 0)) == A_OTHERS) {
-        const std::optional<Layout> element = elementLayout(layout, folder());
-        if (!element) return fail(valueTree, "an aggregate of these elements");
-        const std::optional<Value> one =
-            expression(tree_value(tree_assoc(valueTree, 0)), &*element);
-        if (!one) return false;
-        aligned = constantArray(eir::BitVector::filled(width, eir::Logic::Zero), layout, nullptr);
-        for (std::uint32_t at = 0; at + layout.elementBits <= width; at += layout.elementBits) {
-            emit(eir::Instruction::make(
-                eir::Opcode::SplicePart, eir::Operand::reg(aligned->reg),
-                eir::Operand::reg(resize(*one, layout.elementBits).reg),
-                eir::Operand::reg(constant(at, eir::Type::bits(32, false, false), nullptr).reg)));
-        }
-    } else {
-        const std::optional<Value> value = expression(valueTree);
-        if (!value) return false;
-        aligned = resize(*value, width);
-    }
-
-    // `target = (target & ~mask) | (value << low & mask)`, the mask `bits` ones from `low` up; a
-    // null slice changes nothing.
-    const std::uint32_t assign = newBlock("slice-assign");
-    const std::uint32_t join = newBlock("slice-join");
-    const std::uint32_t any = compare(
-        eir::Opcode::LessThan, constant(0, eir::Type::bits(64, true, false), nullptr), to->bits);
-    emit(eir::Instruction::make(eir::Opcode::BranchIf, {}, eir::Operand::reg(any),
-                                eir::Operand::block(assign), eir::Operand::block(join)));
-    selectBlock(assign);
-    const eir::Type wide = layout.storage;
-    const auto op = [&](eir::Opcode opcode, std::uint32_t a, std::uint32_t b) {
-        const std::uint32_t result = newRegister(wide);
-        emit(eir::Instruction::make(opcode, eir::Operand::reg(result), eir::Operand::reg(a),
-                                    eir::Operand::reg(b)));
-        return result;
-    };
-    const auto invert = [&](std::uint32_t a) {
-        const std::uint32_t result = newRegister(wide);
-        emit(eir::Instruction::make(eir::Opcode::Not, eir::Operand::reg(result),
-                                    eir::Operand::reg(a)));
-        return result;
-    };
-    const Value ones =
-        constantArray(eir::BitVector::filled(width, eir::Logic::One), layout, nullptr);
-    const std::uint32_t lowOnes = invert(op(eir::Opcode::ShiftLeft, ones.reg, to->bits.reg));
-    const std::uint32_t mask = op(eir::Opcode::ShiftLeft, lowOnes, to->lowBit.reg);
-    const std::uint32_t placed = op(eir::Opcode::ShiftLeft, aligned->reg, to->lowBit.reg);
-    const std::uint32_t kept = op(eir::Opcode::And, outer->variable.reg, invert(mask));
-    const std::uint32_t merged = op(eir::Opcode::Or, kept, op(eir::Opcode::And, placed, mask));
-    emit(eir::Instruction::make(eir::Opcode::Move, eir::Operand::reg(outer->variable.reg),
-                                eir::Operand::reg(merged)));
-    jump(join);
-    selectBlock(join);
-    return true;
-}
-
 bool BodyTranslator::loopJump(tree_t statement, bool isExit) {
     // An unlabelled `exit` or `next` leaves the innermost loop; a labelled one the loop of that
     // label, which may be further out.
@@ -1745,6 +1781,9 @@ bool BodyTranslator::waitStatement(tree_t statement) {
     std::vector<eir::SensitivityEntry> entries;
     for (unsigned index = 0; index < triggerCount; ++index) {
         tree_t trigger = tree_trigger(statement, index);
+        // An element outside its signal's bounds, which NVC lists for `when N = 0 or s(0) = '1'`
+        // of a null `s`, never changes.
+        if (designatesNothing(trigger)) continue;
         const std::optional<Place> watched = place(trigger);
         if (!watched) return false;
         if (watched->isVariable)
@@ -1878,16 +1917,16 @@ bool BodyTranslator::emitReport(tree_t where, const Value& severity, tree_t mess
     return true;
 }
 
-std::optional<BodyTranslator::Value> BodyTranslator::characterString(tree_t expression) {
+std::optional<BodyTranslator::Value> BodyTranslator::characterString(tree_t operand,
+                                                                     type_t string) {
     // Each element's literal, the character it is, in a string as long as the vector (IEEE 1076
     // section 5.7): the literals' characters are a table the element's code picks from.
-    tree_t operand = tree_value(tree_param(expression, 0));
     const std::optional<Value> array = this->expression(operand);
     if (!array) return std::nullopt;
     type_t element = array->layout.elementType;
     if (!array->layout.isArray() || !array->layout.inner.empty() || element == nullptr
         || !type_is_enum(element)) {
-        fail(expression, "a to_string of this array");
+        fail(operand, "a to_string of this array");
         return std::nullopt;
     }
     type_t base = type_base_recur(element);
@@ -1896,7 +1935,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::characterString(tree_t expr
     for (unsigned code = 0; code < count; ++code) {
         const std::string_view literal = istr(tree_ident(type_enum_literal(base, code)));
         if (literal.size() != 3 || literal.front() != '\'') {
-            fail(expression, "a to_string of an array whose elements are not characters");
+            fail(operand, "a to_string of an array whose elements are not characters");
             return std::nullopt;
         }
         eir::bitops::assignPartAt(
@@ -1912,23 +1951,19 @@ std::optional<BodyTranslator::Value> BodyTranslator::characterString(tree_t expr
 
     // A null array's is the null string.
     if (layout.isNull()) {
-        const std::optional<Layout> none =
-            nullLayout(Folder::Range{.left = 1, .right = 0, .ascending = true},
-                       type_elem(tree_type(expression)), folder());
-        if (none)
-            return constantArray(eir::BitVector::filled(1, eir::Logic::Zero), *none,
-                                 tree_type(expression));
+        const std::optional<Layout> none = nullLayout(
+            Folder::Range{.left = 1, .right = 0, .ascending = true}, type_elem(string), folder());
+        if (none) return constantArray(eir::BitVector::filled(1, eir::Logic::Zero), *none, string);
     }
-    const std::optional<Layout> string =
-        arrayLayout(Folder::Range{.left = 1, .right = length, .ascending = true},
-                    type_elem(tree_type(expression)), folder());
-    if (!string) {
-        fail(expression, "a to_string of this array");
+    const std::optional<Layout> held = arrayLayout(
+        Folder::Range{.left = 1, .right = length, .ascending = true}, type_elem(string), folder());
+    if (!held) {
+        fail(operand, "a to_string of this array");
         return std::nullopt;
     }
-    const Layout stringLayout = string.value_or(Layout{});
-    Value result = constantArray(eir::BitVector::filled(length * 8, eir::Logic::Zero), stringLayout,
-                                 tree_type(expression));
+    const Layout& stringLayout = *held;
+    Value result =
+        constantArray(eir::BitVector::filled(length * 8, eir::Logic::Zero), stringLayout, string);
     const eir::Type byte = eir::Type::bits(8, false, false);
     const eir::Type offsetType = eir::Type::bits(32, false, false);
     for (std::uint32_t position = 0; position < length; ++position) {
@@ -2094,8 +2129,63 @@ bool BodyTranslator::enumerationImage(tree_t operand, std::string& format,
     return true;
 }
 
+std::optional<std::string> BodyTranslator::staticText(tree_t expression) const {
+    type_t type = tree_type(expression);
+    if (!type_is_array(type)) return std::nullopt;
+    const std::optional<Folder::Range> bounds = constantBounds(expression, type, folder());
+    if (!bounds) return std::nullopt;
+    if (bounds->length() == 0) return std::string();
+    const std::optional<Layout> layout = arrayLayout(*bounds, type_elem(type), folder());
+    if (!layout || layout->elementBits != 8) return std::nullopt;
+    const std::optional<eir::BitVector> bits = constantBits(expression, *layout, folder());
+    if (!bits) return std::nullopt;
+    std::string text;
+    for (std::uint32_t at = bits->width(); at >= 8; at -= 8) {
+        eir::BitVector one(8);
+        eir::bitops::partSelectAt(one.mutableRef(), bits->ref(), at - 8);
+        text += static_cast<char>(one.ref().toUInt64());
+    }
+    return text;
+}
+
+bool BodyTranslator::measuredImage(tree_t operand, tree_t detail, bool isTime, std::string& format,
+                                   std::vector<eir::SysTaskArgument>& arguments) {
+    if (!messageScratch) messageScratch = scratchMark();
+    const std::optional<Value> value = expression(operand);
+    if (!value) return false;
+
+    // `to_string(r, "%3.2f")`.
+    std::optional<std::string> conversion;
+    if (detail != nullptr && type_is_array(tree_type(detail))) {
+        conversion = staticText(detail);
+        if (!conversion || !formattedReal(0.0, *conversion))
+            return fail(detail, "a format of a real that is not a static `%` and its conversion");
+        detail = nullptr;
+    }
+    const eir::Type word = eir::Type::bits(64, true, false);
+    const std::optional<Value> given = detail == nullptr
+                                           ? std::optional(constant(isTime ? 1 : 0, word, nullptr))
+                                           : expression(detail);
+    if (!given) return false;
+    const Value shown = resize(*given, word.bitWidth());
+    eir::SysTaskCall call;
+    call.kind = isTime ? eir::SysTaskKind::TimeImage : eir::SysTaskKind::RealImage;
+    call.location = owner.locate(operand);
+    call.arguments = {
+        eir::SysTaskArgument{.value = eir::Operand::reg(value->reg), .type = value->type},
+        eir::SysTaskArgument{.value = eir::Operand::reg(shown.reg), .type = shown.type}};
+    if (conversion) call.formatIndex = addString(std::move(*conversion));
+    const Value made = systemFunction(std::move(call), eir::Type::bits(64, false, false));
+    format += "%s";
+    arguments.push_back(
+        eir::SysTaskArgument{.value = eir::Operand::reg(made.reg), .type = eir::Type::string()});
+    return true;
+}
+
 bool BodyTranslator::messageParts(tree_t message, std::string& format,
                                   std::vector<eir::SysTaskArgument>& arguments) {
+    while (tree_kind(message) == T_QUALIFIED) message = tree_value(message);
+
     // A string of run-time length is its characters, which the kernel holding it shows; a slice
     // of one known here whose length the run gives is copied there until it has.
     if (runTimeString(message) != nullptr || isRunTimeSlice(message)) {
@@ -2109,26 +2199,55 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
 
     // A message that is static, a design's banner of its configuration say, is its text, whatever
     // functions of generics built it.
-    type_t messageType = tree_type(message);
-    if (tree_kind(message) != T_STRING && type_is_array(messageType)) {
-        if (const std::optional<Folder::Range> bounds =
-                constantBounds(message, messageType, folder())) {
-            if (bounds->length() == 0) return true;
-            const std::optional<Layout> layout =
-                arrayLayout(*bounds, type_elem(messageType), folder());
-            const std::optional<eir::BitVector> bits =
-                layout ? constantBits(message, *layout, folder()) : std::nullopt;
-            if (bits && layout->elementBits == 8) {
-                for (std::uint32_t at = bits->width(); at >= 8; at -= 8) {
-                    eir::BitVector one(8);
-                    eir::bitops::partSelectAt(one.mutableRef(), bits->ref(), at - 8);
-                    const auto character = static_cast<char>(one.ref().toUInt64());
-                    if (character == '%') format += '%';
-                    format += character;
-                }
-                return true;
+    if (tree_kind(message) != T_STRING) {
+        if (const std::optional<std::string> text = staticText(message)) {
+            for (const char character : *text) {
+                if (character == '%') format += '%';
+                format += character;
             }
+            return true;
         }
+    }
+
+    // What a function of the design makes of the images of its arguments, built in a line of its
+    // own.
+    if (buildsString(message)) {
+        if (!messageScratch) messageScratch = scratchMark();
+        const std::optional<Value> built = builtToScratch(message);
+        if (!built) return false;
+        format += "%s";
+        arguments.push_back(eir::SysTaskArgument{.value = eir::Operand::reg(built->reg),
+                                                 .type = eir::Type::string()});
+        return true;
+    }
+
+    // `to_hstring` and its like of a slice of run-time length.
+    if (const std::optional<unsigned> digit = movingDigits(message)) {
+        if (!messageScratch) messageScratch = scratchMark();
+        const std::optional<Value> digits =
+            movingDigitsToScratch(message, tree_value(tree_param(message, 0)), *digit);
+        if (!digits) return false;
+        format += "%s";
+        arguments.push_back(eir::SysTaskArgument{.value = eir::Operand::reg(digits->reg),
+                                                 .type = eir::Type::string()});
+        return true;
+    }
+
+    // The characters a line holds, `l.all`.
+    if (isDereferencedLine(message)) {
+        if (!messageScratch) messageScratch = scratchMark();
+        const std::optional<Value> line = expression(tree_value(message));
+        if (!line) return false;
+        eir::SysTaskCall call;
+        call.kind = eir::SysTaskKind::LineText;
+        call.location = owner.locate(message);
+        call.arguments.push_back(
+            eir::SysTaskArgument{.value = eir::Operand::reg(line->reg), .type = line->type});
+        const Value made = systemFunction(std::move(call), eir::Type::bits(64, false, false));
+        format += "%s";
+        arguments.push_back(eir::SysTaskArgument{.value = eir::Operand::reg(made.reg),
+                                                 .type = eir::Type::string()});
+        return true;
     }
 
     switch (tree_kind(message)) {
@@ -2183,6 +2302,8 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
             tree_t operand = tree_value(tree_param(message, 0));
             if (type_is_enum(tree_type(operand)))
                 return enumerationImage(operand, format, arguments, false);
+            if (type_is_real(tree_type(operand)))
+                return measuredImage(operand, nullptr, false, format, arguments);
             if (!isSignedScalar(tree_type(operand))) break;
             const std::optional<Value> value = expression(operand);
             if (!value) return false;
@@ -2190,6 +2311,13 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
             arguments.push_back(
                 eir::SysTaskArgument{.value = eir::Operand::reg(value->reg), .type = value->type});
             return true;
+        }
+        if ((kind == S_TO_STRING_TIME || kind == S_TO_STRING_REAL_DIGITS
+             || kind == S_TO_STRING_REAL_FORMAT)
+            && tree_params(message) == 2) {
+            return measuredImage(tree_value(tree_param(message, 0)),
+                                 tree_value(tree_param(message, 1)), kind == S_TO_STRING_TIME,
+                                 format, arguments);
         }
         break;
     }
@@ -2201,6 +2329,8 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
         if (tree_subkind(message) != ATTR_IMAGE || tree_params(message) != 1) break;
         tree_t operand = tree_value(tree_param(message, 0));
         if (type_is_enum(tree_type(operand))) return enumerationImage(operand, format, arguments);
+        if (type_is_real(tree_type(operand)))
+            return measuredImage(operand, nullptr, false, format, arguments);
         if (!isSignedScalar(tree_type(operand))) break;
         const std::optional<Value> value = expression(operand);
         if (!value) return false;
@@ -2228,7 +2358,7 @@ bool BodyTranslator::messageParts(tree_t message, std::string& format,
         return true;
     }
     return fail(message, "a message built other than from strings, characters and the 'image of "
-                         "integers and times");
+                         "scalars");
 }
 
 bool BodyTranslator::pathName(tree_t attribute, bool instanceName, std::string& format,
@@ -2306,6 +2436,12 @@ bool BodyTranslator::procedureCall(tree_t statement) {
         emit(eir::Instruction::make(eir::Opcode::SysTask, {},
                                     eir::Operand::sysCall(addSysCall(std::move(call)))));
         return true;
+    }
+    if (std::string_view(istr(tree_ident(declaration))).ends_with("WRITE")) {
+        const std::optional<std::vector<tree_t>> actuals = actualsOf(statement, declaration);
+        if (!actuals) return false;
+        if (const std::optional<bool> written = movingWrite(statement, declaration, *actuals))
+            return *written;
     }
     return callSubprogram(statement, declaration).has_value();
 }
@@ -2438,10 +2574,12 @@ std::optional<BodyTranslator::Value> BodyTranslator::callSubprogram(tree_t call,
 
     // A procedure may wait and assign signals, and a subprogram may take a signal and read its
     // attributes, neither of which a body of its own can do; nor can it reach the variables of
-    // the process that declares it. Those are inlined.
+    // the process that declares it, or open a file it is given. Those are inlined.
     bool inlineIt = tree_kind(calleeBody) == T_PROC_BODY;
-    for (unsigned index = 0; index < tree_ports(declaration); ++index)
-        inlineIt = inlineIt || tree_class(tree_port(declaration, index)) == C_SIGNAL;
+    for (unsigned index = 0; index < tree_ports(declaration); ++index) {
+        tree_t formal = tree_port(declaration, index);
+        inlineIt = inlineIt || tree_class(formal) == C_SIGNAL || type_is_file(tree_type(formal));
+    }
     // An association's copy, the other kind of process, declares nothing.
     if (isProcess && tree_kind(source) == T_PROCESS) {
         for (unsigned index = 0; index < tree_decls(source); ++index)
@@ -2499,12 +2637,15 @@ std::optional<BodyTranslator::Value> BodyTranslator::callSubprogram(tree_t call,
             fail((*actuals)[index], "an actual whose bounds are not known here");
             return std::nullopt;
         }
+        // A null array that shows only once it is computed, `unsigned(v(0 downto 1))`.
+        if (type_is_array(formalType) && !constrained && value->layout.isNull())
+            return inlineCall(call, declaration, calleeBody, *actuals);
         shape.bounds.push_back(type_is_array(formalType) && !constrained
                                    ? std::optional(value->layout.index)
                                    : std::nullopt);
         shape.elementBounds.push_back(type_is_array(formalType) && !constrained
                                           ? elementBoundsOf(formalType, value->layout)
-                                          : std::nullopt);
+                                          : Folder::Ranges{});
         shape.values.push_back(type_is_array(formalType) ? std::nullopt
                                                          : folder().integer((*actuals)[index]));
         values.push_back(*value);
@@ -2557,6 +2698,8 @@ BodyTranslator::emitCallSite(tree_t call, tree_t declaration, const std::vector<
 std::optional<BodyTranslator::Value>
 BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
                            const std::vector<tree_t>& actuals) {
+    // Taken before the actuals, whose own calls may be inlined.
+    const std::optional<std::uint32_t> sinkOfThis = std::exchange(nextLineSink, std::nullopt);
     for (const Inlined& frame : inlined) {
         if (frame.body == calleeBody) {
             fail(call, "a recursive call of a subprogram that has to be inlined");
@@ -2594,6 +2737,14 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
             }
             if (unconstrained) bindings.bindBounds(formal, signal->layout.index);
             signals.emplace_back(formal, *signal);
+            continue;
+        }
+
+        // A file is its actual's, which opening or closing it here opens or closes.
+        if (type_is_file(formalType)) {
+            const std::optional<Value> file = fileDescriptor(actual);
+            if (!file) return std::nullopt;
+            parameters.emplace_back(formal, *file);
             continue;
         }
 
@@ -2648,9 +2799,9 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
                 return std::nullopt;
             }
             bindings.bindBounds(formal, initial->layout.index);
-            if (const std::optional<Folder::Range> elements =
-                    elementBoundsOf(formalType, initial->layout))
-                bindings.bindElementBounds(formal, *elements);
+            if (const Folder::Ranges elements = elementBoundsOf(formalType, initial->layout);
+                !elements.empty())
+                bindings.bindElementBounds(formal, elements);
         }
         // Only an `in` parameter keeps its actual's value: the subprogram may assign another.
         if (!type_is_array(formalType) && mode == eir::ParameterMode::In) {
@@ -2677,10 +2828,8 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
 
     const auto savedScalarBounds = dynamicScalarBounds;
     folders.push_back(std::move(bindings));
-    inlined.push_back(Inlined{.body = calleeBody,
-                              .exitBlock = newBlock("return"),
-                              .result = {},
-                              .lineSink = std::exchange(nextLineSink, std::nullopt)});
+    inlined.push_back(Inlined{
+        .body = calleeBody, .exitBlock = newBlock("return"), .result = {}, .lineSink = sinkOfThis});
     bool translated = true;
     for (unsigned index = 0; index < tree_decls(calleeBody) && translated; ++index)
         translated = declare(tree_decl(calleeBody, index));
@@ -2699,20 +2848,11 @@ BodyTranslator::inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
 
     // What an `out` or `inout` parameter holds at the end goes back to its actual.
     for (const auto& [parameter, target] : copyBack) {
-        if (target.isVariable) {
-            if (target.whole) {
-                emit(eir::Instruction::make(eir::Opcode::Move,
-                                            eir::Operand::reg(target.variable.reg),
-                                            eir::Operand::reg(parameter.reg)));
-            } else {
-                emit(eir::Instruction::make(
-                    eir::Opcode::SplicePart, eir::Operand::reg(target.variable.reg),
-                    eir::Operand::reg(parameter.reg), eir::Operand::reg(offsetRegister(target))));
-            }
-            continue;
+        if (!target.isVariable) {
+            fail(call, "an out parameter whose actual is a signal");
+            return std::nullopt;
         }
-        fail(call, "an out parameter whose actual is a signal");
-        return std::nullopt;
+        assignVariable(target, parameter);
     }
     for (const auto& [string, actual] : slicesBack) {
         if (!sliceFromScratch(actual, string)) return std::nullopt;
@@ -2801,6 +2941,8 @@ std::int64_t BodyTranslator::femtosecondsPerUnit() const {
 std::optional<BodyTranslator::Value> BodyTranslator::expression(tree_t expression,
                                                                 const Layout* context) {
     type_t type = tree_has_type(expression) ? tree_type(expression) : nullptr;
+    if (const auto stand = standingFor.find(expression); stand != standingFor.end())
+        return stand->second;
 
     // Anything static is folded first, so that a generic, a constant or an attribute of a type
     // costs nothing at run time.
@@ -2838,6 +2980,9 @@ std::optional<BodyTranslator::Value> BodyTranslator::expression(tree_t expressio
                     constantBits(expression, *layout, folder()))
                 return constantArray(*bits, *layout, type);
         }
+        // A string whose length only the run knows, where one of a fixed length goes.
+        if (layout && layout->isArray() && !layout->isNull() && passesInScratch(expression, type))
+            return fixedString(expression, *layout);
     }
 
     switch (tree_kind(expression)) {
@@ -2889,10 +3034,19 @@ std::optional<BodyTranslator::Value> BodyTranslator::expression(tree_t expressio
         if (isDereferencedLine(prefix)) return linePart(expression, type);
         if (const Value* string = runTimeString(prefix))
             return runTimeStringPart(expression, *string, type);
+        // A part of one made here, `integer'image(n)(1)`.
+        if (passesInScratch(prefix, tree_type(prefix))) {
+            std::optional<Value> mark;
+            const std::optional<Value> string = scratchActual(prefix, mark);
+            if (!string) return std::nullopt;
+            const std::optional<Value> part = runTimeStringPart(expression, *string, type);
+            if (mark) releaseScratch(*mark);
+            return part;
+        }
         if (designatesStorage(expression)) {
             const std::optional<Place> part = place(expression);
             if (!part) return std::nullopt;
-            if (part->empty && !part->layout.isNull()) {
+            if (part->empty && !part->outside && !part->layout.isNull()) {
                 fail(expression, "reading a null slice");
                 return std::nullopt;
             }
@@ -2926,9 +3080,25 @@ std::optional<BodyTranslator::Value> BodyTranslator::expression(tree_t expressio
         return aggregate(expression, *layout);
     }
 
-    case T_STRING:
-        fail(expression, "a string literal of another length than where it is used");
-        return std::nullopt;
+    case T_STRING: {
+        // `""` has no elements, and an index range that runs from its subtype's left bound.
+        if (tree_chars(expression) == 0 && (!layout || layout->isNull())) {
+            const std::optional<Folder::Range> bounds = constantBounds(expression, type, folder());
+            const std::optional<Layout> null =
+                bounds ? nullLayout(*bounds, type_elem(type), folder()) : std::nullopt;
+            if (null)
+                return constantArray(eir::BitVector::filled(1, eir::Logic::Zero), *null, type);
+        }
+        if (!layout || !layout->isArray() || layout->isNull()) {
+            fail(expression, "a string literal whose bounds are not known where it is used");
+            return std::nullopt;
+        }
+        // One of another length fails only where the run reaches it, as an aggregate does.
+        failAtRun(expression, std::format("a string literal of length {} is used where one of "
+                                          "length {} is",
+                                          tree_chars(expression), layout->index.length()));
+        return zeros(*layout, type);
+    }
 
     // `null`, the handle no line has; every other literal folds.
     case T_LITERAL:
@@ -2959,8 +3129,10 @@ std::optional<BodyTranslator::Value> BodyTranslator::reference(tree_t expression
         return read(alias->second, type);
 
     switch (tree_kind(declaration)) {
+    // A variable that is not one of the body's own is a shared one.
     case T_SIGNAL_DECL:
-    case T_PORT_DECL: {
+    case T_PORT_DECL:
+    case T_VAR_DECL: {
         const std::optional<Place> whole = place(expression);
         if (!whole) return std::nullopt;
         return read(*whole, type);
@@ -3193,6 +3365,45 @@ std::optional<BodyTranslator::Value> BodyTranslator::attribute(tree_t expression
         return result;
     }
 
+    // Bounds that do not fold from the prefix's declaration are those its value has: a function's
+    // result, or a field of a parameter.
+    case ATTR_LEFT:
+    case ATTR_RIGHT:
+    case ATTR_LOW:
+    case ATTR_HIGH:
+    case ATTR_LENGTH:
+    case ATTR_ASCENDING: {
+        tree_t prefix = tree_name(expression);
+        const std::optional<std::int64_t> dimension =
+            tree_params(expression) == 0 ? std::optional<std::int64_t>(1)
+                                         : folder().integer(tree_value(tree_param(expression, 0)));
+        if (!storage || !dimension || !tree_has_type(prefix) || !type_is_array(tree_type(prefix)))
+            break;
+        Layout layout;
+        if (designatesStorage(prefix)) {
+            const std::optional<Place> named = place(prefix);
+            if (!named) return std::nullopt;
+            // Where such a slice lies only the run knows, and its layout says no more than its
+            // length.
+            if (named->slides && kind != ATTR_LENGTH) break;
+            layout = named->layout;
+        } else {
+            const std::optional<Value> value = this->expression(prefix);
+            if (!value) return std::nullopt;
+            layout = value->layout;
+        }
+        const auto inner = static_cast<std::size_t>(*dimension - 1);
+        if (!layout.isArray() || *dimension < 1 || inner > layout.inner.size()) break;
+        const Folder::Range bounds = inner == 0 ? layout.index : layout.inner[inner - 1];
+        std::int64_t result = bounds.length();
+        if (kind == ATTR_LEFT) result = bounds.left;
+        if (kind == ATTR_RIGHT) result = bounds.right;
+        if (kind == ATTR_LOW) result = bounds.low();
+        if (kind == ATTR_HIGH) result = bounds.high();
+        if (kind == ATTR_ASCENDING) result = bounds.ascending ? 1 : 0;
+        return constant(result, *storage, resultType);
+    }
+
     default: break;
     }
     fail(expression, std::string("the attribute '") + istr(tree_ident(expression)));
@@ -3204,6 +3415,8 @@ std::optional<BodyTranslator::Value> BodyTranslator::call(tree_t expression) {
         fail(expression, "a call of a subprogram that cannot be found here");
         return std::nullopt;
     }
+    if (isMovingReduction(expression))
+        return movingReduction(expression, tree_value(tree_param(expression, 0)));
     tree_t declaration = tree_ref(expression);
     const auto kind = static_cast<subprogram_kind_t>(tree_subkind(declaration));
 
@@ -3436,7 +3649,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
     case S_TO_STRING:
         if (tree_params(expression) == 1
             && type_is_array(tree_type(tree_value(tree_param(expression, 0))))) {
-            return characterString(expression);
+            return characterString(tree_value(tree_param(expression, 0)), resultType);
         }
         break;
 
@@ -3476,8 +3689,8 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
     // VHDL division and remainder by zero are errors; the shared EIR operations instead
     // implement SystemVerilog's value for a zero divisor. Check before computing either result.
     if (binary
-        && (kind == S_DIV || kind == S_DIV_PI || kind == S_DIV_PP || kind == S_REM
-            || kind == S_MOD)) {
+        && (kind == S_DIV || kind == S_DIV_PI || kind == S_DIV_PP || kind == S_DIV_PR
+            || kind == S_REM || kind == S_MOD)) {
         const Value& divisor = operands[1];
         const Value zero = constant(0, divisor.type, nullptr);
         const std::uint32_t nonzero = compare(eir::Opcode::NotEqual, divisor, zero);
@@ -3528,6 +3741,72 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
     case S_DIV:
     case S_DIV_PI: result = arithmetic(eir::Opcode::Divide); break;
     case S_REM: result = arithmetic(eir::Opcode::Modulo); break;
+
+    // A physical value scaled by a real is computed in reals, and is the physical value nearest
+    // (IEEE 1076 section 9.2.7).
+    case S_MUL_PR:
+    case S_MUL_RP:
+    case S_DIV_PR:
+        if (binary && resultStorage) {
+            const auto converted = [this](const Value& value, eir::Type into) {
+                const std::uint32_t reg = newRegister(into);
+                eir::Instruction convert = eir::Instruction::make(
+                    eir::Opcode::Convert, eir::Operand::reg(reg), eir::Operand::reg(value.reg));
+                convert.isSigned = value.type.isSigned();
+                emit(convert);
+                return Value{.reg = reg, .type = into, .vhdlType = nullptr};
+            };
+            const auto asReal = [&converted](const Value& value) {
+                return value.type.isReal() ? value : converted(value, eir::Type::real());
+            };
+            const Value left = asReal(operands[0]);
+            const Value right = asReal(operands[1]);
+            const std::uint32_t scaled = newRegister(eir::Type::real());
+            emit(eir::Instruction::make(kind == S_DIV_PR ? eir::Opcode::Divide
+                                                         : eir::Opcode::Multiply,
+                                        eir::Operand::reg(scaled), eir::Operand::reg(left.reg),
+                                        eir::Operand::reg(right.reg)));
+            result = converted(Value{.reg = scaled, .type = eir::Type::real(), .vhdlType = nullptr},
+                               *resultStorage);
+            result->vhdlType = resultType;
+        }
+        break;
+
+    // An integer or a real to an integer power, which an integer may not be when it is negative
+    // (IEEE 1076 section 9.2.8).
+    case S_EXP:
+        if (binary && resultStorage) {
+            const Value raised{
+                .reg = newRegister(*resultStorage), .type = *resultStorage, .vhdlType = resultType};
+            if (resultStorage->isReal()) {
+                const Value exponent{.reg = newRegister(*resultStorage),
+                                     .type = *resultStorage,
+                                     .vhdlType = nullptr};
+                eir::Instruction convert =
+                    eir::Instruction::make(eir::Opcode::Convert, eir::Operand::reg(exponent.reg),
+                                           eir::Operand::reg(operands[1].reg));
+                convert.isSigned = operands[1].type.isSigned();
+                emit(convert);
+                emit(eir::Instruction::make(eir::Opcode::RealPower, eir::Operand::reg(raised.reg),
+                                            eir::Operand::reg(operands[0].reg),
+                                            eir::Operand::reg(exponent.reg)));
+            } else {
+                checkWithin(operands[1],
+                            Folder::Range{.left = 0,
+                                          .right = std::numeric_limits<std::int32_t>::max(),
+                                          .ascending = true},
+                            tree_value(tree_param(expression, 1)),
+                            "an integer to the negative power %0d");
+                eir::Instruction power = eir::Instruction::make(
+                    eir::Opcode::Power, eir::Operand::reg(raised.reg),
+                    eir::Operand::reg(resize(operands[0], resultStorage->bitWidth()).reg),
+                    eir::Operand::reg(operands[1].reg), eir::Operand::immediate(1U));
+                power.isSigned = true;
+                emit(power);
+            }
+            result = raised;
+        }
+        break;
 
     // A time divided by a time is an integer, computed in the times' 64 bits.
     case S_DIV_PP:
@@ -3617,6 +3896,12 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
 
     case S_MINIMUM:
     case S_MAXIMUM:
+        // Of arrays, only those that compare as their bits do: of one length, and of enumeration
+        // values, as for the ordering operators.
+        if (binary && operands[0].layout.isArray()
+            && (operands[0].type.bitWidth() != operands[1].type.bitWidth()
+                || !type_is_enum(operands[0].layout.elementType)))
+            break;
         if (binary) {
             const std::uint32_t width =
                 std::max(operands[0].type.bitWidth(), operands[1].type.bitWidth());
@@ -3629,7 +3914,10 @@ std::optional<BodyTranslator::Value> BodyTranslator::predefined(tree_t expressio
                                         eir::Operand::reg(less),
                                         eir::Operand::reg(minimum ? left.reg : right.reg),
                                         eir::Operand::reg(minimum ? right.reg : left.reg)));
-            result = Value{.reg = reg, .type = left.type, .vhdlType = resultType};
+            result = Value{.reg = reg,
+                           .type = left.type,
+                           .vhdlType = resultType,
+                           .layout = operands[0].layout};
         }
         break;
 
@@ -3704,12 +3992,21 @@ std::optional<BodyTranslator::Place> BodyTranslator::place(tree_t name) {
         }
         const std::optional<std::uint32_t> object = objectOf(declaration);
         if (!object) break;
+        const bool shared = tree_kind(declaration) == T_VAR_DECL;
         if (const std::optional<Layout> layout = declaredLayout(declaration, folder()))
-            return Place{.objectIndex = *object, .layout = *layout};
+            return Place{.isVariable = shared,
+                         .isShared = shared,
+                         .objectIndex = *object,
+                         .layout = *layout};
         // A signal of a null range designates nothing, as a null slice does.
         const std::optional<Layout> null = declaredNullLayout(declaration, folder());
         if (!null) break;
-        return Place{.objectIndex = *object, .layout = *null, .whole = false, .empty = true};
+        return Place{.isVariable = shared,
+                     .isShared = shared,
+                     .objectIndex = *object,
+                     .layout = *null,
+                     .whole = false,
+                     .empty = true};
     }
 
     case T_RECORD_REF: {
@@ -3767,17 +4064,22 @@ std::optional<BodyTranslator::Place> BodyTranslator::place(tree_t name) {
                 inner = sliding->first;
                 within = sliding->second;
             } else {
-                const std::optional<std::pair<Layout, std::int64_t>> part =
+                const std::optional<std::pair<Layout, Offset>> part =
                     sliceOf(outer->layout, tree_range(name, 0));
                 if (!part) return std::nullopt;
                 inner = part->first;
-                within.staticOffset = part->second;
+                within = part->second;
             }
         }
 
         Place result = *outer;
         result.layout = inner;
         result.whole = false;
+        if (within.outside) {
+            result.outside = true;
+            result.empty = true;
+            return result;
+        }
         result.slides = tree_kind(name) == T_ARRAY_SLICE && within.dynamic.has_value();
         result.staticOffset = outer->staticOffset + within.staticOffset;
         if (!outer->offset && within.dynamic && !outer->whole) {
@@ -3801,14 +4103,14 @@ std::optional<BodyTranslator::Place> BodyTranslator::place(tree_t name) {
 
 BodyTranslator::Value BodyTranslator::read(const Place& place, type_t vhdlType) {
     // A null array, which has only its bounds, reads as its placeholder.
-    if (place.empty && place.layout.isNull())
-        return constantArray(eir::BitVector::filled(1, eir::Logic::Zero), place.layout, vhdlType);
+    if (place.outside || (place.empty && place.layout.isNull()))
+        return zeros(place.layout, vhdlType);
 
     const eir::Type type = place.layout.storage;
     Value value{.reg = 0, .type = type, .vhdlType = vhdlType};
     value.layout = place.layout;
 
-    if (place.isVariable) {
+    if (place.isVariable && !place.isShared) {
         if (place.whole) {
             value.reg = place.variable.reg;
             return value;
@@ -4058,9 +4360,10 @@ std::optional<BodyTranslator::Offset> BodyTranslator::elementOffset(const Layout
     const Folder::Range& bounds = layout.index;
     if (const std::optional<std::int64_t> folded = folder().integer(index)) {
         if (*folded < bounds.low() || *folded > bounds.high()) {
-            fail(index, std::format("the index {} outside the bounds {} {} {}", *folded,
-                                    bounds.left, bounds.ascending ? "to" : "downto", bounds.right));
-            return std::nullopt;
+            failAtRun(index,
+                      std::format("index {} is outside the bounds {} {} {}", *folded, bounds.left,
+                                  bounds.ascending ? "to" : "downto", bounds.right));
+            return Offset{.staticOffset = 0, .dynamic = std::nullopt, .outside = true};
         }
         return Offset{.staticOffset = layout.bitOffset(*folded), .dynamic = std::nullopt};
     }
@@ -4113,6 +4416,8 @@ std::optional<BodyTranslator::Offset> BodyTranslator::elementOffset(const Layout
 }
 
 BodyTranslator::Offset BodyTranslator::sum(const Offset& first, const Offset& second) {
+    if (first.outside || second.outside)
+        return Offset{.staticOffset = 0, .dynamic = std::nullopt, .outside = true};
     if (!first.dynamic && !second.dynamic)
         return Offset{.staticOffset = first.staticOffset + second.staticOffset, .dynamic = {}};
     // Adding nothing is not an instruction.
@@ -4156,6 +4461,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::element(const Value& array,
     if (!found) return std::nullopt;
     const std::optional<Offset> offset = found->first;
     const std::optional<Layout> layout = found->second;
+    if (offset->outside) return zeros(*layout, vhdlType);
     const std::uint32_t at =
         offset->dynamic
             ? offset->dynamic->reg
@@ -4167,8 +4473,8 @@ std::optional<BodyTranslator::Value> BodyTranslator::element(const Value& array,
     return value;
 }
 
-std::optional<std::pair<Layout, std::int64_t>> BodyTranslator::sliceOf(const Layout& layout,
-                                                                       tree_t range) {
+std::optional<std::pair<Layout, BodyTranslator::Offset>>
+BodyTranslator::sliceOf(const Layout& layout, tree_t range) {
     const std::optional<Folder::Range> bounds = folder().range(range);
     if (!bounds) {
         fail(range, "a slice whose bounds are not static");
@@ -4182,16 +4488,22 @@ std::optional<std::pair<Layout, std::int64_t>> BodyTranslator::sliceOf(const Lay
         fail(range, "a slice in the other direction than its array");
         return std::nullopt;
     }
+    bool outside = false;
     if (bounds->low() < layout.index.low() || bounds->high() > layout.index.high()) {
-        fail(range, "a slice outside the bounds of its array");
-        return std::nullopt;
+        failAtRun(range,
+                  std::format("the slice {} {} {} is outside the bounds {} {} {}", bounds->left,
+                              bounds->ascending ? "to" : "downto", bounds->right, layout.index.left,
+                              layout.index.ascending ? "to" : "downto", layout.index.right));
+        outside = true;
     }
     const std::optional<Layout> part = partLayout(layout, *bounds);
     if (!part) {
         fail(range, "a slice of this array");
         return std::nullopt;
     }
-    return std::pair(*part, layout.bitOffset(bounds->right));
+    return std::pair(*part, Offset{.staticOffset = outside ? 0 : layout.bitOffset(bounds->right),
+                                   .dynamic = std::nullopt,
+                                   .outside = outside});
 }
 
 std::optional<Layout> BodyTranslator::partLayout(const Layout& layout,
@@ -4251,9 +4563,11 @@ BodyTranslator::slidingSlice(const Layout& layout, tree_t range) {
 
 std::optional<BodyTranslator::Value> BodyTranslator::slice(const Value& array, tree_t range,
                                                            type_t vhdlType) {
-    const std::optional<std::pair<Layout, std::int64_t>> part = sliceOf(array.layout, range);
+    const std::optional<std::pair<Layout, Offset>> part = sliceOf(array.layout, range);
     if (!part) return std::nullopt;
-    const Value at = constant(part->second, eir::Type::bits(32, false, false), nullptr);
+    if (part->second.outside) return zeros(part->first, vhdlType);
+    const Value at =
+        constant(part->second.staticOffset, eir::Type::bits(32, false, false), nullptr);
     Value value{.reg = newRegister(part->first.storage),
                 .type = part->first.storage,
                 .vhdlType = vhdlType,
@@ -4291,6 +4605,13 @@ std::optional<BodyTranslator::Value> BodyTranslator::aggregate(tree_t expression
     const auto positionOf = [&bounds](std::int64_t index) {
         return bounds.ascending ? index - bounds.left : bounds.left - index;
     };
+    // NVC finds an element given twice among the choices it knows, and this among those that take
+    // a generic's value.
+    const auto isFree = [&](tree_t association, std::int64_t position) {
+        if (!placed[static_cast<std::size_t>(position)]) return true;
+        owner.illegal(association, "an earlier choice of this aggregate gives the same element");
+        return false;
+    };
 
     std::int64_t next = 0;
     tree_t others = nullptr;
@@ -4316,6 +4637,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::aggregate(tree_t expression
                      "a named element whose index is not static and inside the bounds");
                 return std::nullopt;
             }
+            if (!isFree(association, positionOf(*at))) return std::nullopt;
             const std::optional<Value> value = this->expression(valueTree, &*element);
             if (!value) return std::nullopt;
             splice(positionOf(*at), resize(*value, element->storage.bitWidth()));
@@ -4336,6 +4658,7 @@ std::optional<BodyTranslator::Value> BodyTranslator::aggregate(tree_t expression
                     fail(association, "a choice outside the bounds of the aggregate");
                     return std::nullopt;
                 }
+                if (!isFree(association, positionOf(at))) return std::nullopt;
                 splice(positionOf(at), filled);
             }
             break;
@@ -4385,8 +4708,10 @@ std::optional<BodyTranslator::Value> BodyTranslator::aggregate(tree_t expression
                         eir::Opcode::SplicePart, eir::Operand::reg(result.reg),
                         eir::Operand::reg(value->reg), eir::Operand::reg(at.reg)));
                 }
-                for (std::int64_t offset = 0; offset < span.length(); ++offset)
+                for (std::int64_t offset = 0; offset < span.length(); ++offset) {
+                    if (!isFree(association, first + offset)) return std::nullopt;
                     placed[static_cast<std::size_t>(first + offset)] = true;
+                }
             }
             break;
         }
@@ -4495,9 +4820,7 @@ std::optional<Layout> BodyTranslator::nullAggregate(tree_t aggregate) {
     if (!range || range->length() != 0 || !type_is_array(type) || dimension_of(type) != 1)
         return std::nullopt;
     type_t elementType = type_elem(type);
-    std::optional<Folder::Range> elementIndex;
-    if (type_is_array(elementType) && !layoutFor(elementType))
-        elementIndex = constantBounds(tree_value(association), elementType, folder());
+    const Folder::Ranges elementIndex = folder().elementBoundsOf(aggregate);
     return nullLayout(*range, elementType, folder(), elementIndex);
 }
 
@@ -4562,7 +4885,8 @@ std::optional<BodyTranslator::Value> BodyTranslator::arrayOperator(tree_t expres
                           || kind == S_ARRAY_LE || kind == S_ARRAY_GT || kind == S_ARRAY_GE;
     for (unsigned index = 0; ordering && index < tree_params(expression); ++index) {
         tree_t operand = tree_value(tree_param(expression, index));
-        if (runTimeString(operand) != nullptr || isRunTimeSlice(operand))
+        if (runTimeString(operand) != nullptr || isRunTimeSlice(operand)
+            || isComposedString(operand))
             return runTimeStringComparison(expression, kind);
     }
     std::vector<Value> operands;

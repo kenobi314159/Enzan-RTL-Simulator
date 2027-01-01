@@ -56,6 +56,7 @@ analysed against reach NVC by name (`UnitOptions::libraries`).
   and calls: callable, or inlined.
 - `Folder.h/.cpp` — static evaluation: generics, constants, bounds and delays.
 - `Textio.cpp` — std.textio and VHDL's files, run natively by the runtime.
+- `Slices.cpp` — slices whose length only the run knows, held with it in registers.
 - `Strings.cpp` — strings whose lengths only the run knows, held in the runtime's scratch.
 - `Types.h/.cpp` — how a VHDL type is held in EIR.
 
@@ -70,21 +71,23 @@ them, of one or more dimensions, with static bounds, and of records; ports of un
 types of one dimension, which take their bounds from their actuals; ports, inout ones among them,
 associated with signals, parts of them, expressions and conversion functions, whole or in parts;
 `if` and `for` generate statements and blocks, with generics and ports; constant functions;
+signals of packages; shared variables of architectures and packages, of types that are not
+protected;
 processes with variables, `if`, `case`, loops, `exit`, `next`, `wait` with a sensitivity, a
 condition, a timeout or any of them together, signal assignments with inertial and transport delay,
 to whole signals, to their parts and to aggregates of them, as variable assignments may be too,
-`assert`, `report` with messages built from any strings and characters, the `'image` of integers
-and times, and the `'path_name` and `'instance_name` of what the design unit declares, in a message or a
+`assert`, `report` with messages built from any strings and characters, the `'image` of
+scalars, and the `'path_name` and `'instance_name` of what the design unit declares, in a message or a
 `write`, which the runtime makes for each instance, `std.env.finish` and `stop`; aggregates, strings, elements and slices, with loops
-unrolled for slices that move with their parameter and variable slices of run-time lengths,
+unrolled for slices that move with their parameter and assigned slices of run-time lengths,
 concatenation, the predefined operators on scalars and arrays, `'event`, `'active` and
 `'last_value` of whole signals; aliases of objects and of their parts, of constants, subprograms and
 types; functions and procedures of packages and architectures, std_logic_1164's and numeric_std's
 among them, whose operators on vectors are computed on the numbers they are, when no element is a
-metavalue (`Intrinsics.cpp`). std.textio's `write` of strings, characters and integers to a line, `writeline`,
+metavalue (`Intrinsics.cpp`). std.textio's `write` of every type it takes to a line, `writeline`,
 `readline` and `read` of characters and strings from a line, the predefined `write` and `read` of
 files of text and of other types, and `endfile`, run natively by the runtime. A subprogram's
-strings whose lengths only the run knows are held in the runtime's scratch: their bounds, elements
+strings whose lengths only the run knows, and the characters of a line, `l.all`, are held in the runtime's scratch: their bounds, elements
 and static slices, comparisons, textio's `read` into them and `write` of them, and passing them to
 subprograms, as slices of run-time length of other strings are. Anything else is refused with
 ENZ2005 naming it, never left out.

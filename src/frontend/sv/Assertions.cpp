@@ -151,7 +151,8 @@ std::optional<std::uint32_t> ProcessTranslator::flattenSequence(const ast::Asser
 
     case ast::AssertionExprKind::Clocking: return refuse("a clock inside a property");
     case ast::AssertionExprKind::DisableIff: return refuse("a disable iff inside a property");
-    case ast::AssertionExprKind::Unary: return refuse("this property operator, such as not");
+    case ast::AssertionExprKind::Unary:
+        return refuse("this property operator, such as nexttime or always; not is translated");
     case ast::AssertionExprKind::Binary:
         return refuse("this operator inside a sequence; only one |-> or |=> at the top of a "
                       "property is translated");
@@ -232,6 +233,31 @@ ProcessTranslator::translateSampledFunction(const ast::CallExpression& call,
     return Value{.reg = result, .type = eir::Type::logic()};
 }
 
+namespace {
+
+/// `property` without the `not`s around it, `negated` turned over for each, and without the names
+/// of the properties and sequences it is an instance of.
+const ast::AssertionExpr* withoutNegations(const ast::AssertionExpr* property, bool& negated) {
+    while (true) {
+        if (property->kind == ast::AssertionExprKind::Unary
+            && property->as<ast::UnaryAssertionExpr>().op == ast::UnaryAssertionOperator::Not) {
+            negated = !negated;
+            property = &property->as<ast::UnaryAssertionExpr>().expr;
+        } else if (property->kind == ast::AssertionExprKind::Simple
+                   && !property->as<ast::SimpleAssertionExpr>().repetition.has_value()
+                   && property->as<ast::SimpleAssertionExpr>().expr.kind
+                          == ast::ExpressionKind::AssertionInstance) {
+            property = &property->as<ast::SimpleAssertionExpr>()
+                            .expr.as<ast::AssertionInstanceExpression>()
+                            .body;
+        } else {
+            return property;
+        }
+    }
+}
+
+} // namespace
+
 bool ProcessTranslator::translateConcurrentAssertion(const ast::Statement& statement,
                                                      const ast::Scope& scope) {
     const auto& assertion = statement.as<ast::ConcurrentAssertionStatement>();
@@ -246,11 +272,14 @@ bool ProcessTranslator::translateConcurrentAssertion(const ast::Statement& state
         return refuse("this kind of concurrent assertion, such as restrict or cover sequence");
 
     // The clock and the disable condition around the property, a named property's among them,
-    // or else the scope's defaults (IEEE 1800 sections 16.14.5 and 16.15).
+    // or else the scope's defaults (IEEE 1800 sections 16.14.5 and 16.15); and whether a `not`
+    // around the whole turns it over.
     const ast::AssertionExpr* property = &assertion.propertySpec;
+    bool negated = false;
     const ast::TimingControl* clock = nullptr;
     const ast::Expression* disable = nullptr;
     while (true) {
+        property = withoutNegations(property, negated);
         if (property->kind == ast::AssertionExprKind::Clocking && clock == nullptr) {
             const auto& clocking = property->as<ast::ClockingAssertionExpr>();
             clock = &clocking.clocking;
@@ -259,13 +288,6 @@ bool ProcessTranslator::translateConcurrentAssertion(const ast::Statement& state
             const auto& disabled = property->as<ast::DisableIffAssertionExpr>();
             disable = &disabled.condition;
             property = &disabled.expr;
-        } else if (property->kind == ast::AssertionExprKind::Simple
-                   && !property->as<ast::SimpleAssertionExpr>().repetition.has_value()
-                   && property->as<ast::SimpleAssertionExpr>().expr.kind
-                          == ast::ExpressionKind::AssertionInstance) {
-            property = &property->as<ast::SimpleAssertionExpr>()
-                            .expr.as<ast::AssertionInstanceExpression>()
-                            .body;
         } else {
             break;
         }
@@ -284,6 +306,7 @@ bool ProcessTranslator::translateConcurrentAssertion(const ast::Statement& state
 
     // The booleans, each at its tick of an attempt.
     std::vector<PropertyTerm> terms;
+    bool negatedConsequent = false;
     if (property->kind == ast::AssertionExprKind::Binary) {
         const auto& binary = property->as<ast::BinaryAssertionExpr>();
         const bool overlapped = binary.op == ast::BinaryAssertionOperator::OverlappedImplication;
@@ -291,7 +314,8 @@ bool ProcessTranslator::translateConcurrentAssertion(const ast::Statement& state
             return refuse("this property operator; |-> and |=> are translated");
         const std::optional<std::uint32_t> end = flattenSequence(binary.left, 0, true, terms);
         if (!end.has_value()) return false;
-        if (!flattenSequence(binary.right, *end + (overlapped ? 0 : 1), false, terms).has_value())
+        const ast::AssertionExpr* consequent = withoutNegations(&binary.right, negatedConsequent);
+        if (!flattenSequence(*consequent, *end + (overlapped ? 0 : 1), false, terms).has_value())
             return false;
     } else if (!flattenSequence(*property, 0, false, terms).has_value()) {
         return false;
@@ -359,9 +383,6 @@ bool ProcessTranslator::translateConcurrentAssertion(const ast::Statement& state
         selectBlock(after);
         return true;
     };
-    const auto runAction = [&](const ast::Statement* action) {
-        return action == nullptr || translateStatement(*action);
-    };
     const auto reportFailure = [&] {
         if (assertion.ifFalse != nullptr) return translateStatement(*assertion.ifFalse);
         // With no action of its own, a failing assertion is an `$error` (IEEE 1800
@@ -375,6 +396,17 @@ bool ProcessTranslator::translateConcurrentAssertion(const ast::Statement& state
         emit(eir::Instruction::make(eir::Opcode::SysTask, {},
                                     eir::Operand::sysCall(addSysCall(std::move(report)))));
         return true;
+    };
+
+    // What becomes of an attempt that `condition` ends: where its property holds the pass action
+    // runs, but for a cover property's where it does so vacuously, and otherwise the fail action.
+    const auto conclude = [&](std::uint32_t condition, bool success, bool vacuous) {
+        if (success) {
+            return assertion.ifTrue == nullptr || (cover && vacuous)
+                   || when(condition, vacuous ? "assert-vacuous" : "assert-pass",
+                           [&] { return translateStatement(*assertion.ifTrue); });
+        }
+        return cover || when(condition, "assert-fail", reportFailure);
     };
 
     // Before the first tick: no attempt in flight, the clock as the run begins, and each history
@@ -482,20 +514,15 @@ bool ProcessTranslator::translateConcurrentAssertion(const ast::Statement& state
                 if (!value.has_value()) return false;
                 const std::uint32_t ok = holds(*value);
                 const std::uint32_t missed = binary(eir::Opcode::And, alive[age], inverse(ok));
-                if (antecedent) {
-                    // A vacuous success, which runs the pass action as any success does.
-                    if (!cover && assertion.ifTrue != nullptr
-                        && !when(missed, "assert-vacuous",
-                                 [&] { return runAction(assertion.ifTrue); }))
-                        return false;
-                } else if (!cover && !when(missed, "assert-fail", reportFailure)) {
-                    return false;
-                }
+                // An antecedent that does not match makes its implication hold, and a consequent,
+                // or a property of no implication, that does not match fails; `not` turns that
+                // over.
+                const bool success = (antecedent || negatedConsequent) != negated;
+                if (!conclude(missed, success, antecedent)) return false;
                 move(alive[age], binary(eir::Opcode::And, alive[age], ok));
             }
         }
-        if (age == length
-            && !when(alive[age], "assert-pass", [&] { return runAction(assertion.ifTrue); }))
+        if (age == length && !conclude(alive[age], negatedConsequent == negated, false))
             return false;
     }
     emit(eir::Instruction::make(eir::Opcode::Jump, {}, eir::Operand::block(update)));

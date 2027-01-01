@@ -347,6 +347,24 @@ jobs:
       - name: Test
         run: ctest --preset gcc-release
 
+      # The cocotb golden tests again with cocotb 1.9, in an environment of its own, as many
+      # testbenches have not moved to cocotb 2. Its VHPI layer disables and enables callbacks, which
+      # 2.1's never does, so nothing else here would notice that breaking. Seconds; it is a step of
+      # this job for the build it shares, which has both frontends.
+      - name: cocotb 1.9 golden tests
+        run: |
+          python3 -m venv .venv-cocotb-1.9
+          .venv-cocotb-1.9/bin/pip install --quiet \
+            -r tests/conformance/cocotb/requirements-1.9.txt
+          check() {
+            tests/golden/run-cocotb-check.sh build/gcc-release/bin/enzan \
+              .venv-cocotb-1.9/bin/python "$@"
+          }
+          check tests/golden/cocotb verilog
+          check tests/golden/vhdl/cocotb vhdl
+          check tests/golden/mixed/cocotb verilog
+          check tests/golden/mixed/cocotb vhdl
+
       # cocotb's own regression suite. It fails the job when a case passing.txt lists stops
       # passing, and the pass rate goes into the job summary so that it is tracked where the
       # run is.
