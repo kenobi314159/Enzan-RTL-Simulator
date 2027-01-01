@@ -167,13 +167,15 @@ std::optional<std::int64_t> foreignConstant(tree_t declaration) {
 /// `base` to the power `exponent` in 64 bits, which it leaves modulo 2**64 in `result` and returns
 /// true when it does not fit them.
 bool powerOverflows(std::int64_t base, std::int64_t exponent, std::int64_t& result) {
+    // By squaring, as an exponent may be as large as an integer is. The square of a base that has
+    // overflowed is a factor of the result, whose highest bit of the exponent is one.
     bool overflows = false;
     result = 1;
-    for (; exponent > 0; --exponent) {
-        // 0, 1 and -1 repeat themselves for ever, and a power of 0 modulo 2**64 stays there.
-        if (result == 0 || base == 1) break;
-        if (base == -1) return result = exponent % 2 == 0 ? 1 : -1, false;
-        overflows = __builtin_mul_overflow(result, base, &result) || overflows;
+    while (exponent > 0) {
+        if (exponent % 2 != 0)
+            overflows = __builtin_mul_overflow(result, base, &result) || overflows;
+        exponent /= 2;
+        if (exponent > 0) overflows = __builtin_mul_overflow(base, base, &base) || overflows;
     }
     return overflows;
 }

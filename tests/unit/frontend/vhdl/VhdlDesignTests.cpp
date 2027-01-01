@@ -2876,6 +2876,33 @@ end architecture;
         << transcript();
 }
 
+TEST_F(VhdlDesignTest, APowerOfAnyExponentIsComputedBeforeTheRun) {
+    // In as many steps as the exponent has bits. 3 to the power of 2**31 - 1 wraps to the inverse
+    // of 3, and its overflow is warned of as any other is.
+    const std::unique_ptr<enzan::eir::Design> design = translate(R"(
+entity tb is generic (e : natural := 2147483647); end entity;
+architecture a of tb is
+  constant odd : integer := (-1) ** e;
+  constant low : integer := (-2) ** 31;
+  constant wrapped : integer := 3 ** e;
+begin
+  process begin
+    report integer'image(odd) & " " & integer'image(low) & " " & integer'image(wrapped);
+    wait;
+  end process;
+end architecture;
+)",
+                                                                 "tb");
+    ASSERT_NE(design, nullptr) << transcript();
+    ASSERT_EQ(consumer.received.size(), 1U) << transcript();
+    EXPECT_NE(consumer.received[0].message.find("overflows"), std::string::npos) << transcript();
+
+    Simulation simulation(std::move(*design), "tb");
+    ASSERT_TRUE(simulation.ready()) << simulation.messages().front();
+    simulation.run();
+    EXPECT_EQ(simulation.messages(), std::vector<std::string>({"-1 -2147483648 -1431655765"}));
+}
+
 TEST_F(VhdlDesignTest, SlicesOfAGenericRunningBothWaysAreRefused) {
     EXPECT_EQ(translate(R"(
 entity holder is
