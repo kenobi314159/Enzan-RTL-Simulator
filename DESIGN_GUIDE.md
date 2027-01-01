@@ -2071,6 +2071,9 @@ mistranslated:
   `fork`, `highz` strengths, resistive and bidirectional switches, the module paths 5.1 refuses, net
   aliases, a procedural `assign` or `force` of part of an object, and the concurrent assertions
   5.1 refuses.
+- A part-select from a variable position below its vector's lowest bit. It is the exception to being
+  refused: it reads X and writes nothing at all, where IEEE 1800 section 11.5.1 keeps the bits that
+  are in range.
 - VHDL access types beyond what `std.textio` needs, protected types and configuration declarations.
 - VHDL's `'path_name` and `'instance_name` other than in a message or a `write`, and of what a
   package or a subprogram declares or of an instance's label.

@@ -47,6 +47,9 @@ keyword, such as `logic`, `bit`, `int` or `final`, which then has to be renamed.
 - An event control whose expression reads a variable local to the process or subprogram, or has a
   side effect.
 - A net declaration delay on an `inout` port, or combined with a module path delay.
+- A part-select that starts below its vector's lowest bit. With a constant position it is refused;
+  with a variable one, as `v[i -: 8]` has where `i` is under 7, it reads X and writes nothing,
+  where the bits that are in range should be kept.
 - `trireg`, `interconnect`, user-defined nettypes, `highz` strengths, and the resistive and
   bidirectional switches.
 - Most system functions beyond those above; any slang computes while analysing works too.
