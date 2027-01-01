@@ -89,6 +89,8 @@ Enzan reads VHDL of IEEE 1076-1993, 2000, 2002, 2008 and 2019, as `--std` says, 
   and OSVVM are built on.
 - Values whose length only the run knows, beyond the strings of a subprogram and slices assigned,
   concatenated for it, written or shown as digits, or given to a reduction operator.
+- `/`, `rem` and `mod` of a `numeric_std` vector and an integer that only the run knows; by a
+  constant, and of two vectors, they work.
 - `'path_name` and `'instance_name` anywhere but a message or a `write`, or of what a package or a
   subprogram declares.
 

@@ -78,7 +78,8 @@ if(ENZAN_VHDL_REFERENCE_SIMULATOR)
                    "${CMAKE_CURRENT_SOURCE_DIR}/scalar_bounds.vhd")
 endif()
 
-# Division by zero must stop at the operation for integers, reals and physical values.
+# Division by zero must stop at the operation for integers, reals, physical values and
+# numeric_std's vectors.
 if(ENZAN_VHDL_REFERENCE_SIMULATOR)
   add_test(NAME golden.vhdl.division_errors.differential
            COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/run-division-errors.sh" $<TARGET_FILE:enzan>
@@ -133,6 +134,9 @@ enzan_add_vhdl_golden_test(unrolled)
 
 # numeric_std's shifts by run-time amounts, which assign slices of run-time lengths.
 enzan_add_vhdl_golden_test(shifts)
+
+# numeric_std's and numeric_bit's division, rem and mod by divisors known only at run time.
+enzan_add_vhdl_golden_test(vector_division)
 
 # Reals: generics, signals, arithmetic, comparisons and conversions.
 enzan_add_vhdl_golden_test(reals)

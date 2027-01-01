@@ -9,7 +9,7 @@ trap 'rm -rf "$workdir"' EXIT
 cd "$workdir"
 "$ghdl" -a --std=08 "$source"
 "$ghdl" -e --std=08 tb
-for choice in 0 1 2 3 4 5; do
+for choice in 0 1 2 3 4 5 6 7; do
     if "$enzan" --top tb "-Gchoice=$choice" "$source" >enzan.out 2>&1; then
         printf 'Enzan accepted zero divisor in case %s\n' "$choice" >&2
         exit 1

@@ -693,4 +693,77 @@ BodyTranslator::NativeResult BodyTranslator::resizeNative(tree_t call, const Val
                            .layout = layout}};
 }
 
+std::optional<bool> BodyTranslator::nativeDivision(tree_t call, tree_t declaration) {
+    const std::string_view name = istr(tree_ident2(declaration));
+    const bool logic = name.starts_with("IEEE.NUMERIC_STD.DIVMOD");
+    if (!logic && !name.starts_with("IEEE.NUMERIC_BIT.DIVMOD")) return std::nullopt;
+    const std::optional<std::vector<tree_t>> actuals = actualsOf(call, declaration);
+    if (!actuals) return false;
+    if (actuals->size() != 4) return fail(call, "this division");
+
+    const auto codes =
+        static_cast<std::uint32_t>(logic ? eir::Encoding::VhdlLogic : eir::Encoding::VhdlBit);
+    const std::optional<Value> numerator = expression((*actuals)[0]);
+    const std::optional<Value> denominator = expression((*actuals)[1]);
+    const std::optional<Place> quotient = place((*actuals)[2]);
+    const std::optional<Place> remainder = place((*actuals)[3]);
+    if (!numerator || !denominator || !quotient || !remainder) return false;
+
+    const std::uint32_t width =
+        std::max(numerator->type.bitWidth(), denominator->type.bitWidth()) / 8;
+    const eir::Type type = eir::Type::bits(width, false, true);
+    // `bits` in as many bits as `to` has, zeros above those it has now.
+    const auto resized = [&](std::uint32_t bits, std::uint32_t from, const eir::Type& to) {
+        if (from == to.bitWidth()) return bits;
+        const std::uint32_t reg = newRegister(to);
+        emit(eir::Instruction::make(to.bitWidth() > from ? eir::Opcode::Extend
+                                                         : eir::Opcode::Truncate,
+                                    eir::Operand::reg(reg), eir::Operand::reg(bits)));
+        return reg;
+    };
+    const auto operand = [&](const Value& vector) {
+        const std::uint32_t elements = vector.type.bitWidth() / 8;
+        const std::uint32_t reg = newRegister(eir::Type::bits(elements, false, true));
+        emit(eir::Instruction::make(eir::Opcode::Present, eir::Operand::reg(reg),
+                                    eir::Operand::reg(vector.reg), eir::Operand::immediate(codes)));
+        return resized(reg, elements, type);
+    };
+    const std::uint32_t left = operand(*numerator);
+    const std::uint32_t right = operand(*denominator);
+
+    // A division by zero stops the run, as the package's body does: it reports the zero and then
+    // indexes past the quotient.
+    const std::uint32_t isZero = newRegister(eir::Type::bits(1, false, true));
+    emit(eir::Instruction::make(eir::Opcode::Equal, eir::Operand::reg(isZero),
+                                eir::Operand::reg(right),
+                                eir::Operand::reg(constant(0, type, nullptr).reg)));
+    const std::uint32_t byZero = newBlock("divide-by-zero");
+    const std::uint32_t divide = newBlock("divide");
+    emit(eir::Instruction::make(eir::Opcode::BranchIf, {}, eir::Operand::reg(isZero),
+                                eir::Operand::block(byZero), eir::Operand::block(divide)));
+    selectBlock(byZero);
+    failAtRun(call, "division by zero");
+    jump(divide);
+
+    selectBlock(divide);
+    const auto assign = [&](eir::Opcode opcode, const Place& target) {
+        const std::uint32_t bits = newRegister(type);
+        emit(eir::Instruction::make(opcode, eir::Operand::reg(bits), eir::Operand::reg(left),
+                                    eir::Operand::reg(right)));
+        const eir::Type elements =
+            eir::Type::bits(target.layout.storage.bitWidth() / 8, false, true);
+        const std::uint32_t result = newRegister(target.layout.storage);
+        emit(eir::Instruction::make(eir::Opcode::Encode, eir::Operand::reg(result),
+                                    eir::Operand::reg(resized(bits, width, elements)),
+                                    eir::Operand::immediate(codes), eir::Operand::immediate(0)));
+        assignVariable(target, Value{.reg = result,
+                                     .type = target.layout.storage,
+                                     .vhdlType = nullptr,
+                                     .layout = target.layout});
+    };
+    assign(eir::Opcode::Divide, *quotient);
+    assign(eir::Opcode::Modulo, *remainder);
+    return true;
+}
+
 } // namespace enzan::frontend::vhdl

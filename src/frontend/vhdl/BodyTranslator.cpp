@@ -2426,6 +2426,7 @@ bool BodyTranslator::procedureCall(tree_t statement) {
     tree_t declaration = tree_ref(statement);
     if (const std::optional<bool> native = nativeProcedure(statement, declaration)) return *native;
     if (!tree_has_ident2(declaration)) return fail(statement, "this predefined procedure");
+    if (const std::optional<bool> divided = nativeDivision(statement, declaration)) return *divided;
     ident_t name = tree_ident2(declaration);
 
     // `std.env.stop` and `std.env.finish` end the simulation; a status is not acted on yet.
