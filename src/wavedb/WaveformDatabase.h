@@ -79,6 +79,42 @@ struct Sample {
     bool anyUnknown = false;
 };
 
+/// What several ranges of bits do between them in each column of a stretch of time, for a row that
+/// shows them joined: it changes where any of them does, and has a value where all of them have.
+///
+/// Each is added by `WaveformDatabase::merge` or `addConstant`, and `finish` then summarises the
+/// row. What one costs is bounded by its changes in the range rather than by the columns, since a
+/// group of a whole scope has thousands of them and most change far less often than once a pixel.
+class MergedColumns {
+public:
+    /// The columns partition `[from, to)` as `WaveformDatabase::sample`'s do.
+    MergedColumns(runtime::SimTime from, runtime::SimTime to, std::size_t columns);
+
+    /// Adds bits that hold one value at every time.
+    void addConstant(bool unknown);
+
+    /// Summarises the row into `out`, one entry a column. Its `changeIndex` is always `NoChange`,
+    /// since no one signal's change is the row's.
+    void finish(std::span<Sample> out) const;
+
+private:
+    friend class WaveformDatabase;
+
+    /// Where each column starts, and after the last of them `to`.
+    std::vector<runtime::SimTime> edges;
+
+    std::vector<std::uint64_t> transitions;
+
+    /// Whether the value at a column's start may differ from the one at the start of the column
+    /// before it.
+    std::vector<std::uint8_t> boundary;
+
+    /// By how much the number of parts unknown somewhere in a column, and of those with no value
+    /// at its start, differ from the column before.
+    std::vector<std::int64_t> unknownSteps;
+    std::vector<std::int64_t> missingSteps;
+};
+
 /// One recorded value change, as `changesIn` returns it.
 struct Change {
     runtime::SimTime time = 0;
@@ -363,6 +399,13 @@ public:
     void sample(std::uint32_t recordIndex, runtime::SimTime from, runtime::SimTime to,
                 std::uint32_t highBit, std::uint32_t lowBit, std::span<Sample> out) const;
 
+    /// Adds bits `[lowBit, highBit]` of the signal to a row merged from several.
+    ///
+    /// The row is then summarised as though `sample` had summarised each part and the summaries
+    /// had been joined column by column.
+    void merge(std::uint32_t recordIndex, std::uint32_t highBit, std::uint32_t lowBit,
+               MergedColumns& into) const;
+
     // --- memory accounting -------------------------------------------------
 
     /// Bytes of value payload currently in memory.
@@ -428,6 +471,15 @@ private:
 
     [[nodiscard]] SignalStore& storeAt(std::uint32_t recordIndex);
     [[nodiscard]] const SignalStore& storeAt(std::uint32_t recordIndex) const;
+
+    /// Whether bits `[lowBit, highBit]` held the same value after both changes.
+    [[nodiscard]] bool rangeEquals(std::uint32_t recordIndex, std::uint64_t left,
+                                   std::uint64_t right, std::uint32_t highBit,
+                                   std::uint32_t lowBit) const;
+
+    /// Whether bits `[lowBit, highBit]` had an X or Z among them after the change.
+    [[nodiscard]] bool rangeUnknown(std::uint32_t recordIndex, std::uint64_t change,
+                                    std::uint32_t highBit, std::uint32_t lowBit) const;
 
     /// Returns the values of one change, loading its chunk if it was spilled.
     [[nodiscard]] std::span<const eir::Word> valueWordsOf(const SignalStore& store,

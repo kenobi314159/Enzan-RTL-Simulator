@@ -38,6 +38,18 @@ constexpr std::uint64_t BytesPerWord = sizeof(eir::Word);
 /// bound worth eight lines of explanation is worth a name.
 [[maybe_unused]] constexpr std::size_t MaxSampleColumns = 1U << 20U;
 
+/// Where `column` of the `columns` that partition `[from, to)` starts.
+///
+/// The rounding remainder is spread across them, so that the last column ends exactly at `to`.
+/// Accumulating a truncated width instead would leave the right-hand edge of a zoomed-out view
+/// short by up to one column.
+constexpr runtime::SimTime columnStart(runtime::SimTime from, runtime::SimTime to,
+                                       std::uint64_t columns, std::uint64_t column) {
+    const runtime::SimTime span = (to - from) / columns;
+    const runtime::SimTime remainder = (to - from) % columns;
+    return from + (span * column) + ((remainder * column) / columns);
+}
+
 } // namespace
 
 WaveformDatabase::WaveformDatabase(DatabaseOptions databaseOptions)
@@ -590,6 +602,37 @@ void WaveformDatabase::changesIn(std::uint32_t recordIndex, runtime::SimTime fro
     }
 }
 
+bool WaveformDatabase::rangeEquals(std::uint32_t recordIndex, std::uint64_t left,
+                                   std::uint64_t right, std::uint32_t highBit,
+                                   std::uint32_t lowBit) const {
+    const SignalStore& store = storeAt(recordIndex);
+    const auto compare = [&](eir::ConstBitRef a) {
+        const eir::ConstBitRef b(valueWordsOf(store, right, recordIndex).data(), store.info.width);
+        for (std::uint32_t bit = lowBit; bit <= highBit; ++bit) {
+            if (a.get(bit) != b.get(bit)) return false;
+        }
+        return true;
+    };
+
+    // Reading the right value may bring its chunk back, which under a small budget may send the
+    // left one's out, so a value in another chunk is copied first.
+    if (left / options.chunkCapacity != right / options.chunkCapacity)
+        return compare(valueOfChange(recordIndex, left).ref());
+    return compare(
+        eir::ConstBitRef(valueWordsOf(store, left, recordIndex).data(), store.info.width));
+}
+
+bool WaveformDatabase::rangeUnknown(std::uint32_t recordIndex, std::uint64_t change,
+                                    std::uint32_t highBit, std::uint32_t lowBit) const {
+    const SignalStore& store = storeAt(recordIndex);
+    const eir::ConstBitRef value(valueWordsOf(store, change, recordIndex).data(), store.info.width);
+    for (std::uint32_t bit = lowBit; bit <= highBit; ++bit) {
+        const eir::Logic logic = value.get(bit);
+        if (logic == eir::Logic::Unknown || logic == eir::Logic::HighZ) return true;
+    }
+    return false;
+}
+
 void WaveformDatabase::sample(std::uint32_t recordIndex, runtime::SimTime from, runtime::SimTime to,
                               std::uint32_t highBit, std::uint32_t lowBit,
                               std::span<Sample> out) const {
@@ -612,22 +655,10 @@ void WaveformDatabase::sample(std::uint32_t recordIndex, runtime::SimTime from, 
     // So each column's count and unknown flag are recomputed from the values, and everything
     // else it worked out is kept.
     const auto sliceEquals = [&](std::uint64_t left, std::uint64_t right) {
-        const eir::ConstBitRef a(valueWordsOf(store, left, recordIndex).data(), store.info.width);
-        const eir::ConstBitRef b(valueWordsOf(store, right, recordIndex).data(), store.info.width);
-        for (std::uint32_t bit = lowBit; bit <= highBit; ++bit) {
-            if (a.get(bit) != b.get(bit)) return false;
-        }
-        return true;
+        return rangeEquals(recordIndex, left, right, highBit, lowBit);
     };
-
     const auto sliceUnknown = [&](std::uint64_t change) {
-        const eir::ConstBitRef value(valueWordsOf(store, change, recordIndex).data(),
-                                     store.info.width);
-        for (std::uint32_t bit = lowBit; bit <= highBit; ++bit) {
-            const eir::Logic logic = value.get(bit);
-            if (logic == eir::Logic::Unknown || logic == eir::Logic::HighZ) return true;
-        }
-        return false;
+        return rangeUnknown(recordIndex, change, highBit, lowBit);
     };
 
     for (Sample& column : out) {
@@ -683,14 +714,8 @@ void WaveformDatabase::sample(std::uint32_t recordIndex, runtime::SimTime from, 
 
     const SignalStore& store = storeAt(recordIndex);
 
-    // Columns partition [from, to) evenly, with the rounding remainder spread across them so
-    // that the last column ends exactly at `to`. Accumulating a truncated width instead would
-    // leave the right-hand edge of a zoomed-out view short by up to one column.
-    const std::uint64_t columns = out.size();
-    const runtime::SimTime span = (to - from) / columns;
-    const runtime::SimTime remainder = (to - from) % columns;
     const auto edgeAt = [&](std::uint64_t column) {
-        return from + (span * column) + ((remainder * column) / columns);
+        return columnStart(from, to, out.size(), column);
     };
 
     // The columns are scanned in increasing time, so each binary search starts where the last
@@ -723,6 +748,120 @@ void WaveformDatabase::sample(std::uint32_t recordIndex, runtime::SimTime from, 
 
         searchFrom = beforeEnd;
     }
+}
+
+MergedColumns::MergedColumns(runtime::SimTime from, runtime::SimTime to, std::size_t columns)
+    : edges(columns + 1),
+      transitions(columns, 0),
+      boundary(columns, 0),
+      unknownSteps(columns + 1, 0),
+      missingSteps(columns + 1, 0) {
+    ENZAN_ASSERT(from < to, "a sampled range must cover some time");
+    ENZAN_ASSERT(columns > 0, "sampling needs somewhere to put the result");
+    for (std::size_t column = 0; column < columns; ++column)
+        edges[column] = columnStart(from, to, columns, column);
+    edges[columns] = to;
+}
+
+void MergedColumns::addConstant(bool unknown) {
+    if (unknown) ++unknownSteps.front();
+}
+
+void MergedColumns::finish(std::span<Sample> out) const {
+    ENZAN_ASSERT(out.size() == transitions.size(), "a summary has one entry a column");
+
+    std::int64_t unknown = 0;
+    std::int64_t missing = 0;
+    std::uint64_t run = 0;
+    for (std::size_t column = 0; column < out.size(); ++column) {
+        unknown += unknownSteps[column];
+        missing += missingSteps[column];
+        if (boundary[column] != 0) ++run;
+        out[column] = Sample{
+            .startTime = edges[column],
+            .transitions = transitions[column],
+            .changeIndex = NoChange,
+            .valueRun = missing > 0 ? NoChange : run,
+            .anyUnknown = unknown > 0,
+        };
+    }
+}
+
+void WaveformDatabase::merge(std::uint32_t recordIndex, std::uint32_t highBit, std::uint32_t lowBit,
+                             MergedColumns& into) const {
+    const SignalStore& store = storeAt(recordIndex);
+    ENZAN_ASSERT(lowBit <= highBit, "a bit range runs from low to high");
+    ENZAN_ASSERT(highBit < store.info.width, "a bit range must lie inside the signal");
+
+    const std::size_t columns = into.transitions.size();
+    const auto addSpan = [](std::vector<std::int64_t>& steps, std::size_t first, std::size_t end) {
+        if (first >= end) return;
+        ++steps[first];
+        --steps[end];
+    };
+
+    const auto after = std::upper_bound(store.times.begin(), store.times.end(), into.edges.front());
+    const auto beforeEnd = std::lower_bound(after, store.times.end(), into.edges.back());
+    const auto low = static_cast<std::uint64_t>(after - store.times.begin());
+    const auto high = static_cast<std::uint64_t>(beforeEnd - store.times.begin());
+
+    // Busier than the columns can show: summarised a column at a time, which bounds the work.
+    if (high - low > columns) {
+        std::vector<Sample> part(columns);
+        sample(recordIndex, into.edges.front(), into.edges.back(), highBit, lowBit, part);
+        for (std::size_t column = 0; column < columns; ++column) {
+            into.transitions[column] += part[column].transitions;
+            if (part[column].anyUnknown) addSpan(into.unknownSteps, column, column + 1);
+            if (part[column].valueRun == NoChange) addSpan(into.missingSteps, column, column + 1);
+            if (column > 0 && part[column].valueRun != part[column - 1].valueRun)
+                into.boundary[column] = 1;
+        }
+        return;
+    }
+
+    const bool whole = lowBit == 0 && highBit + 1 == store.info.width;
+    const auto unknownAt = [&](std::uint64_t change) {
+        if (whole) {
+            return store.unknownPrefix[static_cast<std::size_t>(change) + 1]
+                   > store.unknownPrefix[static_cast<std::size_t>(change)];
+        }
+        return rangeUnknown(recordIndex, change, highBit, lowBit);
+    };
+
+    // The value in effect at the left edge, if there is one, and the column it is first seen in.
+    bool held = low > 0;
+    bool unknown = held && unknownAt(low - 1);
+    std::size_t since = 0;
+    if (!held && low == high) {
+        addSpan(into.missingSteps, 0, columns);
+        return;
+    }
+
+    auto searchFrom = into.edges.begin();
+    for (std::uint64_t change = low; change < high; ++change) {
+        const runtime::SimTime time = store.times[static_cast<std::size_t>(change)];
+
+        // The first column starting at the change or after it: the first to start with its value.
+        const auto next = std::lower_bound(searchFrom, into.edges.end() - 1, time);
+        searchFrom = next;
+        const auto starts = static_cast<std::size_t>(next - into.edges.begin());
+        const bool onEdge = starts < columns && *next == time;
+
+        if (!held) addSpan(into.missingSteps, 0, starts);
+
+        // A change that moved none of these bits leaves the value there was.
+        if (held && !whole && rangeEquals(recordIndex, change - 1, change, highBit, lowBit))
+            continue;
+
+        if (!onEdge) ++into.transitions[starts - 1];
+        if (starts > 0 && starts < columns) into.boundary[starts] = 1;
+
+        if (unknown) addSpan(into.unknownSteps, since, starts);
+        held = true;
+        unknown = unknownAt(change);
+        since = onEdge ? starts : starts - 1;
+    }
+    if (unknown) addSpan(into.unknownSteps, since, columns);
 }
 
 std::uint64_t WaveformDatabase::indexBytes() const noexcept {
