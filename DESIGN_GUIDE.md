@@ -1370,6 +1370,9 @@ between repaints, and the canvas moves the pixels it has by a distance measured 
 itself. Anything the geometry cannot account for repaints instead: traces beside the wrong names
 would be a window that looks plausible and lies.
 
+**Drawing MUST NOT take the time the run needs.** While a run goes on, the window redraws the waves
+no more often than keeps drawing to a fraction of its time, and at least about once a second.
+
 Required features: multiple named cursors, cursor locking, zoom and pan, grouping, extracting a bit
 range into its own row, and a radix per row — hexadecimal for multi-bit values by default, a line
 high or low for one bit, and ASCII, in which a byte with an X or Z bit is U+FFFD rather than a known

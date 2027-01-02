@@ -271,6 +271,8 @@ MainWindow::MainWindow(KernelSession& kernelSession, const Theme& initialTheme,
     connect(session, &KernelSession::objectsReceived, this, &MainWindow::onObjectsReceived);
     connect(session, &KernelSession::runStateChanged, this, &MainWindow::onRunStateChanged);
     connect(session, &KernelSession::wavesChanged, this, &MainWindow::onWavesChanged);
+    wavesPause.setSingleShot(true);
+    connect(&wavesPause, &QTimer::timeout, this, &MainWindow::onWavesPauseOver);
     connect(session, &KernelSession::wavesCleared, this, &MainWindow::onWavesCleared);
     connect(session, &KernelSession::detached, this, &MainWindow::onDetached);
     connect(session, &KernelSession::requestFailed, this, &MainWindow::onRequestFailed);
@@ -1038,9 +1040,32 @@ void MainWindow::onRunStateChanged() {
 }
 
 void MainWindow::onWavesChanged() {
+    if (wavesPause.isActive()) {
+        wavesWaiting = true;
+    } else {
+        showWaves();
+    }
+}
+
+void MainWindow::showWaves() {
+    wavesWaiting = false;
+    wavesShown.start();
     waveView->extentChanged();
     waveModel->refreshValues();
     objectsModel->refreshValues();
+
+    // Goes off once the painting this asked for is done, which says what showing them took.
+    wavesBeingShown = true;
+    wavesPause.start(0);
+}
+
+void MainWindow::onWavesPauseOver() {
+    if (std::exchange(wavesBeingShown, false)) {
+        const qint64 pause = std::min(WavesPauseShare * wavesShown.elapsed(), WavesPauseMost);
+        wavesPause.start(static_cast<int>(pause));
+    } else if (wavesWaiting) {
+        showWaves();
+    }
 }
 
 void MainWindow::onWavesCleared() {
