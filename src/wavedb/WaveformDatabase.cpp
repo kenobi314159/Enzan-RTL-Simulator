@@ -6,11 +6,13 @@
 #include "eir/BitOps.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstring>
 #include <functional>
 #include <iterator>
+#include <numeric>
 #include <queue>
 #include <string>
 #include <utility>
@@ -65,8 +67,8 @@ std::uint32_t WaveformDatabase::addSignal(std::uint32_t signalIndex, std::string
                                           std::uint32_t width) {
     ENZAN_ASSERT(width > 0, "a recorded signal must have at least one bit");
 
-    const auto existing = indexBySignal.find(signalIndex);
-    if (existing != indexBySignal.end()) return existing->second;
+    if (const std::uint32_t existing = recordIndexOf(signalIndex); existing != NotRecorded)
+        return existing;
 
     const auto recordIndex = static_cast<std::uint32_t>(signalList.size());
 
@@ -75,9 +77,11 @@ std::uint32_t WaveformDatabase::addSignal(std::uint32_t signalIndex, std::string
     store.info.path = std::move(path);
     store.info.width = width;
     store.valueWords = eir::storageWordsFor(width);
+    store.capacityBits = std::uint64_t{options.chunkCapacity} * width;
     signalList.push_back(std::move(store));
 
-    indexBySignal.emplace(signalIndex, recordIndex);
+    if (signalIndex >= indexBySignal.size()) indexBySignal.resize(signalIndex + 1, NotRecorded);
+    indexBySignal[signalIndex] = recordIndex;
     return recordIndex;
 }
 
@@ -86,8 +90,7 @@ const RecordedSignal& WaveformDatabase::signal(std::uint32_t recordIndex) const 
 }
 
 std::uint32_t WaveformDatabase::recordIndexOf(std::uint32_t signalIndex) const {
-    const auto found = indexBySignal.find(signalIndex);
-    return found == indexBySignal.end() ? NotRecorded : found->second;
+    return signalIndex < indexBySignal.size() ? indexBySignal[signalIndex] : NotRecorded;
 }
 
 WaveformDatabase::SignalStore& WaveformDatabase::storeAt(std::uint32_t recordIndex) {
@@ -100,10 +103,6 @@ const WaveformDatabase::SignalStore& WaveformDatabase::storeAt(std::uint32_t rec
     return signalList[recordIndex];
 }
 
-std::uint64_t WaveformDatabase::chunkBytes(const SignalStore& store) const noexcept {
-    return std::uint64_t{options.chunkCapacity} * store.valueWords * BytesPerWord;
-}
-
 void WaveformDatabase::append(std::uint32_t recordIndex, runtime::SimTime time,
                               eir::ConstBitRef value) {
     SignalStore& store = storeAt(recordIndex);
@@ -113,28 +112,84 @@ void WaveformDatabase::append(std::uint32_t recordIndex, runtime::SimTime time,
 
     const std::uint64_t changeIndex = store.times.size();
     const auto chunkIndex = static_cast<std::uint32_t>(changeIndex / options.chunkCapacity);
+    const std::uint64_t within = changeIndex % options.chunkCapacity;
 
     if (chunkIndex == store.chunks.size()) store.chunks.emplace_back();
 
     Chunk& chunk = store.chunks[chunkIndex];
     ENZAN_ASSERT(chunk.resident, "the chunk being filled is never spilled");
 
-    chunk.values.insert(chunk.values.end(), value.aval(), value.aval() + store.valueWords);
-    residentBytes += std::uint64_t{store.valueWords} * BytesPerWord;
+    if (store.packed()) {
+        appendPacked(store, chunk, within, value);
+    } else {
+        chunk.values.insert(chunk.values.end(), value.aval(), value.aval() + store.valueWords);
+        residentBytes += std::uint64_t{store.valueWords} * BytesPerWord;
+    }
 
-    store.times.push_back(time);
-    store.unknownPrefix.push_back(store.unknownPrefix.back() + (value.hasUnknown() ? 1U : 0U));
+    store.times.append(time, value.hasUnknown());
 
     latest = std::max(time, latest);
 
     // Sealing the chunk is what makes it a candidate for eviction, so it is also the moment
     // the budget can first be met by spilling something.
-    if (chunk.values.size() == std::size_t{options.chunkCapacity} * store.valueWords) {
+    if (within + 1 == options.chunkCapacity) {
+        chunk.values.insert(chunk.values.end(), chunk.unknownPlanes.begin(),
+                            chunk.unknownPlanes.end());
+        chunk.unknownPlanes = {};
+        chunk.values.shrink_to_fit();
+        chunk.sealedWords = static_cast<std::uint32_t>(chunk.values.size());
+
         residentChunks.emplace_front(recordIndex, chunkIndex);
         chunk.lruPosition = residentChunks.begin();
         chunk.evictable = true;
         enforceBudget();
     }
+}
+
+void WaveformDatabase::appendPacked(const SignalStore& store, Chunk& chunk, std::uint64_t within,
+                                    eir::ConstBitRef value) {
+    // A reader's copy of the chunk lacks the value.
+    if (chunk.isUnpacked) dropUnpacked(chunk);
+
+    const std::uint32_t width = store.info.width;
+    const std::uint64_t bit = within * width;
+    const std::size_t words = eir::wordsFor(static_cast<std::uint32_t>(bit + width));
+    const auto put = [&](std::vector<eir::Word>& run, eir::Word plane) {
+        residentBytes += (words - run.size()) * BytesPerWord;
+        run.resize(words, 0);
+        const auto shift = static_cast<unsigned>(bit % eir::BitsPerWord);
+        run[bit / eir::BitsPerWord] |= plane << shift;
+        if (shift + width > eir::BitsPerWord)
+            run[(bit / eir::BitsPerWord) + 1] |= plane >> (eir::BitsPerWord - shift);
+    };
+    put(chunk.values, value.aval()[0]);
+    if (value.bval()[0] != 0 || !chunk.unknownPlanes.empty())
+        put(chunk.unknownPlanes, value.bval()[0]);
+}
+
+std::pair<eir::Word, eir::Word> WaveformDatabase::packedValue(const SignalStore& store,
+                                                              const Chunk& chunk,
+                                                              std::uint64_t within) noexcept {
+    const std::uint32_t width = store.info.width;
+    const std::uint64_t bit = within * width;
+    const auto shift = static_cast<unsigned>(bit % eir::BitsPerWord);
+    const eir::Word mask = (eir::Word{1} << width) - 1;
+    const auto take = [&](const eir::Word* run) {
+        eir::Word plane = run[bit / eir::BitsPerWord] >> shift;
+        if (shift + width > eir::BitsPerWord)
+            plane |= run[(bit / eir::BitsPerWord) + 1] << (eir::BitsPerWord - shift);
+        return plane & mask;
+    };
+
+    eir::Word unknown = 0;
+    if (chunk.sealedWords != 0) {
+        // Sealed with the unknown planes' run or without, which the length says.
+        const std::uint64_t known = (store.capacityBits + eir::BitsPerWord - 1) / eir::BitsPerWord;
+        if (chunk.sealedWords > known) unknown = take(chunk.values.data() + known);
+    } else if (!chunk.unknownPlanes.empty()) {
+        unknown = take(chunk.unknownPlanes.data());
+    }
+    return {take(chunk.values.data()), unknown};
 }
 
 void WaveformDatabase::setLatestTime(runtime::SimTime time) noexcept {
@@ -149,7 +204,7 @@ runtime::SimTime WaveformDatabase::timeOfChange(std::uint32_t recordIndex,
                                                 std::uint64_t changeIndex) const {
     const SignalStore& store = storeAt(recordIndex);
     ENZAN_ASSERT(changeIndex < store.times.size(), "no such value change");
-    return store.times[static_cast<std::size_t>(changeIndex)];
+    return store.times[changeIndex];
 }
 
 eir::BitVector WaveformDatabase::valueOfChange(std::uint32_t recordIndex,
@@ -157,8 +212,49 @@ eir::BitVector WaveformDatabase::valueOfChange(std::uint32_t recordIndex,
     const SignalStore& store = storeAt(recordIndex);
     ENZAN_ASSERT(changeIndex < store.times.size(), "no such value change");
 
+    if (store.packed()) {
+        // Taken from the packed chunk, which one value is no reason to unpack.
+        const auto chunkIndex = static_cast<std::uint32_t>(changeIndex / options.chunkCapacity);
+        hold(recordIndex, chunkIndex);
+        const auto [known, unknown] =
+            packedValue(store, store.chunks[chunkIndex], changeIndex % options.chunkCapacity);
+        const std::array<eir::Word, 2> planes{known, unknown};
+        return eir::BitVector::from(eir::ConstBitRef(planes.data(), store.info.width));
+    }
+
     const std::span<const eir::Word> words = valueWordsOf(store, changeIndex, recordIndex);
     return eir::BitVector::from(eir::ConstBitRef(words.data(), store.info.width));
+}
+
+void WaveformDatabase::copyChanges(std::uint32_t recordIndex, std::uint64_t first,
+                                   std::uint64_t end, std::vector<runtime::SimTime>& times,
+                                   std::vector<eir::Word>& values) const {
+    const SignalStore& store = storeAt(recordIndex);
+    ENZAN_ASSERT(first <= end && end <= store.times.size(), "a range must lie inside the changes");
+
+    times.reserve(times.size() + (end - first));
+    values.reserve(values.size() + ((end - first) * store.valueWords));
+    for (std::uint64_t change = first; change < end; ++change) times.push_back(store.times[change]);
+
+    for (std::uint64_t change = first; change < end;) {
+        const auto chunkIndex = static_cast<std::uint32_t>(change / options.chunkCapacity);
+        const std::uint64_t chunkStart = std::uint64_t{chunkIndex} * options.chunkCapacity;
+        const std::uint64_t until = std::min(end, chunkStart + options.chunkCapacity);
+        hold(recordIndex, chunkIndex);
+        const Chunk& chunk = store.chunks[chunkIndex];
+        if (store.packed()) {
+            for (; change < until; ++change) {
+                const auto [known, unknown] = packedValue(store, chunk, change - chunkStart);
+                values.push_back(known);
+                values.push_back(unknown);
+            }
+        } else {
+            const eir::Word* const words = chunk.values.data();
+            values.insert(values.end(), words + ((change - chunkStart) * store.valueWords),
+                          words + ((until - chunkStart) * store.valueWords));
+            change = until;
+        }
+    }
 }
 
 std::optional<eir::BitVector> WaveformDatabase::valueAt(std::uint32_t recordIndex,
@@ -208,8 +304,8 @@ std::uint64_t WaveformDatabase::nearestChange(std::uint32_t recordIndex,
     if (later == NoChange) return earlier;
     if (earlier == NoChange) return later;
 
-    const runtime::SimTime forward = store.times[static_cast<std::size_t>(later)] - time;
-    const runtime::SimTime backward = time - store.times[static_cast<std::size_t>(earlier)];
+    const runtime::SimTime forward = store.times[later] - time;
+    const runtime::SimTime backward = time - store.times[earlier];
     return backward <= forward ? earlier : later;
 }
 
@@ -384,7 +480,7 @@ SearchResult WaveformDatabase::nextTimeHolding(std::span<const SearchTerm> terms
             const std::size_t index = pending.top().second;
             pending.pop();
 
-            const std::vector<runtime::SimTime>& times = cursor.store->times;
+            const ChangeIndex& times = cursor.store->times;
             while (cursor.next < times.size() && times[cursor.next] == time) {
                 ++cursor.next;
                 ++examined;
@@ -450,7 +546,7 @@ SearchResult WaveformDatabase::previousTimeHolding(std::span<const SearchTerm> t
             const std::size_t index = pending.top().second;
             pending.pop();
 
-            const std::vector<runtime::SimTime>& times = cursor.store->times;
+            const ChangeIndex& times = cursor.store->times;
             while (cursor.next > 0 && times[cursor.next - 1] == time) {
                 --cursor.next;
                 ++examined;
@@ -473,7 +569,7 @@ SearchResult WaveformDatabase::previousTimeHolding(std::span<const SearchTerm> t
 SearchResult WaveformDatabase::nextTimeHoldingOne(const SearchTerm& term, runtime::SimTime after,
                                                   runtime::SimTime limit,
                                                   std::uint64_t budget) const {
-    const std::vector<runtime::SimTime>& times = storeAt(term.recordIndex).times;
+    const ChangeIndex& times = storeAt(term.recordIndex).times;
     const auto first =
         static_cast<std::uint64_t>(std::ranges::upper_bound(times, after) - times.begin());
     const auto stop =
@@ -495,7 +591,7 @@ SearchResult WaveformDatabase::previousTimeHoldingOne(const SearchTerm& term,
                                                       runtime::SimTime before,
                                                       runtime::SimTime limit,
                                                       std::uint64_t budget) const {
-    const std::vector<runtime::SimTime>& times = storeAt(term.recordIndex).times;
+    const ChangeIndex& times = storeAt(term.recordIndex).times;
     const auto end = static_cast<std::uint64_t>(
         std::ranges::lower_bound(times, std::min(before, limit)) - times.begin());
     if (end == 0) return {};
@@ -518,7 +614,7 @@ std::uint64_t WaveformDatabase::firstStartIn(const SearchTerm& term, std::uint64
     ENZAN_ASSERT(from <= to && to <= store.times.size(), "a range must lie inside the changes");
     if (from == to) return NoChange;
 
-    const std::vector<runtime::SimTime>& times = store.times;
+    const ChangeIndex& times = store.times;
     const auto lastOfItsTime = [&](std::uint64_t change) {
         return change + 1 == times.size() || times[change + 1] != times[change];
     };
@@ -555,7 +651,7 @@ std::uint64_t WaveformDatabase::lastStartIn(const SearchTerm& term, std::uint64_
     ENZAN_ASSERT(from <= to && to <= store.times.size(), "a range must lie inside the changes");
     if (from == to) return NoChange;
 
-    const std::vector<runtime::SimTime>& times = store.times;
+    const ChangeIndex& times = store.times;
     const auto lastOfItsTime = [&](std::uint64_t change) {
         return change + 1 == times.size() || times[change + 1] != times[change];
     };
@@ -742,8 +838,7 @@ void WaveformDatabase::sample(std::uint32_t recordIndex, runtime::SimTime from, 
             .transitions = high - low,
             .changeIndex = low > 0 ? low - 1 : NoChange,
             .valueRun = low > 0 ? low - 1 : NoChange,
-            .anyUnknown = store.unknownPrefix[static_cast<std::size_t>(high)]
-                          > store.unknownPrefix[static_cast<std::size_t>(base)],
+            .anyUnknown = store.times.unknownBefore(high) > store.times.unknownBefore(base),
         };
 
         searchFrom = beforeEnd;
@@ -752,7 +847,8 @@ void WaveformDatabase::sample(std::uint32_t recordIndex, runtime::SimTime from, 
 
 MergedColumns::MergedColumns(runtime::SimTime from, runtime::SimTime to, std::size_t columns)
     : edges(columns + 1),
-      transitions(columns, 0),
+      busy(columns, 0),
+      quiet(columns),
       boundary(columns, 0),
       unknownSteps(columns + 1, 0),
       missingSteps(columns + 1, 0) {
@@ -761,6 +857,31 @@ MergedColumns::MergedColumns(runtime::SimTime from, runtime::SimTime to, std::si
     for (std::size_t column = 0; column < columns; ++column)
         edges[column] = columnStart(from, to, columns, column);
     edges[columns] = to;
+    perTime = static_cast<double>(columns) / static_cast<double>(to - from);
+    std::iota(quiet.begin(), quiet.end(), std::size_t{0});
+}
+
+std::size_t MergedColumns::startingFrom(runtime::SimTime time) const noexcept {
+    // The columns are all but evenly spaced, so a proportion is at most a column or two out.
+    if (time <= edges.front()) return 0;
+    auto column = static_cast<std::size_t>(static_cast<double>(time - edges.front()) * perTime);
+    column = std::min(column, busy.size());
+    while (column > 0 && edges[column - 1] >= time) --column;
+    while (column < busy.size() && edges[column] < time) ++column;
+    return column;
+}
+
+void MergedColumns::makeBusy(std::size_t column) {
+    if (busy[column] != 0) return;
+    busy[column] = 1;
+    quietIsStale = true;
+    if (column + 1 < busy.size()) boundary[column + 1] = 1;
+}
+
+void MergedColumns::addSpan(std::vector<std::int64_t>& steps, std::size_t first, std::size_t end) {
+    if (first >= end) return;
+    ++steps[first];
+    --steps[end];
 }
 
 void MergedColumns::addConstant(bool unknown) {
@@ -768,7 +889,7 @@ void MergedColumns::addConstant(bool unknown) {
 }
 
 void MergedColumns::finish(std::span<Sample> out) const {
-    ENZAN_ASSERT(out.size() == transitions.size(), "a summary has one entry a column");
+    ENZAN_ASSERT(out.size() == busy.size(), "a summary has one entry a column");
 
     std::int64_t unknown = 0;
     std::int64_t missing = 0;
@@ -779,7 +900,7 @@ void MergedColumns::finish(std::span<Sample> out) const {
         if (boundary[column] != 0) ++run;
         out[column] = Sample{
             .startTime = edges[column],
-            .transitions = transitions[column],
+            .transitions = busy[column],
             .changeIndex = NoChange,
             .valueRun = missing > 0 ? NoChange : run,
             .anyUnknown = unknown > 0,
@@ -793,53 +914,52 @@ void WaveformDatabase::merge(std::uint32_t recordIndex, std::uint32_t highBit, s
     ENZAN_ASSERT(lowBit <= highBit, "a bit range runs from low to high");
     ENZAN_ASSERT(highBit < store.info.width, "a bit range must lie inside the signal");
 
-    const std::size_t columns = into.transitions.size();
-    const auto addSpan = [](std::vector<std::int64_t>& steps, std::size_t first, std::size_t end) {
-        if (first >= end) return;
-        ++steps[first];
-        --steps[end];
-    };
+    const std::size_t columns = into.busy.size();
 
-    const auto after = std::upper_bound(store.times.begin(), store.times.end(), into.edges.front());
-    const auto beforeEnd = std::lower_bound(after, store.times.end(), into.edges.back());
+    // Most signals of a long trace shown whole start and end inside it, which needs no search.
+    const auto after =
+        store.times.empty() || store.times[0] > into.edges.front()
+            ? store.times.begin()
+            : std::upper_bound(store.times.begin(), store.times.end(), into.edges.front());
+    const auto beforeEnd = store.times.empty() || store.times.back() < into.edges.back()
+                               ? store.times.end()
+                               : std::lower_bound(after, store.times.end(), into.edges.back());
     const auto low = static_cast<std::uint64_t>(after - store.times.begin());
     const auto high = static_cast<std::uint64_t>(beforeEnd - store.times.begin());
+
+    if (lowBit == 0 && highBit + 1 == store.info.width) {
+        mergeWhole(store.times, low, high, into);
+        return;
+    }
 
     // Busier than the columns can show: summarised a column at a time, which bounds the work.
     if (high - low > columns) {
         std::vector<Sample> part(columns);
         sample(recordIndex, into.edges.front(), into.edges.back(), highBit, lowBit, part);
         for (std::size_t column = 0; column < columns; ++column) {
-            into.transitions[column] += part[column].transitions;
-            if (part[column].anyUnknown) addSpan(into.unknownSteps, column, column + 1);
-            if (part[column].valueRun == NoChange) addSpan(into.missingSteps, column, column + 1);
+            if (part[column].transitions > 0) into.makeBusy(column);
+            if (part[column].anyUnknown)
+                MergedColumns::addSpan(into.unknownSteps, column, column + 1);
+            if (part[column].valueRun == NoChange)
+                MergedColumns::addSpan(into.missingSteps, column, column + 1);
             if (column > 0 && part[column].valueRun != part[column - 1].valueRun)
                 into.boundary[column] = 1;
         }
         return;
     }
 
-    const bool whole = lowBit == 0 && highBit + 1 == store.info.width;
-    const auto unknownAt = [&](std::uint64_t change) {
-        if (whole) {
-            return store.unknownPrefix[static_cast<std::size_t>(change) + 1]
-                   > store.unknownPrefix[static_cast<std::size_t>(change)];
-        }
-        return rangeUnknown(recordIndex, change, highBit, lowBit);
-    };
-
     // The value in effect at the left edge, if there is one, and the column it is first seen in.
     bool held = low > 0;
-    bool unknown = held && unknownAt(low - 1);
+    bool unknown = held && rangeUnknown(recordIndex, low - 1, highBit, lowBit);
     std::size_t since = 0;
     if (!held && low == high) {
-        addSpan(into.missingSteps, 0, columns);
+        MergedColumns::addSpan(into.missingSteps, 0, columns);
         return;
     }
 
     auto searchFrom = into.edges.begin();
     for (std::uint64_t change = low; change < high; ++change) {
-        const runtime::SimTime time = store.times[static_cast<std::size_t>(change)];
+        const runtime::SimTime time = store.times[change];
 
         // The first column starting at the change or after it: the first to start with its value.
         const auto next = std::lower_bound(searchFrom, into.edges.end() - 1, time);
@@ -847,29 +967,96 @@ void WaveformDatabase::merge(std::uint32_t recordIndex, std::uint32_t highBit, s
         const auto starts = static_cast<std::size_t>(next - into.edges.begin());
         const bool onEdge = starts < columns && *next == time;
 
-        if (!held) addSpan(into.missingSteps, 0, starts);
+        if (!held) MergedColumns::addSpan(into.missingSteps, 0, starts);
 
         // A change that moved none of these bits leaves the value there was.
-        if (held && !whole && rangeEquals(recordIndex, change - 1, change, highBit, lowBit))
-            continue;
+        if (held && rangeEquals(recordIndex, change - 1, change, highBit, lowBit)) continue;
 
-        if (!onEdge) ++into.transitions[starts - 1];
+        if (!onEdge) into.makeBusy(starts - 1);
         if (starts > 0 && starts < columns) into.boundary[starts] = 1;
 
-        if (unknown) addSpan(into.unknownSteps, since, starts);
+        if (unknown) MergedColumns::addSpan(into.unknownSteps, since, starts);
         held = true;
-        unknown = unknownAt(change);
+        unknown = rangeUnknown(recordIndex, change, highBit, lowBit);
         since = onEdge ? starts : starts - 1;
     }
-    if (unknown) addSpan(into.unknownSteps, since, columns);
+    if (unknown) MergedColumns::addSpan(into.unknownSteps, since, columns);
+}
+
+void WaveformDatabase::mergeWhole(const ChangeIndex& times, std::uint64_t low, std::uint64_t high,
+                                  MergedColumns& into) {
+    const std::vector<runtime::SimTime>& edges = into.edges;
+    const std::size_t columns = into.busy.size();
+    const auto at = [&](std::uint64_t change) {
+        return times.begin() + static_cast<std::ptrdiff_t>(change);
+    };
+    // The first column to show what changes at `time`: the first to start then, or else the one it
+    // is in. A range shorter than its columns has several of them start at once.
+    const auto showing = [&](runtime::SimTime time) {
+        const std::size_t column = into.startingFrom(time);
+        return column < columns && edges[column] == time ? column : column - 1;
+    };
+
+    if (low == 0) {
+        MergedColumns::addSpan(into.missingSteps, 0,
+                               low == high ? columns : into.startingFrom(times[low]));
+    }
+
+    // Where the value is unknown: a stretch of unknown changes at a time, going on from the change
+    // in effect where the columns it covers end, so that there are no more steps than columns.
+    for (std::uint64_t change = low > 0 ? low - 1 : 0; change < high;) {
+        change = times.firstAtOrAfter(change, true);
+        if (change >= high) break;
+        const std::size_t first = change < low ? 0 : showing(times[change]);
+        const std::uint64_t known = times.firstAtOrAfter(change, false);
+        const std::size_t end = known < high ? into.startingFrom(times[known]) : columns;
+        MergedColumns::addSpan(into.unknownSteps, first, end);
+        if (end == columns) break;
+        const auto after = std::upper_bound(at(known), at(high), edges[end]);
+        change = std::max(known, static_cast<std::uint64_t>(after - times.begin()) - 1);
+    }
+
+    // Which columns it makes busy, or starts anew: asked of its changes where they are the fewer,
+    // and otherwise of the columns still quiet.
+    std::vector<std::size_t>& quiet = into.quiet;
+    if (std::exchange(into.quietIsStale, false))
+        std::erase_if(quiet, [&](std::size_t column) { return into.busy[column] != 0; });
+    if (quiet.empty()) return;
+    if (high - low < quiet.size()) {
+        for (std::uint64_t change = low; change < high; ++change) {
+            const runtime::SimTime time = times[change];
+            const std::size_t column = showing(time);
+            if (edges[column] == time) {
+                into.boundary[column] = 1;
+            } else {
+                into.makeBusy(column);
+            }
+        }
+        return;
+    }
+    std::uint64_t change = low;
+    for (auto next = quiet.begin(); next != quiet.end();) {
+        const std::size_t column = *next;
+        change = static_cast<std::uint64_t>(std::lower_bound(at(change), at(high), edges[column])
+                                            - times.begin());
+        if (change < high && times[change] == edges[column]) {
+            into.boundary[column] = 1;
+            change = static_cast<std::uint64_t>(
+                std::upper_bound(at(change), at(high), edges[column]) - times.begin());
+        }
+        if (change >= high) break;
+        if (times[change] < edges[column + 1]) {
+            into.makeBusy(column);
+            ++next;
+        } else {
+            next = std::lower_bound(next, quiet.end(), showing(times[change]));
+        }
+    }
 }
 
 std::uint64_t WaveformDatabase::indexBytes() const noexcept {
     std::uint64_t total = 0;
-    for (const SignalStore& store : signalList) {
-        total += store.times.size() * sizeof(runtime::SimTime);
-        total += store.unknownPrefix.size() * sizeof(std::uint32_t);
-    }
+    for (const SignalStore& store : signalList) total += store.times.bytes();
     return total;
 }
 
@@ -887,13 +1074,58 @@ std::span<const eir::Word> WaveformDatabase::valueWordsOf(const SignalStore& sto
 
 std::span<const eir::Word> WaveformDatabase::chunkWordsOf(std::uint32_t recordIndex,
                                                           std::uint32_t chunkIndex) const {
-    const Chunk& chunk = signalList[recordIndex].chunks[chunkIndex];
-    if (!chunk.resident) {
-        reload(recordIndex, chunkIndex);
-    } else {
+    if (signalList[recordIndex].packed()) return unpackedWordsOf(recordIndex, chunkIndex);
+    hold(recordIndex, chunkIndex);
+    return signalList[recordIndex].chunks[chunkIndex].values;
+}
+
+void WaveformDatabase::hold(std::uint32_t recordIndex, std::uint32_t chunkIndex) const {
+    if (signalList[recordIndex].chunks[chunkIndex].resident) {
         touch(recordIndex, chunkIndex);
+    } else {
+        reload(recordIndex, chunkIndex);
     }
-    return chunk.values;
+}
+
+std::span<const eir::Word> WaveformDatabase::unpackedWordsOf(std::uint32_t recordIndex,
+                                                             std::uint32_t chunkIndex) const {
+    const SignalStore& store = signalList[recordIndex];
+    const Chunk& chunk = store.chunks[chunkIndex];
+    if (chunk.isUnpacked) {
+        unpackedChunks.splice(unpackedChunks.begin(), unpackedChunks, chunk.unpackedPosition);
+        return chunk.unpackedPosition->words;
+    }
+
+    hold(recordIndex, chunkIndex);
+    const std::uint64_t first = std::uint64_t{chunkIndex} * options.chunkCapacity;
+    const std::uint64_t changes =
+        std::min<std::uint64_t>(store.times.size() - first, options.chunkCapacity);
+    Unpacked copy{.recordIndex = recordIndex, .chunkIndex = chunkIndex, .words = {}};
+    copy.words.reserve(static_cast<std::size_t>(changes) * store.valueWords);
+    for (std::uint64_t within = 0; within < changes; ++within) {
+        const auto [known, unknown] = packedValue(store, chunk, within);
+        copy.words.push_back(known);
+        copy.words.push_back(unknown);
+    }
+
+    unpackedBytes += copy.words.size() * BytesPerWord;
+    unpackedChunks.push_front(std::move(copy));
+    chunk.unpackedPosition = unpackedChunks.begin();
+    chunk.isUnpacked = true;
+
+    // The one just made stays, whatever the limit, since it is about to be read.
+    while (unpackedBytes > options.memoryBudgetBytes / 8 && unpackedChunks.size() > 1) {
+        const Unpacked& oldest = unpackedChunks.back();
+        dropUnpacked(signalList[oldest.recordIndex].chunks[oldest.chunkIndex]);
+    }
+    return chunk.unpackedPosition->words;
+}
+
+void WaveformDatabase::dropUnpacked(const Chunk& chunk) const {
+    unpackedBytes -= chunk.unpackedPosition->words.size() * BytesPerWord;
+    unpackedChunks.erase(chunk.unpackedPosition);
+    chunk.isUnpacked = false;
+    ++evictions;
 }
 
 void WaveformDatabase::touch(std::uint32_t recordIndex, std::uint32_t chunkIndex) const {
@@ -903,12 +1135,11 @@ void WaveformDatabase::touch(std::uint32_t recordIndex, std::uint32_t chunkIndex
 }
 
 void WaveformDatabase::reload(std::uint32_t recordIndex, std::uint32_t chunkIndex) const {
-    const SignalStore& store = signalList[recordIndex];
-    const Chunk& chunk = store.chunks[chunkIndex];
+    const Chunk& chunk = signalList[recordIndex].chunks[chunkIndex];
 
     ENZAN_ASSERT(chunk.fileOffset != Chunk::NotSpilled, "a chunk was freed without being written");
 
-    const std::uint64_t bytes = chunkBytes(store);
+    const std::uint64_t bytes = std::uint64_t{chunk.sealedWords} * BytesPerWord;
 
     // Room is made before the read rather than after it, so that enforcing the budget cannot
     // evict the chunk this call is in the middle of bringing back.
@@ -940,8 +1171,7 @@ void WaveformDatabase::enforceBudget() const {
 }
 
 void WaveformDatabase::spill(std::uint32_t recordIndex, std::uint32_t chunkIndex) const {
-    const SignalStore& store = signalList[recordIndex];
-    const Chunk& chunk = store.chunks[chunkIndex];
+    const Chunk& chunk = signalList[recordIndex].chunks[chunkIndex];
 
     residentChunks.erase(chunk.lruPosition);
     chunk.evictable = false;
@@ -953,7 +1183,7 @@ void WaveformDatabase::spill(std::uint32_t recordIndex, std::uint32_t chunkIndex
         return;
     }
 
-    const std::uint64_t bytes = chunkBytes(store);
+    const std::uint64_t bytes = std::uint64_t{chunk.sealedWords} * BytesPerWord;
 
     // A sealed chunk's values never change, so a chunk that has been written once keeps its
     // region for the life of the database and re-evicting it costs no I/O at all.

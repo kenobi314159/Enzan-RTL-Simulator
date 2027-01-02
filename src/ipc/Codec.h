@@ -55,6 +55,13 @@ public:
     /// A length-prefixed sequence of fixed-width unsigned values.
     void u32List(std::vector<std::uint32_t>& items);
 
+    /// The same of wider ones, copied as they lie in memory: what carries recorded changes.
+    void u64List(std::vector<std::uint64_t>& items);
+
+    /// `count` values of `width` bits, one after another as the words they are stored in, without
+    /// a length of their own: both ends know the two numbers from what was sent before.
+    void valueList(std::vector<eir::Word>& words, std::uint32_t width, std::size_t count);
+
     /// A length-prefixed sequence of strings.
     void strList(std::vector<std::string>& items);
 
@@ -96,6 +103,8 @@ public:
     void bits(eir::BitVector& value);
 
     void u32List(std::vector<std::uint32_t>& items);
+    void u64List(std::vector<std::uint64_t>& items);
+    void valueList(std::vector<eir::Word>& words, std::uint32_t width, std::size_t count);
     void strList(std::vector<std::string>& items);
 
     template<typename Element>

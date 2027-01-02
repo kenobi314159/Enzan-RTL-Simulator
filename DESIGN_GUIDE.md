@@ -949,6 +949,11 @@ Per-signal append-only chunks of value changes, plus a time index for random acc
 from the state arena (4.3) at capture time, so the changes within a time slot collapse into the
 value it settles on.
 
+**What one change costs is what bounds a run.** A clocked design of a few thousand cells makes tens
+of millions of changes in a few thousand cycles, and both the kernel and the window hold them. So
+times and narrow values are stored packed, a few bytes a change, and a change is copied between the
+two ends in bulk rather than as an object of its own.
+
 ### 7.3 Export formats
 
 - **VCD**: universal interchange, human-readable, and what differential testing compares (14.3).

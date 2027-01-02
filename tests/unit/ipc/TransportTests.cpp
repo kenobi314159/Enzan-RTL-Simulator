@@ -182,10 +182,9 @@ TEST(Connection, AMessageSplitAcrossReadsIsReassembled) {
 
     ChangesMessage sent;
     sent.signals.emplace_back().signalIndex = 4;
-    for (std::uint32_t index = 0; index < 500; ++index) {
-        sent.signals.front().entries.push_back(enzan::ipc::ChangeEntry{
-            .time = index, .value = enzan::eir::BitVector::fromUInt64(index, 64)});
-    }
+    sent.signals.front().width = 64;
+    for (std::uint32_t index = 0; index < 500; ++index)
+        sent.signals.front().add(index, enzan::eir::BitVector::fromUInt64(index, 64).ref());
 
     std::vector<std::byte> encoded;
     enzan::ipc::encode(MessageType::Changes, sent, encoded);
@@ -217,9 +216,10 @@ TEST(Connection, AMessageSplitAcrossReadsIsReassembled) {
     ASSERT_TRUE(enzan::ipc::decodePayload(frame.payload, got));
     ASSERT_EQ(got.signals.size(), 1U);
     EXPECT_EQ(got.signals[0].signalIndex, 4U);
-    ASSERT_EQ(got.signals[0].entries.size(), 500U);
-    EXPECT_EQ(got.signals[0].entries[499].time, 499U);
-    EXPECT_EQ(got.signals[0].entries[499].value, enzan::eir::BitVector::fromUInt64(499, 64));
+    ASSERT_EQ(got.signals[0].times.size(), 500U);
+    EXPECT_EQ(got.signals[0].times[499], 499U);
+    EXPECT_EQ(enzan::eir::BitVector::from(got.signals[0].valueOf(499)),
+              enzan::eir::BitVector::fromUInt64(499, 64));
 }
 
 TEST(Connection, AMessageBegunInOneReadIsFinishedByTheNext) {

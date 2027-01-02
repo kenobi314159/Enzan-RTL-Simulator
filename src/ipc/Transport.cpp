@@ -165,7 +165,7 @@ bool Connection::flush() {
     if (outOffset == outgoing.size()) {
         outgoing.clear();
         outOffset = 0;
-    } else if (outOffset >= OutputCompactionThreshold) {
+    } else if (outOffset >= OutputCompactionThreshold && outOffset >= outgoing.size() / 2) {
         outgoing.erase(outgoing.begin(), outgoing.begin() + static_cast<std::ptrdiff_t>(outOffset));
         outOffset = 0;
     }

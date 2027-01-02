@@ -2,6 +2,6 @@
 
 enzan_add_unit_test(
   wavedb
-  SOURCES FstWriterTests.cpp VcdWriterTests.cpp WaveformDatabaseTests.cpp
+  SOURCES ChangeIndexTests.cpp FstWriterTests.cpp VcdWriterTests.cpp WaveformDatabaseTests.cpp
           WaveformRecorderTests.cpp WaveformWriterTests.cpp
   DEPENDS enzan::wavedb)

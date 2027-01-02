@@ -9,10 +9,13 @@
 #include "wavedb/WaveformDatabase.h"
 #include "wavedb/WaveformWriter.h"
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace enzan::wavedb {
 
@@ -49,6 +52,14 @@ public:
     /// recorded.
     void recordFromNow(std::uint32_t signalIndex, runtime::SimTime now);
 
+    /// Writes out the slot being recorded, as `WaveformWriter::flush` does, and hands over what is
+    /// held back from the database.
+    void flush();
+
+    /// Puts into the database every change of the slots that have ended. To be called before the
+    /// database is read, since a few changes of each narrow signal are held back; see `Held`.
+    void handOver();
+
 private:
     // The database is the output, so there is no file to name and no failure to report. The
     // base class's file-shaped entry point is hidden rather than left callable, so that a
@@ -72,7 +83,38 @@ protected:
     void closeOutput() override;
 
 private:
+    /// The latest changes of one narrow signal, not in the database yet.
+    ///
+    /// A design's signals change in turn, each once in a clock cycle, and adding one change to the
+    /// database touches half a dozen places of its signal's, none of which the processor still
+    /// has at hand in a design of ten thousand. Held here they touch one cache line, and the
+    /// rest once for all the line has room for.
+    struct alignas(64) Held {
+        static constexpr std::size_t Changes = 8;
+        static constexpr std::uint32_t MaxWidth = 8;
+
+        /// The time of the first, and of each how long after it that was.
+        runtime::SimTime since = 0;
+        std::array<std::uint32_t, Changes> after{};
+
+        /// Each one's value, a plane a byte.
+        std::array<std::uint8_t, Changes> known{};
+        std::array<std::uint8_t, Changes> unknown{};
+        std::uint8_t count = 0;
+
+        /// The signal's width, or zero for one too wide to hold.
+        std::uint8_t width = 0;
+    };
+
+    /// Declares a signal to the database, and says whether its changes are held.
+    std::uint32_t addToDatabase(std::uint32_t signalIndex);
+
+    void handOver(std::uint32_t entry);
+
     WaveformDatabase* database;
+
+    /// By the database's index.
+    std::vector<Held> held;
 
     /// The timestamp the changes now being written belong to.
     runtime::SimTime currentTime = 0;

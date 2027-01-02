@@ -28,7 +28,6 @@ using enzan::eir::BitVector;
 using enzan::eir::Logic;
 using enzan::ipc::ByeMessage;
 using enzan::ipc::ChangeCursor;
-using enzan::ipc::ChangeEntry;
 using enzan::ipc::ChangesMessage;
 using enzan::ipc::DepositMessage;
 using enzan::ipc::DesignMessage;
@@ -167,30 +166,22 @@ TEST(Protocol, FourStateValuesSurviveTheRoundTrip) {
     // The whole reason the two-plane encoding crosses the socket unchanged: an X or a Z that
     // arrived as a 0 would be a wrong simulation result shown to the user as a fact.
     ChangesMessage sent;
-    sent.signals.push_back(
-        SignalChanges{.signalIndex = 1,
-                      .width = 8,
-                      .first = 0,
-                      .recorded = 1,
-                      .completeTo = 4'000,
-                      .entries = {ChangeEntry{.time = 4'000, .value = literal("8'b10xz01x1")}}});
-    sent.signals.push_back(
-        SignalChanges{.signalIndex = 7,
-                      .width = 4,
-                      .first = 0,
-                      .recorded = 1,
-                      .completeTo = 4'000,
-                      .entries = {ChangeEntry{.time = 4'000, .value = literal("4'hf")}}});
+    sent.signals.push_back(SignalChanges{
+        .signalIndex = 1, .width = 8, .first = 0, .recorded = 1, .completeTo = 4'000});
+    sent.signals.back().add(4'000, literal("8'b10xz01x1").ref());
+    sent.signals.push_back(SignalChanges{
+        .signalIndex = 7, .width = 4, .first = 0, .recorded = 1, .completeTo = 4'000});
+    sent.signals.back().add(4'000, literal("4'hf").ref());
 
     const ChangesMessage got = roundTrip(MessageType::Changes, sent);
 
     ASSERT_EQ(got.signals.size(), 2U);
     EXPECT_EQ(got.signals[0].signalIndex, 1U);
-    ASSERT_EQ(got.signals[0].entries.size(), 1U);
-    EXPECT_EQ(got.signals[0].entries[0].time, 4'000U);
-    EXPECT_EQ(got.signals[0].entries[0].value, literal("8'b10xz01x1"));
-    ASSERT_EQ(got.signals[1].entries.size(), 1U);
-    EXPECT_EQ(got.signals[1].entries[0].value, literal("4'hf"));
+    ASSERT_EQ(got.signals[0].times.size(), 1U);
+    EXPECT_EQ(got.signals[0].times[0], 4'000U);
+    EXPECT_EQ(BitVector::from(got.signals[0].valueOf(0)), literal("8'b10xz01x1"));
+    ASSERT_EQ(got.signals[1].times.size(), 1U);
+    EXPECT_EQ(BitVector::from(got.signals[1].valueOf(0)), literal("4'hf"));
 }
 
 TEST(Protocol, AValueWiderThanOneWordSurvivesTheRoundTrip) {
@@ -199,18 +190,15 @@ TEST(Protocol, AValueWiderThanOneWordSurvivesTheRoundTrip) {
     wide.set(64, Logic::Unknown);
     wide.set(129, Logic::HighZ);
     ChangesMessage sent;
-    sent.signals.push_back(SignalChanges{.signalIndex = 0,
-                                         .width = 130,
-                                         .first = 0,
-                                         .recorded = 1,
-                                         .completeTo = 1,
-                                         .entries = {ChangeEntry{.time = 1, .value = wide}}});
+    sent.signals.push_back(
+        SignalChanges{.signalIndex = 0, .width = 130, .first = 0, .recorded = 1, .completeTo = 1});
+    sent.signals.back().add(1, wide.ref());
 
     const ChangesMessage got = roundTrip(MessageType::Changes, sent);
 
     ASSERT_EQ(got.signals.size(), 1U);
-    ASSERT_EQ(got.signals[0].entries.size(), 1U);
-    const BitVector& value = got.signals[0].entries[0].value;
+    ASSERT_EQ(got.signals[0].times.size(), 1U);
+    const BitVector value = BitVector::from(got.signals[0].valueOf(0));
     EXPECT_EQ(value.width(), 130U);
     EXPECT_EQ(value.get(0), Logic::One);
     EXPECT_EQ(value.get(64), Logic::Unknown);
@@ -223,13 +211,9 @@ TEST(Protocol, AnAnswerOfChangesKeepsWhereItStandsInTheSignal) {
     // what the client needs to know whether to ask again and how far to draw.
     ChangesMessage sent;
     sent.signals.push_back(
-        SignalChanges{.signalIndex = 3,
-                      .width = 4,
-                      .first = 2,
-                      .recorded = 9,
-                      .completeTo = 30,
-                      .entries = {ChangeEntry{.time = 10, .value = literal("4'bxxxx")},
-                                  ChangeEntry{.time = 20, .value = literal("4'h3")}}});
+        SignalChanges{.signalIndex = 3, .width = 4, .first = 2, .recorded = 9, .completeTo = 30});
+    sent.signals.back().add(10, literal("4'bxxxx").ref());
+    sent.signals.back().add(20, literal("4'h3").ref());
 
     const ChangesMessage got = roundTrip(MessageType::Changes, sent);
 
@@ -240,9 +224,9 @@ TEST(Protocol, AnAnswerOfChangesKeepsWhereItStandsInTheSignal) {
     EXPECT_EQ(changes.first, 2U);
     EXPECT_EQ(changes.recorded, 9U);
     EXPECT_EQ(changes.completeTo, 30U);
-    ASSERT_EQ(changes.entries.size(), 2U);
-    EXPECT_EQ(changes.entries[1].time, 20U);
-    EXPECT_EQ(changes.entries[1].value, literal("4'h3"));
+    ASSERT_EQ(changes.times.size(), 2U);
+    EXPECT_EQ(changes.times[1], 20U);
+    EXPECT_EQ(BitVector::from(changes.valueOf(1)), literal("4'h3"));
 }
 
 TEST(Protocol, DiagnosticsSurviveTheRoundTripWithTheirNotes) {

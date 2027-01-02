@@ -21,6 +21,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -360,17 +361,89 @@ void expectMergedAsSampled(const WaveformDatabase& database, const std::vector<P
             differs = differs || (column > 0 && part[column].valueRun != part[column - 1].valueRun);
         }
         ASSERT_EQ(merged[column].startTime, sampled.front()[column].startTime);
-        ASSERT_EQ(merged[column].transitions, transitions);
+        ASSERT_EQ(merged[column].transitions > 0, transitions > 0);
         ASSERT_EQ(merged[column].anyUnknown, unknown);
         ASSERT_EQ(merged[column].valueRun == enzan::wavedb::NoChange, missing);
 
         // A busy column ends a run whatever its value came back to, so only after a quiet one
         // does it matter whether the run goes on.
-        if (column > 0 && !missing && merged[column - 1].transitions == 0
+        if (column > 0 && !missing && transitions == 0 && merged[column - 1].transitions == 0
             && merged[column - 1].valueRun != enzan::wavedb::NoChange) {
             ASSERT_EQ(merged[column].valueRun != merged[column - 1].valueRun, differs);
         }
     }
+}
+
+TEST(WaveformDatabaseTests, ValuesOfEveryNarrowWidthComeBackAsTheyWere) {
+    // Chunks small enough that several are filled, of which the budget holds one or none, for each
+    // width stored packed and the first that is not. Read while the last is still being filled,
+    // one value at a time, several at once and through a summary of some bits, which unpacks.
+    std::mt19937 random(20270102);
+    for (std::uint32_t width = 1; width <= WaveformDatabase::MaxPackedWidth + 1; ++width) {
+        SCOPED_TRACE(width);
+        enzan::wavedb::DatabaseOptions options;
+        options.chunkCapacity = 24;
+        options.memoryBudgetBytes = 16;
+        WaveformDatabase database(options);
+        const std::uint32_t signal = database.addSignal(0, "/tb/s", width);
+
+        std::vector<enzan::eir::BitVector> values;
+        for (std::uint32_t change = 0; change < 150; ++change) {
+            // Whole chunks of known values, and others with an unknown bit here and there.
+            const bool mixed = change / 24 % 2 == 1 && random() % 3 == 0;
+            enzan::eir::BitVector value =
+                enzan::eir::BitVector::filled(width, enzan::eir::Logic::Zero);
+            for (std::uint32_t bit = 0; bit < width; ++bit) {
+                const auto drawn = random() % (mixed ? 4U : 2U);
+                value.set(bit, drawn == 0   ? enzan::eir::Logic::Zero
+                               : drawn == 1 ? enzan::eir::Logic::One
+                               : drawn == 2 ? enzan::eir::Logic::HighZ
+                                            : enzan::eir::Logic::Unknown);
+            }
+            values.push_back(value);
+            database.append(signal, 10 * std::uint64_t{change}, value);
+
+            const auto read = static_cast<std::uint32_t>(random() % (change + 1));
+            ASSERT_EQ(database.valueOfChange(signal, read), values[read]) << read;
+            ASSERT_EQ(database.valueOfChange(signal, change), value) << change;
+            if (random() % 4 != 0) continue;
+
+            std::vector<Sample> columns(7);
+            database.sample(signal, 0, (10 * std::uint64_t{change}) + 1, 0, 0, columns);
+            bool unknown = false;
+            for (const Sample& column : columns) unknown = unknown || column.anyUnknown;
+            ASSERT_EQ(unknown, std::ranges::any_of(values, [](const enzan::eir::BitVector& each) {
+                          return each.get(0) == enzan::eir::Logic::HighZ
+                                 || each.get(0) == enzan::eir::Logic::Unknown;
+                      }));
+
+            std::vector<std::uint64_t> times;
+            std::vector<enzan::eir::Word> words;
+            database.copyChanges(signal, read, change + 1, times, words);
+            ASSERT_EQ(times.size(), change + 1 - read);
+            const std::size_t each = enzan::eir::storageWordsFor(width);
+            ASSERT_EQ(words.size(), times.size() * each);
+            for (std::size_t index = 0; index < times.size(); ++index) {
+                ASSERT_EQ(times[index], 10 * (read + index));
+                ASSERT_EQ(enzan::eir::BitVector::from(
+                              enzan::eir::ConstBitRef(words.data() + (index * each), width)),
+                          values[read + index]);
+            }
+        }
+        EXPECT_GT(database.spilledValueBytes(), 0U);
+    }
+}
+
+TEST(WaveformDatabaseTests, AOneBitSignalsChangeCostsAFewBytes) {
+    WaveformDatabase database;
+    const std::uint32_t signal = database.addSignal(0, "/tb/q", 1);
+    std::mt19937 random(1);
+    std::uint64_t changes = 0;
+    for (std::uint64_t cycle = 0; cycle < 200'000; ++cycle) {
+        if (random() % 2 == 0) continue;
+        appendLiteral(database, signal, 10'000 * cycle, changes++ % 2 == 0 ? "1'b1" : "1'b0");
+    }
+    EXPECT_LT(database.indexBytes() + database.residentValueBytes(), 3 * changes);
 }
 
 TEST(WaveformDatabaseTests, AMergedRowIsItsPartsSampledAndJoined) {

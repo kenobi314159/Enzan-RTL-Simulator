@@ -371,11 +371,7 @@ void KernelSession::onChanges(const ipc::Frame& frame) {
         // A value at a width the database was not told about would violate what the database is
         // allowed to assume. It means the two ends disagree, so the signal is left as it is, and
         // counted complete rather than holding every other trace back with it.
-        const auto agrees = [&changes](const ipc::ChangeEntry& entry) {
-            return entry.value.width() == changes.width;
-        };
-        if (database->signal(record).width != changes.width
-            || !std::ranges::all_of(changes.entries, agrees)) {
+        if (database->signal(record).width != changes.width) {
             completeTo[changes.signalIndex] = changes.completeTo;
             continue;
         }
@@ -388,8 +384,8 @@ void KernelSession::onChanges(const ipc::Frame& frame) {
             behind = true;
             continue;
         }
-        for (const ipc::ChangeEntry& entry : changes.entries)
-            database->append(record, entry.time, entry.value);
+        for (std::size_t index = 0; index < changes.times.size(); ++index)
+            database->append(record, changes.times[index], changes.valueOf(index));
         completeTo[changes.signalIndex] = changes.completeTo;
         if (database->changeCount(record) < changes.recorded) behind = true;
         wavesPending = true;

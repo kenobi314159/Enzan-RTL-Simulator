@@ -49,10 +49,17 @@ The structure is per-signal append-only chunks of value changes, plus a time ind
 access. Where the split falls is what the rest of the requirements turn on.
 
 **The time index is resident; the values spill.** Per signal the database keeps the change
-times and a prefix count of changes to an unknown value in memory always, and the value payload
-in fixed-size chunks that are written to a scratch file and freed once the memory budget is
-exceeded. The index costs twelve bytes per change against sixteen or more for the payload, so
-the budget governs the part that actually grows.
+times and a count of changes to an unknown value in memory always (`ChangeIndex.h`), and the value
+payload in fixed-size chunks that are written to a scratch file and freed once the memory budget is
+exceeded.
+
+**Both are packed.** A clocked design of a few thousand cells records tens of millions of changes in
+a few thousand cycles, and the kernel and the window each hold them all, so what one change costs
+decides how long a run can be shown. The times are kept in blocks of 256, as multiples of the step
+they have in common, which takes two bytes a change or so, and nothing for a clock. A value of 32
+bits or fewer takes its own width, and twice that only in a chunk that holds an unknown bit; what
+reads many of them unpacks the chunk first, into a cache of its own. A wider value is stored as the
+words it is.
 
 The more important consequence is for rendering. The cost of drawing a window must be a function of
 visible pixels rather than of the value changes in it, and every question the view asks per pixel

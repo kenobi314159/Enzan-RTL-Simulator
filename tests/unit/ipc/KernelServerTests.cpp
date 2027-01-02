@@ -54,8 +54,10 @@ namespace {
 
 using enzan::DiagnosticEngine;
 using enzan::SourceManager;
+using enzan::eir::BitVector;
 using enzan::eir::Design;
 using enzan::eir::Instruction;
+using enzan::eir::Logic;
 using enzan::eir::ModuleDefinition;
 using enzan::eir::Object;
 using enzan::eir::Opcode;
@@ -64,7 +66,6 @@ using enzan::eir::ProcessKind;
 using enzan::eir::Type;
 using enzan::ipc::ByeMessage;
 using enzan::ipc::ChangeCursor;
-using enzan::ipc::ChangeEntry;
 using enzan::ipc::ChangesMessage;
 using enzan::ipc::Connection;
 using enzan::ipc::DepositMessage;
@@ -92,6 +93,12 @@ using enzan::runtime::TimeScale;
 using enzan::session::Session;
 using enzan::test::literal;
 using enzan::test::ProcessBuilder;
+
+/// One recorded change, as the client keeps it.
+struct ChangeEntry {
+    std::uint64_t time = 0;
+    BitVector value = BitVector::filled(1, Logic::Unknown);
+};
 
 class DiscardingConsumer final : public enzan::DiagnosticConsumer {
 public:
@@ -552,8 +559,10 @@ protected:
         auto answer = expect<ChangesMessage>(MessageType::Changes);
         for (const SignalChanges& changes : answer.signals) {
             std::vector<ChangeEntry>& copy = held[changes.signalIndex];
-            if (changes.first == copy.size())
-                copy.insert(copy.end(), changes.entries.begin(), changes.entries.end());
+            if (changes.first != copy.size()) continue;
+            for (std::size_t index = 0; index < changes.times.size(); ++index)
+                copy.push_back({.time = changes.times[index],
+                                .value = BitVector::from(changes.valueOf(index))});
         }
         return answer;
     }
@@ -1105,7 +1114,7 @@ TEST_F(ServerFixture, AShownSignalsChangesAreFetchedAsTheyWereRecorded) {
     }
     const ChangesMessage settled = fetch({signalIndex("/tb/clk")});
     ASSERT_EQ(settled.signals.size(), 1U);
-    EXPECT_TRUE(settled.signals[0].entries.empty());
+    EXPECT_TRUE(settled.signals[0].times.empty());
     EXPECT_EQ(settled.signals[0].completeTo, 100U);
 }
 
@@ -1619,12 +1628,11 @@ TEST_F(ServerFixture, AnAnswerSharesItsBytesAndSaysWhereEachCopyIsComplete) {
     const ChangesMessage first = fetch({clk, q});
     ASSERT_EQ(first.signals.size(), 2U);
     const SignalChanges& clock = first.signals[0];
-    ASSERT_FALSE(clock.entries.empty());
-    ASSERT_LT(clock.entries.size(), clock.recorded);
-    EXPECT_EQ(clock.completeTo, clock.entries.back().time + 5);
+    ASSERT_FALSE(clock.times.empty());
+    ASSERT_LT(clock.times.size(), clock.recorded);
+    EXPECT_EQ(clock.completeTo, clock.times.back() + 5);
     const SignalChanges& counter = first.signals[1];
-    EXPECT_EQ(counter.entries.size(), counter.recorded)
-        << "a share for each, not all for the first";
+    EXPECT_EQ(counter.times.size(), counter.recorded) << "a share for each, not all for the first";
     EXPECT_EQ(counter.completeTo, 100U);
 
     // Asking again goes on from where the copy ends, until it is caught up and complete.
@@ -1632,7 +1640,7 @@ TEST_F(ServerFixture, AnAnswerSharesItsBytesAndSaysWhereEachCopyIsComplete) {
         static_cast<void>(fetch({clk, q}));
     const ChangesMessage last = fetch({clk, q});
     for (const SignalChanges& changes : last.signals) {
-        EXPECT_TRUE(changes.entries.empty());
+        EXPECT_TRUE(changes.times.empty());
         EXPECT_EQ(held[changes.signalIndex].size(), changes.recorded);
         EXPECT_EQ(changes.completeTo, 100U);
     }
@@ -1673,7 +1681,7 @@ TEST_F(ServerFixture, ARunSaysNothingOfItsProgressToAClientThatHasNotRead) {
     }
     ASSERT_TRUE(ended());
     EXPECT_FALSE(sawAny(MessageType::Progress));
-    EXPECT_EQ(expect<ChangesMessage>(MessageType::Changes).signals.at(0).entries.size(),
+    EXPECT_EQ(expect<ChangesMessage>(MessageType::Changes).signals.at(0).times.size(),
               ServerOptions{}.changesBytes / KernelServer::changeBytes(1));
 }
 
@@ -1705,11 +1713,9 @@ TEST_F(ServerFixture, ASignalOfVhdlCodesIsListedAtTheWidthItsValuesComeAt) {
     const ChangesMessage first = fetch({signalIndex("/tb/ready")});
     ASSERT_EQ(first.signals.size(), 1U);
     EXPECT_EQ(first.signals[0].width, 1U);
-    ASSERT_EQ(first.signals[0].entries.size(), 1U);
-    EXPECT_EQ(first.signals[0].entries[0].value.width(), 1U);
-    EXPECT_EQ(
-        enzan::eir::toString(first.signals[0].entries[0].value.ref(), enzan::eir::Radix::Binary),
-        "1");
+    ASSERT_EQ(first.signals[0].times.size(), 1U);
+    EXPECT_EQ(first.signals[0].valueOf(0).width(), 1U);
+    EXPECT_EQ(enzan::eir::toString(first.signals[0].valueOf(0), enzan::eir::Radix::Binary), "1");
 
     RunMessage run;
     run.duration = 100;
@@ -1739,9 +1745,9 @@ TEST_F(ServerFixture, ASignalOfANullRangeIsListedWithNoBitsAndSendsNothing) {
     request(MessageType::Subscribe, subscribe);
     const ChangesMessage answer = fetch({signalIndex("/tb/ready"), signalIndex("/tb/nothing")});
     ASSERT_EQ(answer.signals.size(), 2U);
-    EXPECT_FALSE(answer.signals[0].entries.empty());
+    EXPECT_FALSE(answer.signals[0].times.empty());
     EXPECT_EQ(answer.signals[1].width, 0U);
-    EXPECT_TRUE(answer.signals[1].entries.empty());
+    EXPECT_TRUE(answer.signals[1].times.empty());
     EXPECT_EQ(answer.signals[1].recorded, 0U);
 
     // And the kernel is still there to run.

@@ -4,11 +4,11 @@
 
 #include "eir/BitVector.h"
 #include "runtime/Time.h"
+#include "wavedb/ChangeIndex.h"
 
 #include <cstdint>
 #include <filesystem>
 #include <list>
-#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -35,8 +35,9 @@ struct DatabaseOptions {
     /// Ceiling on the resident value payload, in bytes.
     ///
     /// A configurable budget with spill to disk rather than unbounded growth. The budget governs
-    /// the *values*, which are the bulk; the time index stays resident because it is what makes
-    /// rendering pixel-bounded (see the class comment).
+    /// the *values*; the time index stays resident because it is what makes rendering
+    /// pixel-bounded (see the class comment). Values stored packed are read through copies of
+    /// whole chunks, which may take an eighth of the budget beside it.
     std::uint64_t memoryBudgetBytes = 256ULL << 20U;
 
     /// Value changes per chunk. Chunks are the unit of spilling.
@@ -83,8 +84,9 @@ struct Sample {
 /// shows them joined: it changes where any of them does, and has a value where all of them have.
 ///
 /// Each is added by `WaveformDatabase::merge` or `addConstant`, and `finish` then summarises the
-/// row. What one costs is bounded by its changes in the range rather than by the columns, since a
-/// group of a whole scope has thousands of them and most change far less often than once a pixel.
+/// row. A group of a whole scope has thousands of them, so a signal added whole costs no more than
+/// its changes in the range, and is not looked at in a column that another has made busy already:
+/// over a long stretch of a running design that is every column, after a few signals.
 class MergedColumns {
 public:
     /// The columns partition `[from, to)` as `WaveformDatabase::sample`'s do.
@@ -94,7 +96,8 @@ public:
     void addConstant(bool unknown);
 
     /// Summarises the row into `out`, one entry a column. Its `changeIndex` is always `NoChange`,
-    /// since no one signal's change is the row's.
+    /// since no one signal's change is the row's, and its `transitions` is one in a busy column,
+    /// however many changes there are in it.
     void finish(std::span<Sample> out) const;
 
 private:
@@ -103,10 +106,29 @@ private:
     /// Where each column starts, and after the last of them `to`.
     std::vector<runtime::SimTime> edges;
 
-    std::vector<std::uint64_t> transitions;
+    /// The first column to start at `time` or after it, or the number of columns.
+    [[nodiscard]] std::size_t startingFrom(runtime::SimTime time) const noexcept;
+
+    /// Notes that one of the parts changes strictly inside a column.
+    void makeBusy(std::size_t column);
+
+    /// Notes that the parts from column `first` up to `end` are one more in `steps`.
+    static void addSpan(std::vector<std::int64_t>& steps, std::size_t first, std::size_t end);
+
+    /// Whether any part changes strictly inside a column.
+    std::vector<std::uint8_t> busy;
+
+    /// The columns that were not busy when a signal was last added whole, in order.
+    std::vector<std::size_t> quiet;
+
+    /// Whether `quiet` names a column made busy since.
+    bool quietIsStale = false;
+
+    /// Columns in one unit of time.
+    double perTime = 0.0;
 
     /// Whether the value at a column's start may differ from the one at the start of the column
-    /// before it.
+    /// before it. Left unsaid of a busy column, whose run ends where it starts in any case.
     std::vector<std::uint8_t> boundary;
 
     /// By how much the number of parts unknown somewhere in a column, and of those with no value
@@ -231,12 +253,14 @@ struct SearchResult {
 /// access. The split between the two is what the memory budget and pixel-bounded rendering turn on,
 /// so it is worth stating plainly.
 ///
-/// **The time index is resident; the values spill.** Per signal the database keeps an array of
-/// change times and a prefix count of changes to an unknown value, both always in memory, and
-/// the value payload in fixed-size chunks that are written to a scratch file and freed when the
-/// memory budget is exceeded. The index costs twelve bytes per change and the payload sixteen or
-/// more, so the budget governs the part that actually grows; and, more importantly, every
-/// question the renderer asks — how many transitions fall in this pixel column, was anything
+/// **The time index is resident; the values spill.** Per signal the database keeps the times of its
+/// changes and a count of those to an unknown value, both always in memory, and the value payload
+/// in fixed-size chunks that are written to a scratch file and freed when the memory budget is
+/// exceeded. Both are packed, since a run of a large design records hundreds of millions of
+/// changes: `ChangeIndex` holds a time in two bytes or so, and a value of up to
+/// `MaxPackedWidth` bits takes its own width, or twice that in a chunk holding an unknown bit, so
+/// that a change of a one-bit signal costs little over two bytes in all. Every question the
+/// renderer asks — how many transitions fall in this pixel column, was anything
 /// unknown in it, which change is in effect at its left edge — is answered from the resident
 /// index by binary search and subtraction, touching no values at all.
 ///
@@ -303,6 +327,12 @@ public:
     /// evicted before the caller looks at it again.
     [[nodiscard]] eir::BitVector valueOfChange(std::uint32_t recordIndex,
                                                std::uint64_t changeIndex) const;
+
+    /// Appends the times of the changes from `first` up to `end` to `times`, and the values they
+    /// set to `values`, each as the words it is: what reading them one at a time would give,
+    /// without looking the signal and the chunk up for each.
+    void copyChanges(std::uint32_t recordIndex, std::uint64_t first, std::uint64_t end,
+                     std::vector<runtime::SimTime>& times, std::vector<eir::Word>& values) const;
 
     /// The value in effect at `time`, or nothing when `time` precedes the first change.
     [[nodiscard]] std::optional<eir::BitVector> valueAt(std::uint32_t recordIndex,
@@ -401,15 +431,17 @@ public:
 
     /// Adds bits `[lowBit, highBit]` of the signal to a row merged from several.
     ///
-    /// The row is then summarised as though `sample` had summarised each part and the summaries
-    /// had been joined column by column.
+    /// The row is then drawn as though `sample` had summarised each part and the summaries had
+    /// been joined column by column.
     void merge(std::uint32_t recordIndex, std::uint32_t highBit, std::uint32_t lowBit,
                MergedColumns& into) const;
 
     // --- memory accounting -------------------------------------------------
 
-    /// Bytes of value payload currently in memory.
-    [[nodiscard]] std::uint64_t residentValueBytes() const noexcept { return residentBytes; }
+    /// Bytes of value payload currently in memory, the copies unpacked for reading included.
+    [[nodiscard]] std::uint64_t residentValueBytes() const noexcept {
+        return residentBytes + unpackedBytes;
+    }
 
     /// Bytes of value payload written to the scratch file.
     [[nodiscard]] std::uint64_t spilledValueBytes() const noexcept { return spilledBytes; }
@@ -419,7 +451,18 @@ public:
 
     static constexpr std::uint32_t NotRecorded = 0xFFFF'FFFFU;
 
+    /// The widest value stored packed. A wider one is stored as the words it is, which packing
+    /// would save little of.
+    static constexpr std::uint32_t MaxPackedWidth = 32;
+
 private:
+    /// A packed chunk's values as the words they are, copied out for reading.
+    struct Unpacked {
+        std::uint32_t recordIndex = 0;
+        std::uint32_t chunkIndex = 0;
+        std::vector<eir::Word> words;
+    };
+
     /// One fixed-size run of values, resident or spilled.
     ///
     /// Only a sealed chunk — one that has reached `chunkCapacity` and will never be appended
@@ -433,7 +476,21 @@ private:
     /// without a `const_cast`, which would be undefined the moment a caller held the database
     /// through a const reference.
     struct Chunk {
+        /// The values, as the signal's store says: each as the words it is, one after another, or
+        /// packed, the known planes of all of them as one run of bits. A sealed packed chunk with
+        /// an unknown bit has the run of the unknown planes after it, as long again.
         mutable std::vector<eir::Word> values;
+
+        /// The run of the unknown planes while a packed chunk is being filled. Empty until a value
+        /// has an unknown bit.
+        std::vector<eir::Word> unknownPlanes;
+
+        /// The words of `values` once the chunk is sealed, whether it is resident or not.
+        std::uint32_t sealedWords = 0;
+
+        /// The chunk's copy in `unpackedChunks`, valid only while `isUnpacked` is true.
+        mutable std::list<Unpacked>::iterator unpackedPosition;
+        mutable bool isUnpacked = false;
 
         /// Byte offset in the scratch file, or `NotSpilled` when it has never been written.
         mutable std::uint64_t fileOffset = NotSpilled;
@@ -459,14 +516,16 @@ private:
         /// Words of storage one value occupies, both bit planes together.
         std::uint32_t valueWords = 0;
 
-        /// Time of each change, non-decreasing. Resident; see the class comment.
-        std::vector<runtime::SimTime> times;
+        /// Bits the values of a full chunk take, one plane of them, when packed.
+        std::uint64_t capacityBits = 0;
 
-        /// `unknownPrefix[i]` counts the changes before `i` whose value had an X or Z bit.
-        /// One longer than `times`, so that a half-open range is a subtraction.
-        std::vector<std::uint32_t> unknownPrefix{0};
+        /// Time of each change, non-decreasing, and whether its value had an X or Z bit. Resident;
+        /// see the class comment.
+        ChangeIndex times;
 
         std::vector<Chunk> chunks;
+
+        [[nodiscard]] bool packed() const noexcept { return info.width <= MaxPackedWidth; }
     };
 
     [[nodiscard]] SignalStore& storeAt(std::uint32_t recordIndex);
@@ -486,10 +545,33 @@ private:
                                                           std::uint64_t changeIndex,
                                                           std::uint32_t signalRecordIndex) const;
 
-    /// Returns the values of a whole chunk, loading it if it was spilled. Valid until another
-    /// chunk is loaded.
+    /// Returns the values of a whole chunk, each as the words it is, loading it if it was spilled
+    /// and unpacking it if it is packed. Valid until another chunk is loaded or unpacked.
     [[nodiscard]] std::span<const eir::Word> chunkWordsOf(std::uint32_t recordIndex,
                                                           std::uint32_t chunkIndex) const;
+
+    /// Makes a chunk's values resident, and the most recently used.
+    void hold(std::uint32_t recordIndex, std::uint32_t chunkIndex) const;
+
+    /// Returns the copy of a packed chunk's values, unpacking them if there is none.
+    [[nodiscard]] std::span<const eir::Word> unpackedWordsOf(std::uint32_t recordIndex,
+                                                             std::uint32_t chunkIndex) const;
+
+    /// Frees the unpacked copy of a chunk, which must have one.
+    void dropUnpacked(const Chunk& chunk) const;
+
+    /// The planes of value `within` of a packed chunk that is resident, the known one first.
+    [[nodiscard]] static std::pair<eir::Word, eir::Word>
+    packedValue(const SignalStore& store, const Chunk& chunk, std::uint64_t within) noexcept;
+
+    /// Adds a value to the packed chunk being filled, as its value `within`.
+    void appendPacked(const SignalStore& store, Chunk& chunk, std::uint64_t within,
+                      eir::ConstBitRef value);
+
+    /// Adds a signal's changes `[low, high)`, those strictly inside the range merged, to a row
+    /// that shows all of its bits.
+    static void mergeWhole(const ChangeIndex& times, std::uint64_t low, std::uint64_t high,
+                           MergedColumns& into);
 
     /// A search's place in one signal's changes. Defined with the searches that use it.
     struct SearchCursor;
@@ -537,15 +619,12 @@ private:
     /// which case the database simply keeps everything in memory.
     [[nodiscard]] bool openScratchFile() const;
 
-    [[nodiscard]] std::uint64_t chunkBytes(const SignalStore& store) const noexcept;
-
     DatabaseOptions options;
 
     std::vector<SignalStore> signalList;
 
-    /// Kernel signal index to database index. Ordered rather than hash-based: the database's
-    /// contents are observable through the GUI, and observable ordering must be reproducible.
-    std::map<std::uint32_t, std::uint32_t> indexBySignal;
+    /// Kernel signal index to database index, or `NotRecorded`: asked at every change recorded.
+    std::vector<std::uint32_t> indexBySignal;
 
     runtime::SimTime latest = 0;
 
@@ -559,8 +638,12 @@ private:
     mutable std::uint64_t residentBytes = 0;
     mutable std::uint64_t spilledBytes = 0;
 
-    /// Counts the chunks whose values have been freed, so that a search holding a chunk's words
-    /// can tell that they may have gone.
+    /// Copies of packed chunks' values, most recently read first.
+    mutable std::list<Unpacked> unpackedChunks;
+    mutable std::uint64_t unpackedBytes = 0;
+
+    /// Counts the chunks whose values, or the copy of them, have been freed, so that a search
+    /// holding a chunk's words can tell that they may have gone.
     mutable std::uint64_t evictions = 0;
 
     /// Scratch file descriptor, or -1. The file is unlinked as soon as it is created, so it
