@@ -880,6 +880,9 @@ The scheduler implements section 3:
 - **Activity-based** signal update: a process is scheduled only when a signal it is sensitive to
   actually changes value, not merely when it is assigned. This is one of the largest single
   performance wins available and MUST be present.
+- **A process that only copies a part of a signal is not interpreted.** A port connection of a slice
+  is such a process, and a structural design has more of them than of anything else, so the kernel
+  recognises its bytecode when the image is built and makes the copy itself.
 
 ### 6.3 JIT (deferred to M8; then dropped)
 
