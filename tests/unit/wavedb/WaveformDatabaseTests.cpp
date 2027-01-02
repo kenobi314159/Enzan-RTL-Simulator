@@ -21,6 +21,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -322,6 +323,193 @@ TEST(WaveformDatabaseTests, SampleColumnsTileTheRangeExactly) {
     std::uint64_t total = 0;
     for (const Sample& column : columns) total += column.transitions;
     EXPECT_EQ(total, 1U);
+}
+
+/// What a row showing bits `[highBit, lowBit]` of a signal is merged from.
+struct Part {
+    std::uint32_t record = 0;
+    std::uint32_t highBit = 0;
+    std::uint32_t lowBit = 0;
+};
+
+/// Holds `merge` to the definition of a merged row: each part sampled and the samples joined.
+void expectMergedAsSampled(const WaveformDatabase& database, const std::vector<Part>& parts,
+                           std::uint64_t from, std::uint64_t to, std::size_t columns) {
+    SCOPED_TRACE(std::to_string(from) + " to " + std::to_string(to) + " in "
+                 + std::to_string(columns));
+
+    enzan::wavedb::MergedColumns merging(from, to, columns);
+    std::vector<std::vector<Sample>> sampled;
+    for (const Part& part : parts) {
+        database.merge(part.record, part.highBit, part.lowBit, merging);
+        sampled.emplace_back(columns);
+        database.sample(part.record, from, to, part.highBit, part.lowBit, sampled.back());
+    }
+    std::vector<Sample> merged(columns);
+    merging.finish(merged);
+
+    for (std::size_t column = 0; column < columns; ++column) {
+        SCOPED_TRACE("column " + std::to_string(column));
+        std::uint64_t transitions = 0;
+        bool unknown = false;
+        bool missing = false;
+        bool differs = false;
+        for (const std::vector<Sample>& part : sampled) {
+            transitions += part[column].transitions;
+            unknown = unknown || part[column].anyUnknown;
+            missing = missing || part[column].valueRun == enzan::wavedb::NoChange;
+            differs = differs || (column > 0 && part[column].valueRun != part[column - 1].valueRun);
+        }
+        ASSERT_EQ(merged[column].startTime, sampled.front()[column].startTime);
+        ASSERT_EQ(merged[column].transitions > 0, transitions > 0);
+        ASSERT_EQ(merged[column].anyUnknown, unknown);
+        ASSERT_EQ(merged[column].valueRun == enzan::wavedb::NoChange, missing);
+
+        // A busy column ends a run whatever its value came back to, so only after a quiet one
+        // does it matter whether the run goes on.
+        if (column > 0 && !missing && transitions == 0 && merged[column - 1].transitions == 0
+            && merged[column - 1].valueRun != enzan::wavedb::NoChange) {
+            ASSERT_EQ(merged[column].valueRun != merged[column - 1].valueRun, differs);
+        }
+    }
+}
+
+TEST(WaveformDatabaseTests, ValuesOfEveryNarrowWidthComeBackAsTheyWere) {
+    // Chunks small enough that several are filled, of which the budget holds one or none, for each
+    // width stored packed and the first that is not. Read while the last is still being filled,
+    // one value at a time, several at once and through a summary of some bits, which unpacks.
+    std::mt19937 random(20270102);
+    for (std::uint32_t width = 1; width <= WaveformDatabase::MaxPackedWidth + 1; ++width) {
+        SCOPED_TRACE(width);
+        enzan::wavedb::DatabaseOptions options;
+        options.chunkCapacity = 24;
+        options.memoryBudgetBytes = 16;
+        WaveformDatabase database(options);
+        const std::uint32_t signal = database.addSignal(0, "/tb/s", width);
+
+        std::vector<enzan::eir::BitVector> values;
+        for (std::uint32_t change = 0; change < 150; ++change) {
+            // Whole chunks of known values, and others with an unknown bit here and there.
+            const bool mixed = change / 24 % 2 == 1 && random() % 3 == 0;
+            enzan::eir::BitVector value =
+                enzan::eir::BitVector::filled(width, enzan::eir::Logic::Zero);
+            for (std::uint32_t bit = 0; bit < width; ++bit) {
+                const auto drawn = random() % (mixed ? 4U : 2U);
+                value.set(bit, drawn == 0   ? enzan::eir::Logic::Zero
+                               : drawn == 1 ? enzan::eir::Logic::One
+                               : drawn == 2 ? enzan::eir::Logic::HighZ
+                                            : enzan::eir::Logic::Unknown);
+            }
+            values.push_back(value);
+            database.append(signal, 10 * std::uint64_t{change}, value);
+
+            const auto read = static_cast<std::uint32_t>(random() % (change + 1));
+            ASSERT_EQ(database.valueOfChange(signal, read), values[read]) << read;
+            ASSERT_EQ(database.valueOfChange(signal, change), value) << change;
+            if (random() % 4 != 0) continue;
+
+            std::vector<Sample> columns(7);
+            database.sample(signal, 0, (10 * std::uint64_t{change}) + 1, 0, 0, columns);
+            bool unknown = false;
+            for (const Sample& column : columns) unknown = unknown || column.anyUnknown;
+            ASSERT_EQ(unknown, std::ranges::any_of(values, [](const enzan::eir::BitVector& each) {
+                          return each.get(0) == enzan::eir::Logic::HighZ
+                                 || each.get(0) == enzan::eir::Logic::Unknown;
+                      }));
+
+            std::vector<std::uint64_t> times;
+            std::vector<enzan::eir::Word> words;
+            database.copyChanges(signal, read, change + 1, times, words);
+            ASSERT_EQ(times.size(), change + 1 - read);
+            const std::size_t each = enzan::eir::storageWordsFor(width);
+            ASSERT_EQ(words.size(), times.size() * each);
+            for (std::size_t index = 0; index < times.size(); ++index) {
+                ASSERT_EQ(times[index], 10 * (read + index));
+                ASSERT_EQ(enzan::eir::BitVector::from(
+                              enzan::eir::ConstBitRef(words.data() + (index * each), width)),
+                          values[read + index]);
+            }
+        }
+        EXPECT_GT(database.spilledValueBytes(), 0U);
+    }
+}
+
+TEST(WaveformDatabaseTests, AOneBitSignalsChangeCostsAFewBytes) {
+    WaveformDatabase database;
+    const std::uint32_t signal = database.addSignal(0, "/tb/q", 1);
+    std::mt19937 random(1);
+    std::uint64_t changes = 0;
+    for (std::uint64_t cycle = 0; cycle < 200'000; ++cycle) {
+        if (random() % 2 == 0) continue;
+        appendLiteral(database, signal, 10'000 * cycle, changes++ % 2 == 0 ? "1'b1" : "1'b0");
+    }
+    EXPECT_LT(database.indexBytes() + database.residentValueBytes(), 3 * changes);
+}
+
+TEST(WaveformDatabaseTests, AMergedRowIsItsPartsSampledAndJoined) {
+    // Chunks of four values under a budget of a few, so that reading one change sends out the
+    // one before it.
+    enzan::wavedb::DatabaseOptions options;
+    options.chunkCapacity = 4;
+    options.memoryBudgetBytes = 256;
+    WaveformDatabase database(options);
+
+    const std::array<std::uint32_t, 4> widths{1, 4, 70, 4};
+    const std::array<std::uint32_t, 4> spacing{3, 40, 11, 1};
+    std::vector<std::uint32_t> records;
+    std::uint32_t state = 12345;
+    const auto draw = [&state](std::uint32_t below) {
+        state = (state * 1103515245U) + 12345U;
+        return (state >> 16U) % below;
+    };
+    for (std::uint32_t signal = 0; signal < widths.size(); ++signal) {
+        records.push_back(database.addSignal(signal, "/tb/s", widths[signal]));
+        std::uint64_t time = signal == 1 ? 90 : 0;
+        for (int change = 0; change < 60; ++change) {
+            enzan::eir::BitVector value =
+                enzan::eir::BitVector::filled(widths[signal], enzan::eir::Logic::Zero);
+            for (std::uint32_t bit = 0; bit < widths[signal]; ++bit) {
+                const std::uint32_t drawn = draw(20);
+                value.set(bit, drawn == 0   ? enzan::eir::Logic::Unknown
+                               : drawn == 1 ? enzan::eir::Logic::HighZ
+                               : drawn < 8  ? enzan::eir::Logic::One
+                                            : enzan::eir::Logic::Zero);
+            }
+            database.append(records.back(), time, value);
+            time += 1 + draw(2 * spacing[signal]);
+        }
+    }
+
+    const std::vector<Part> parts{{records[0], 0, 0},
+                                  {records[1], 3, 0},
+                                  {records[2], 66, 62},
+                                  {records[2], 5, 5},
+                                  {records[3], 2, 1}};
+    for (const std::uint64_t from : {0U, 1U, 60U, 95U, 400U, 5000U}) {
+        for (const std::uint64_t length : {1U, 7U, 50U, 333U, 3000U}) {
+            for (const std::size_t columns : {1U, 3U, 50U, 400U}) {
+                expectMergedAsSampled(database, parts, from, from + length, columns);
+                for (const Part& part : parts)
+                    expectMergedAsSampled(database, {part}, from, from + length, columns);
+            }
+        }
+    }
+}
+
+TEST(WaveformDatabaseTests, AConstantInAMergedRowIsUnknownThroughoutOrNowhere) {
+    std::vector<Sample> columns(3);
+    enzan::wavedb::MergedColumns merging(10, 40, columns.size());
+    merging.addConstant(false);
+    merging.finish(columns);
+    EXPECT_FALSE(columns[2].anyUnknown);
+    EXPECT_EQ(columns[2].valueRun, columns[0].valueRun);
+
+    merging.addConstant(true);
+    merging.finish(columns);
+    for (const Sample& column : columns) {
+        EXPECT_TRUE(column.anyUnknown);
+        EXPECT_NE(column.valueRun, enzan::wavedb::NoChange);
+    }
 }
 
 TEST(WaveformDatabaseTests, SampleReportsUnknownValues) {

@@ -2,10 +2,12 @@
 
 #pragma once
 
+#include "common/Assert.h"
 #include "eir/ArrayDimension.h"
 #include "eir/BitVector.h"
 #include "ipc/Codec.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -18,7 +20,7 @@ namespace enzan::ipc {
 /// Bumped whenever a message's fields change in a way an older peer could misread. The handshake
 /// compares it and refuses rather than negotiating: a GUI and a kernel from different builds that
 /// half-understand each other would show wrong values, and correctness comes before convenience.
-constexpr std::uint32_t ProtocolVersion = 9;
+constexpr std::uint32_t ProtocolVersion = 10;
 
 /// What a message is.
 ///
@@ -278,7 +280,7 @@ struct EnumMemberEntry {
     std::string name;
 
     /// Not default-constructible without a width, so an unknown single bit stands in until the
-    /// decoder reads the real one — the same stand-in `ChangeEntry` uses.
+    /// decoder reads the real one — the same stand-in `ParameterEntry` uses.
     eir::BitVector value = eir::BitVector::filled(1, eir::Logic::Unknown);
 };
 
@@ -322,12 +324,6 @@ struct ObjectsMessage {
     std::vector<EnumEntry> enums;
 };
 
-/// One recorded change: the time it was recorded at and the value it set.
-struct ChangeEntry {
-    std::uint64_t time = 0;
-    eir::BitVector value = eir::BitVector::filled(1, eir::Logic::Unknown);
-};
-
 /// One signal's part of a Changes answer.
 struct SignalChanges {
     std::uint32_t signalIndex = 0;
@@ -348,7 +344,25 @@ struct SignalChanges {
     /// the value is not known to be the one drawn.
     std::uint64_t completeTo = 0;
 
-    std::vector<ChangeEntry> entries;
+    /// The time each of the changes was recorded at, and the values they set, one after another
+    /// and each as `eir::storageWordsFor(width)` words. Two arrays rather than a list of changes,
+    /// since a run of a large design brings millions of them, which no allocation each, nor a field
+    /// at a time on either side, could keep up with.
+    std::vector<std::uint64_t> times;
+    std::vector<eir::Word> values;
+
+    /// Appends a change to a value `width` bits wide.
+    void add(std::uint64_t time, eir::ConstBitRef value) {
+        ENZAN_ASSERT(value.width() == width, "a change must match the signal's width");
+        times.push_back(time);
+        values.insert(values.end(), value.aval(),
+                      value.aval() + eir::storageWordsFor(value.width()));
+    }
+
+    /// The value the change numbered `index` here set. Valid while the message is unchanged.
+    [[nodiscard]] eir::ConstBitRef valueOf(std::size_t index) const noexcept {
+        return {values.data() + (index * eir::storageWordsFor(width)), width};
+    }
 };
 
 /// Answers FetchChanges, for every signal it asked about and in its order.
@@ -593,19 +607,14 @@ void serialize(Archive& archive, FetchChangesMessage& message) {
 }
 
 template<typename Archive>
-void serialize(Archive& archive, ChangeEntry& entry) {
-    archive.u64(entry.time);
-    archive.bits(entry.value);
-}
-
-template<typename Archive>
 void serialize(Archive& archive, SignalChanges& changes) {
     archive.u32(changes.signalIndex);
     archive.u32(changes.width);
     archive.u64(changes.first);
     archive.u64(changes.recorded);
     archive.u64(changes.completeTo);
-    archive.list(changes.entries);
+    archive.u64List(changes.times);
+    archive.valueList(changes.values, changes.width, changes.times.size());
 }
 
 template<typename Archive>

@@ -356,7 +356,7 @@ public:
 
     /// The waits armed on `signalIndex` by `@` and `wait`, stale ones not yet swept included.
     [[nodiscard]] std::size_t armedWaits(std::uint32_t signalIndex) const noexcept {
-        return edgeWaiters[signalIndex].waiters.size();
+        return signalStates[signalIndex].waiters.size();
     }
 
     /// Returns a mutable view of a process's register frame.
@@ -446,13 +446,13 @@ public:
     /// True when `signalIndex` changed in the update the current simulation cycle began with:
     /// VHDL's 'event.
     [[nodiscard]] bool changedThisCycle(std::uint32_t signalIndex) const noexcept {
-        return lastChange[signalIndex] == cycle;
+        return signalStates[signalIndex].lastChange == cycle;
     }
 
     /// True when `signalIndex` had a transaction or changed in the update the current simulation
     /// cycle began with: VHDL's 'active.
     [[nodiscard]] bool activeThisCycle(std::uint32_t signalIndex) const noexcept {
-        return lastActive[signalIndex] == cycle;
+        return signalStates[signalIndex].lastActive == cycle;
     }
 
     /// The value `signalIndex` had before its last change, or its value when it has never changed:
@@ -543,7 +543,9 @@ private:
     void resume(std::uint32_t processIndex, std::uint32_t resumePc);
 
     /// Where a process goes when it resumes: Active, or Postponed for a VHDL postponed process.
-    [[nodiscard]] Region resumeRegion(std::uint32_t processIndex) const;
+    [[nodiscard]] Region resumeRegion(std::uint32_t processIndex) const {
+        return dispatch[processIndex].region;
+    }
 
     /// Queues `processIndex`, which is not queued, to run: a port's connection with the others
     /// due in this update, any other process in its region.
@@ -576,24 +578,25 @@ private:
 
     /// Copies a windowed signal's value before a write changes it, and returns the copy; returns
     /// an empty view for a signal nothing watches by window.
-    eir::ConstBitRef keepPrevious(const Signal& signal, eir::ConstBitRef target);
+    eir::ConstBitRef keepPrevious(std::uint32_t signalIndex, eir::ConstBitRef target);
+
+    /// Copies what a process that only copies does; see PartCopy.
+    void runPartCopy(const PartCopy& copy);
+
+    /// Applies a change to the `signalIndex`'s value that `write` makes, which has been found to
+    /// be one, and tells everything that a change concerns.
+    template<typename Write>
+    void applyChange(std::uint32_t signalIndex, eir::BitRef target, Write write);
 
     /// Records that `signalIndex` is about to change from `current`: the cycle it changes in, and,
     /// the first time in that cycle, the value it had, for a signal whose 'last_value is read.
     void recordEvent(std::uint32_t signalIndex, eir::ConstBitRef current);
 
-    /// The cycle each signal last changed in, or `NeverChanged`, for VHDL's 'event; and the cycle
-    /// now, which begins with each batch of updates: a delta cycle's, or a time step's.
-    std::vector<std::uint64_t> lastChange;
-
-    /// The cycle each signal last had a transaction or a change in, for 'active.
-    std::vector<std::uint64_t> lastActive;
+    /// The cycle now, which begins with each batch of updates: a delta cycle's, or a time step's.
     std::uint64_t cycle = 0;
     static constexpr std::uint64_t NeverChanged = ~std::uint64_t{0};
 
-    /// The value each signal had before its last change, for those signals some body reads
-    /// 'last_value of: the Word offset of its copy in `lastValues`, or `NoLastValue`.
-    std::vector<std::uint32_t> lastValueOffset;
+    /// The values kept for 'last_value; see `SignalState::lastValueOffset`.
     std::vector<eir::Word> lastValues;
     static constexpr std::uint32_t NoLastValue = 0xFFFF'FFFFU;
 
@@ -654,9 +657,28 @@ private:
     std::uint32_t callDepthCapacity = 0;
     Scheduler scheduler;
 
-    /// Mutable per-process state. A copy of the image's list, because `resumePc` and
-    /// `queued` change as the simulation runs and the image is shared and const.
+    /// Mutable per-process state. A copy of the image's list, because its waits and its random
+    /// numbers change as the simulation runs and the image is shared and const.
     std::vector<ProcessState> processes;
+
+    /// What waking a process and taking it off a queue need of it, apart from its state and its
+    /// body so that a change that wakes thousands stays in the cache.
+    struct Dispatch {
+        /// Instruction index to resume at. Zero means "start from the beginning".
+        std::uint32_t resumePc = 0;
+
+        /// Where it goes to run.
+        Region region = Region::Active;
+
+        /// eir::Process::connectsPort: it runs as part of the signal update instead.
+        bool connectsPort = false;
+
+        /// True while the process sits in one of the scheduler's queues, so that a signal
+        /// changing twice in one region does not enqueue it twice.
+        bool queued = false;
+    };
+
+    std::vector<Dispatch> dispatch;
 
     /// What holds each signal's overrides (DESIGN_GUIDE.md section 3.7): the override process of
     /// the procedural `assign` holding it and of the `force`, by process index, `FromOutside` for
@@ -961,16 +983,42 @@ private:
         std::uint32_t width = 0;
     };
 
-    /// One signal's dynamic subscriptions, and the length at which arming another first sweeps
-    /// out the stale ones.
-    struct EdgeWaiterList {
+    /// What a change of a signal reads and writes of it, in one cache line: a design changes
+    /// thousands of them in a clock cycle, each once.
+    struct alignas(64) SignalState {
+        /// The cycle it last changed in, or `NeverChanged`, for VHDL's 'event, and the cycle it
+        /// last had a transaction or a change in, for 'active.
+        std::uint64_t lastChange = NeverChanged;
+        std::uint64_t lastActive = NeverChanged;
+
+        /// Its value in the arena.
+        std::uint32_t wordOffset = 0;
+        std::uint32_t bitWidth = 0;
+
+        /// The run of `subscribers` that its changes may wake.
+        std::uint32_t firstSubscriber = 0;
+        std::uint32_t subscriberCount = 0;
+
+        /// The value it had before its last change, when some body reads its 'last_value: the Word
+        /// offset of its copy in `lastValues`, or `NoLastValue`.
+        std::uint32_t lastValueOffset = NoLastValue;
+
+        /// As `Signal::windowed`.
+        bool windowed = false;
+
+        /// Its dynamic subscriptions.
         std::vector<EdgeWaiter> waiters;
-        std::size_t sweepAt = MinimumWaiterSweep;
     };
 
-    static constexpr std::size_t MinimumWaiterSweep = 16;
+    std::vector<SignalState> signalStates;
 
-    std::vector<EdgeWaiterList> edgeWaiters;
+    /// Every signal's static subscriptions, one signal's after another's.
+    std::vector<Signal::Subscriber> subscribers;
+
+    /// By signal, how many dynamic subscriptions it has when arming another first sweeps out the
+    /// stale ones.
+    std::vector<std::size_t> waiterSweepAt;
+    static constexpr std::size_t MinimumWaiterSweep = 16;
 
     /// Arms `waiter` on `signalIndex`.
     ///

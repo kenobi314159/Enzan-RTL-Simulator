@@ -7,6 +7,7 @@
 #include "gui/MainWindow.h"
 #include "gui/Theme.h"
 #include "gui/WaveformModel.h"
+#include "gui/WaveformView.h"
 #include "ipc/KernelServer.h"
 #include "session/Session.h"
 
@@ -16,10 +17,13 @@
 #include <QPlainTextEdit>
 #include <QTemporaryDir>
 
+#include <cstdint>
 #include <cstdio>
 #include <sstream>
 #include <string>
 #include <string_view>
+
+#include <sys/resource.h>
 
 namespace {
 
@@ -30,11 +34,25 @@ public:
     }
 };
 
+/// The clock cycles of a run, when the command line names no other number: enough for what is held
+/// and drawn of them to grow past what a short run shows.
+constexpr int RunCycles = 2000;
+
+/// Long enough for a run of ten times as many, which bench/README.md describes.
+constexpr qint64 PumpLimitMs = 600'000;
+
+/// The most memory the process has held at once, in MiB: the kernel's recording and the window's
+/// copy of it, and everything else.
+long peakMemoryMb() {
+    rusage usage{};
+    return getrusage(RUSAGE_SELF, &usage) == 0 ? usage.ru_maxrss / 1024 : 0;
+}
+
 template<typename Predicate>
 bool pumpUntil(enzan::ipc::KernelServer& server, Predicate done) {
     QElapsedTimer timer;
     timer.start();
-    while (!done() && timer.elapsed() < 60'000) {
+    while (!done() && timer.elapsed() < PumpLimitMs) {
         if (!server.step(0)) return false;
         QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
     }
@@ -52,7 +70,36 @@ int signalRows(const enzan::gui::WaveformModel& model, const QModelIndex& parent
     return count;
 }
 
-int run(const char* source, int width, bool waves) {
+/// Runs the design to its end with every signal shown, then draws the window with the cursor at
+/// each of a number of times. Returns the milliseconds both took, or -1 on failure.
+qint64 timeRun(enzan::ipc::KernelServer& server, enzan::gui::KernelSession& session,
+               enzan::gui::MainWindow& window) {
+    constexpr std::uint64_t CursorMoves = 20;
+
+    auto* view = window.findChild<enzan::gui::WaveformView*>();
+    if (view == nullptr) return -1;
+
+    QElapsedTimer timer;
+    timer.start();
+    session.runUntilFinished();
+    if (!pumpUntil(server, [&] {
+            return session.state() == enzan::ipc::SimulationState::Finished
+                   && session.heldTime() == session.currentTime();
+        })) {
+        std::fprintf(stderr, "the window did not receive the whole run\n");
+        return -1;
+    }
+    if (session.currentTime() == 0) return -1;
+
+    view->zoomFit();
+    for (std::uint64_t move = 1; move <= CursorMoves; ++move) {
+        view->setCursorTime(view->activeCursor(), session.currentTime() * move / CursorMoves);
+        static_cast<void>(window.grab());
+    }
+    return timer.elapsed();
+}
+
+int run(const char* source, int width, int cycles, bool waves, bool simulate) {
     const QTemporaryDir directory;
     if (!directory.isValid()) return 1;
 
@@ -64,6 +111,7 @@ int run(const char* source, int width, bool waves) {
     enzan::session::Session::AnalysisRequest request;
     request.files.emplace_back(source);
     request.parameters.push_back("WIDTH=" + std::to_string(width));
+    request.parameters.push_back("CYCLES=" + std::to_string(cycles));
 
     QElapsedTimer startup;
     startup.start();
@@ -87,6 +135,7 @@ int run(const char* source, int width, bool waves) {
     theme.loadBuiltIn();
     enzan::gui::MainWindow window(session, theme,
                                   enzan::gui::ConfigurationDirectory(directory.path()));
+    window.resize(1920, 1080);
     window.show();
     bool topObjectsReceived = false;
     QObject::connect(&session, &enzan::gui::KernelSession::objectsReceived,
@@ -137,24 +186,32 @@ int run(const char* source, int width, bool waves) {
             return 1;
         }
     }
-    std::printf("result\t%lld\t%lld\t%lld\t%d\n", static_cast<long long>(startupMs),
-                static_cast<long long>(waveMs), static_cast<long long>(scopes), signals);
+    if (simulate) {
+        waveMs = timeRun(server, session, window);
+        if (waveMs < 0) return 1;
+    }
+    std::printf("result\t%lld\t%lld\t%ld\t%lld\t%d\n", static_cast<long long>(startupMs),
+                static_cast<long long>(waveMs), peakMemoryMb(), static_cast<long long>(scopes),
+                signals);
     return 0;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: %s <cells.sv> <width> <startup|waves>\n", argv[0]);
+    if (argc != 4 && argc != 5) {
+        std::fprintf(stderr, "usage: %s <cells.sv> <width> <startup|waves|run> [cycles]\n",
+                     argv[0]);
         return 2;
     }
     const std::string_view mode(argv[3]);
-    if (mode != "startup" && mode != "waves") return 2;
+    if (mode != "startup" && mode != "waves" && mode != "run") return 2;
     bool valid = false;
     const int width = QString::fromLocal8Bit(argv[2]).toInt(&valid);
     if (!valid || width <= 0 || width > 100'000 || width % 32 != 0) return 2;
+    const int cycles = argc == 5 ? QString::fromLocal8Bit(argv[4]).toInt(&valid) : RunCycles;
+    if (!valid || cycles <= 0) return 2;
     qputenv("QT_QPA_PLATFORM", "offscreen");
     const QApplication application(argc, argv);
-    return run(argv[1], width, mode == "waves");
+    return run(argv[1], width, cycles, mode != "startup", mode == "run");
 }

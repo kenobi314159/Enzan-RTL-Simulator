@@ -769,6 +769,11 @@ private:
     /// `shift_left` or `shift_right` of `vector` by `count` elements, likewise.
     NativeResult shiftNative(tree_t call, const Value& vector, const Value& count, bool left,
                              bool isSigned);
+    /// A call of DIVMOD, the procedure numeric_std and numeric_bit divide with, whose slices have a
+    /// length only the run knows: the quotient and the remainder of its first two parameters, which
+    /// its callers give without a metavalue, in its last two. Nothing when `declaration` is
+    /// another.
+    std::optional<bool> nativeDivision(tree_t call, tree_t declaration);
     std::optional<Value> inlineCall(tree_t call, tree_t declaration, tree_t calleeBody,
                                     const std::vector<tree_t>& actuals);
 

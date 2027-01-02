@@ -2,6 +2,9 @@
 
 #include "ipc/Codec.h"
 
+#include "common/Assert.h"
+
+#include <bit>
 #include <cstring>
 
 namespace enzan::ipc {
@@ -22,6 +25,13 @@ std::uint64_t readLittleEndian(std::span<const std::byte> in, std::size_t at, st
         value |= static_cast<std::uint64_t>(in[at + byte]) << (8U * byte);
     }
     return value;
+}
+
+/// Appends words as they lie in memory, which is how they go on the wire.
+void appendWords(std::vector<std::byte>& out, std::span<const std::uint64_t> words) {
+    static_assert(std::endian::native == std::endian::little, "the wire is little-endian");
+    const auto bytes = std::as_bytes(words);
+    out.insert(out.end(), bytes.begin(), bytes.end());
 }
 
 } // namespace
@@ -81,6 +91,19 @@ void MessageWriter::u32List(std::vector<std::uint32_t>& items) {
     for (std::uint32_t& item : items) u32(item);
 }
 
+void MessageWriter::u64List(std::vector<std::uint64_t>& items) {
+    auto count = static_cast<std::uint32_t>(items.size());
+    u32(count);
+    appendWords(*out, items);
+}
+
+void MessageWriter::valueList(std::vector<eir::Word>& words, [[maybe_unused]] std::uint32_t width,
+                              [[maybe_unused]] std::size_t count) {
+    ENZAN_ASSERT(words.size() == count * eir::storageWordsFor(width),
+                 "the values must be as many and as wide as the reader will take them to be");
+    appendWords(*out, words);
+}
+
 void MessageWriter::strList(std::vector<std::string>& items) {
     auto count = static_cast<std::uint32_t>(items.size());
     u32(count);
@@ -96,6 +119,8 @@ bool MessageReader::take(void* target, std::size_t count) {
         fail();
         return false;
     }
+    // An empty list has nowhere to be copied to, and memcpy refuses a null pointer even then.
+    if (count == 0) return true;
     std::memcpy(target, in.data() + position, count);
     position += count;
     return true;
@@ -208,6 +233,45 @@ void MessageReader::u32List(std::vector<std::uint32_t>& items) {
 
     items.resize(count);
     for (std::uint32_t& item : items) u32(item);
+}
+
+void MessageReader::u64List(std::vector<std::uint64_t>& items) {
+    items.clear();
+
+    std::uint32_t count = 0;
+    u32(count);
+    if (broken || std::size_t{count} * 8 > remaining()) {
+        fail();
+        return;
+    }
+
+    items.resize(count);
+    take(items.data(), items.size() * 8);
+}
+
+void MessageReader::valueList(std::vector<eir::Word>& words, std::uint32_t width,
+                              std::size_t count) {
+    words.clear();
+    if (broken || count == 0) return;
+    if (width == 0 || width > MaxSignalBits) {
+        fail();
+        return;
+    }
+
+    // Divided rather than multiplied, so that no pair of numbers can overflow.
+    const std::size_t each = eir::storageWordsFor(width);
+    if (count > remaining() / (each * 8)) {
+        fail();
+        return;
+    }
+
+    words.resize(count * each);
+    take(words.data(), words.size() * 8);
+
+    // As in `bits`: canonical storage is made sure of, not assumed.
+    if (width % eir::BitsPerWord == 0) return;
+    for (std::size_t at = 0; at < words.size(); at += each)
+        eir::BitRef(words.data() + at, width).canonicalize();
 }
 
 void MessageReader::strList(std::vector<std::string>& items) {

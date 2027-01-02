@@ -71,6 +71,11 @@ at one time and a range of times would repeat or lose one of the two. The change
 database's, recorded per settled time slot: a GUI shown delta-level intermediate values would draw
 transitions that no waveform file contains.
 
+**An answer carries two arrays a signal, not a list of changes.** The times and the values are each
+one block, which both ends copy whole. A run can make millions of changes a second, and a change
+that was an object of its own, with an allocation for its value, cost more to carry than to
+simulate.
+
 **Nothing blocks.** A blocking write is precisely how a slow GUI stalls a kernel: a client that
 stops reading fills the socket buffer and the kernel sits in `write` until it comes back. Output
 is queued in the connection and drained whenever the socket will take it, so a client that stops
@@ -98,7 +103,9 @@ the kernel's progress would depend on the client's.
 
 **The poll is throttled, not answered at every slot.** A design with many short time slots would
 otherwise spend a system call on each one. A hundredth of a second is far below what anyone can
-perceive in a Stop button and far above the cost of asking.
+perceive in a Stop button and far above the cost of asking. Output that is waiting is the exception
+and is offered to the socket every millisecond: an answer is far larger than the socket's buffer, and
+one buffer a hundredth of a second would leave the window ever further behind the run.
 
 **A stop is latched.** Clearing it when a run *starts* rather than when one is *asked for* would
 drop a stop that arrived in the gap between the two, and the kernel would run on after the user

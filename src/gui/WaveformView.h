@@ -45,24 +45,42 @@ struct WaveCursor {
     QRect labelRect;
 };
 
+/// The most characters of a value `width` pixels can show, whichever they are. Text past them is
+/// cut before it is laid out, since laying out costs by the character and a wide signal's value
+/// has thousands.
+[[nodiscard]] qsizetype fittingCharacters(const QFontMetrics& metrics, int width);
+
+/// Draws a cell from no more of its text than it has room for.
+///
+/// Qt lays out the whole text to find where to elide it, each time the cell is drawn.
+class ValueItemDelegate : public QStyledItemDelegate {
+    Q_OBJECT
+
+public:
+    explicit ValueItemDelegate(QObject* parent = nullptr) : QStyledItemDelegate(parent) {}
+
+protected:
+    void initStyleOption(QStyleOptionViewItem* option, const QModelIndex& index) const override;
+};
+
 /// Delegate object to modify padding of text inside waveform bus rows.
 ///
 /// Makes sure a value written inside the waveform is actually readable and doesn't collide with
 /// the wave lines. It must be applied to the QTreeView object that represents the waveform
 /// window.
-class WaveBusRowItemDelegate : public QStyledItemDelegate {
+class WaveBusRowItemDelegate : public ValueItemDelegate {
     Q_OBJECT
 
 public:
     /// Vertical pixel padding of text inside a waveform bus row.
     static constexpr std::int32_t VerticalPaddingPixels = 8;
 
-    explicit WaveBusRowItemDelegate(QObject* parent = nullptr) : QStyledItemDelegate(parent) {}
+    explicit WaveBusRowItemDelegate(QObject* parent = nullptr) : ValueItemDelegate(parent) {}
 
     // Overriding sizeHint allows you to add custom padding around the font
     [[nodiscard]] QSize sizeHint(const QStyleOptionViewItem& option,
                                  const QModelIndex& index) const override {
-        const QSize baseSize = QStyledItemDelegate::sizeHint(option, index);
+        const QSize baseSize = ValueItemDelegate::sizeHint(option, index);
 
         return {baseSize.width(), baseSize.height() + VerticalPaddingPixels};
     }
@@ -337,10 +355,14 @@ private:
     /// Summarises one row into `out`, one entry per column.
     ///
     /// A row with children is summarised by merging theirs: it changes wherever any of them
-    /// does, and is constant only where all of them are. That costs what its children cost put
-    /// together, which is the price of the value on its line and is why a row whose children
-    /// are simply its own bits is read from its own trace instead.
+    /// does, and is constant only where all of them are. That costs what its children's changes
+    /// cost put together, which is the price of the value on its line and is why a row whose
+    /// children are simply its own bits is read from its own trace instead.
     [[nodiscard]] bool sampleInto(int rowId, int columns, std::vector<wavedb::Sample>& out) const;
+
+    /// Adds what a row shows to the row it is merged into, its own children's where it shows
+    /// theirs. False when some of it has no trace to summarise, which leaves the whole without one.
+    [[nodiscard]] bool mergeInto(int rowId, wavedb::MergedColumns& into) const;
 
     void syncScrollBar();
     void onScrollBarMoved(int value);

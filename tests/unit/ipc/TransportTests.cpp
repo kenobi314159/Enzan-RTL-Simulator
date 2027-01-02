@@ -182,10 +182,9 @@ TEST(Connection, AMessageSplitAcrossReadsIsReassembled) {
 
     ChangesMessage sent;
     sent.signals.emplace_back().signalIndex = 4;
-    for (std::uint32_t index = 0; index < 500; ++index) {
-        sent.signals.front().entries.push_back(enzan::ipc::ChangeEntry{
-            .time = index, .value = enzan::eir::BitVector::fromUInt64(index, 64)});
-    }
+    sent.signals.front().width = 64;
+    for (std::uint32_t index = 0; index < 500; ++index)
+        sent.signals.front().add(index, enzan::eir::BitVector::fromUInt64(index, 64).ref());
 
     std::vector<std::byte> encoded;
     enzan::ipc::encode(MessageType::Changes, sent, encoded);
@@ -217,9 +216,32 @@ TEST(Connection, AMessageSplitAcrossReadsIsReassembled) {
     ASSERT_TRUE(enzan::ipc::decodePayload(frame.payload, got));
     ASSERT_EQ(got.signals.size(), 1U);
     EXPECT_EQ(got.signals[0].signalIndex, 4U);
-    ASSERT_EQ(got.signals[0].entries.size(), 500U);
-    EXPECT_EQ(got.signals[0].entries[499].time, 499U);
-    EXPECT_EQ(got.signals[0].entries[499].value, enzan::eir::BitVector::fromUInt64(499, 64));
+    ASSERT_EQ(got.signals[0].times.size(), 500U);
+    EXPECT_EQ(got.signals[0].times[499], 499U);
+    EXPECT_EQ(enzan::eir::BitVector::from(got.signals[0].valueOf(499)),
+              enzan::eir::BitVector::fromUInt64(499, 64));
+}
+
+TEST(Connection, AMessageBegunInOneReadIsFinishedByTheNext) {
+    // The messages before it have been returned but are still buffered when the rest arrives.
+    SocketPair pair;
+    TranscriptMessage message;
+    for (const char* text : {"one", "two", "three"}) {
+        message.text = text;
+        pair.left.send(MessageType::Transcript, message);
+    }
+    ASSERT_NO_FATAL_FAILURE(transfer(pair.left, pair.right));
+    EXPECT_EQ(takeTranscript(pair.right), "one");
+
+    message.text = "four";
+    pair.left.send(MessageType::Transcript, message);
+    ASSERT_NO_FATAL_FAILURE(transfer(pair.left, pair.right));
+    EXPECT_EQ(takeTranscript(pair.right), "two");
+    EXPECT_EQ(takeTranscript(pair.right), "three");
+    EXPECT_EQ(takeTranscript(pair.right), "four");
+
+    Frame frame;
+    EXPECT_EQ(pair.right.next(frame), ReceiveStatus::Empty);
 }
 
 TEST(Connection, AFullSocketQueuesRatherThanBlocking) {

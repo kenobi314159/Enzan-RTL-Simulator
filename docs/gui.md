@@ -6,7 +6,7 @@ runs, and lets you drive the run.
 ## Opening a design
 
 ```sh
-enzan run --gui --top tb design.sv testbench.sv
+enzan --gui --top tb design.sv testbench.sv
 ```
 
 elaborates the design and opens a window on it. Press **Run**, click a scope in **Structure**,
@@ -72,8 +72,8 @@ ssh -L /tmp/enzan.sock:/tmp/enzan.sock server
 enzan --gui --attach /tmp/enzan.sock
 ```
 
-The flag you choose sets the lifetime. `enzan run --gui` starts the simulation, so closing the
-window ends it too. `enzan --gui --attach` finds a simulation it did not start, so closing the
+The flag you choose sets the lifetime. `--gui` alone starts the simulation, so closing the
+window ends it too. `--gui --attach` finds a simulation it did not start, so closing the
 window only detaches, and the run can be looked in on again.
 
 ## Themes and settings

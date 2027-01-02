@@ -26,7 +26,7 @@ if(ENZAN_ENABLE_SYSTEMVERILOG AND Python3_Interpreter_FOUND)
   if(ENZAN_BENCH_IVERILOG AND ENZAN_BENCH_VVP)
     add_test(NAME bench.scale
              COMMAND "${PROJECT_SOURCE_DIR}/bench/run-scale.sh" $<TARGET_FILE:enzan>
-                     "${ENZAN_BENCH_IVERILOG}" 1024 "${PROJECT_BINARY_DIR}/bench-scale")
+                     "${ENZAN_BENCH_IVERILOG}" 1024 "${PROJECT_BINARY_DIR}/bench-scale" 200)
     set_tests_properties(bench.scale PROPERTIES TIMEOUT 120)
   endif()
 endif()

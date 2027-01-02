@@ -18,6 +18,7 @@
 class QDataStream;
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <utility>
@@ -34,12 +35,22 @@ struct IndexSelect {
     bool range = false;
 };
 
+/// A limit on rendered text that cuts nothing.
+inline constexpr qsizetype UnlimitedText = std::numeric_limits<qsizetype>::max();
+
+/// The most characters of a value either window's list is given to show, past what any screen has
+/// room for. A group's value is every value below it, which for a large scope is megabytes.
+inline constexpr qsizetype MaximumCellText = 1024;
+
 /// How `value` reads as an array of `dimensions`, in either window: the list of its elements
 /// along the outermost, `{11}{22}`, each read by the dimensions below it, or one number once
 /// the elements are single bits or there are no dimensions left.
+///
+/// No more than `limit` characters are rendered, and one cut short ends in an ellipsis: what shows
+/// a value has room for some of it, and laying out text costs by the character.
 [[nodiscard]] QString renderArray(const eir::BitVector& value,
                                   const std::vector<eir::ArrayDimension>& dimensions,
-                                  eir::Radix radix);
+                                  eir::Radix radix, qsizetype limit = UnlimitedText);
 
 /// One row of the wave window: a trace, or a group holding traces.
 struct WaveRow {
@@ -117,6 +128,10 @@ struct WaveRow {
 
     int parent = -1;
     QVector<int> children;
+
+    /// Where the row was last found among its siblings, which is where it is looked for first. A
+    /// row moves when one above it goes, so this is checked and never trusted.
+    mutable int lastPosition = 0;
 
     /// False for a row whose underlying storage was removed; such rows are skipped.
     bool alive = true;
@@ -345,7 +360,10 @@ public:
     /// reads `{{11}{22}}{{22}{33}}` — the shape of the thing rather than a number with the
     /// boundaries filed off. An array row reads the same way whether it is unpacked or not,
     /// as the list of its elements.
-    [[nodiscard]] QString renderValue(int rowId, runtime::SimTime time) const;
+    ///
+    /// Cut to `limit` characters as `renderArray` cuts, without reading the rows past them.
+    [[nodiscard]] QString renderValue(int rowId, runtime::SimTime time,
+                                      qsizetype limit = UnlimitedText) const;
 
     /// Reads `text` as a value of what the row shows, as `renderValue` writes one, so that what a
     /// row shows can be typed back and means what it showed.
@@ -441,6 +459,9 @@ private:
     [[nodiscard]] int rowOf(int rowId) const;
 
     [[nodiscard]] QVector<int>& siblingsOf(int rowId);
+
+    /// Appends what `renderValue` shows to `text`, stopping once it is longer than `limit`.
+    void appendValue(QString& text, int rowId, runtime::SimTime time, qsizetype limit) const;
 
     void detach(int rowId);
 

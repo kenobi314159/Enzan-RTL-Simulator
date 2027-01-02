@@ -35,6 +35,11 @@ written, or what appears in the transcript.
 value, never merely when it is assigned. The comparison happens before the write, in
 `Kernel::writeSignal`.
 
+**A part copy gives what its bytecode would.** A process that only copies a part of one signal into
+another, as a port connected to a slice does, is recognised by `Image::partCopyOf` and run by
+`Kernel::runPartCopy` without the interpreter. It is the same process in the same place in the
+queue, so the order of everything else is unchanged.
+
 **A delta loop must be diagnosable.** The limit exists, defaults to 10,000 and names the
 processes still queued when it trips. A bare `always` loop with no time control counts each
 iteration as a delta so that the same limit catches it, rather than spinning in the Active

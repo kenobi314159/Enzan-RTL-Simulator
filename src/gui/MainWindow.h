@@ -15,11 +15,13 @@
 #include "gui/WaveformView.h"
 #include "runtime/Time.h"
 
+#include <QElapsedTimer>
 #include <QHash>
 #include <QMainWindow>
 #include <QSet>
 #include <QString>
 #include <QStringList>
+#include <QTimer>
 
 #include <array>
 #include <vector>
@@ -111,6 +113,10 @@ private:
     void onRunStateChanged();
     void onWavesChanged();
     void onWavesCleared();
+
+    /// Shows what has arrived of the waves since they were last shown.
+    void showWaves();
+    void onWavesPauseOver();
     void onDetached(const QString& reason);
     void onRequestFailed(const QString& reason);
 
@@ -346,6 +352,10 @@ private:
     /// the difference rather than resubscribing to everything.
     QVector<std::uint32_t> subscribed;
 
+    /// Set while several rows are added or removed one by one, so that the subscription follows
+    /// the last of them rather than each.
+    bool editingRows = false;
+
     /// The scope the Objects window is showing, so that a reply meant for an insert does not
     /// replace its contents.
     ///
@@ -370,6 +380,17 @@ private:
     /// The scopes of the design the window last showed, to tell a new design from the same one
     /// sent again.
     QStringList knownScopes;
+
+    /// Paces what the waves' changes redraw. They arrive as fast as the kernel records them, and
+    /// showing the rows of a large design takes longer than that, so after each time a pause
+    /// follows of `WavesPauseShare` times what it took: the window then spends most of its time
+    /// taking changes in and answering its user, however much it shows.
+    QTimer wavesPause;
+    QElapsedTimer wavesShown;
+    bool wavesBeingShown = false;
+    bool wavesWaiting = false;
+    static constexpr qint64 WavesPauseShare = 4;
+    static constexpr qint64 WavesPauseMost = 1000;
 };
 
 } // namespace enzan::gui

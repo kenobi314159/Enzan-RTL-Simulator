@@ -360,7 +360,7 @@ void KernelSession::onChanges(const ipc::Frame& frame) {
     bool diverged = false;
     for (const ipc::SignalChanges& changes : message.signals) {
         // Not shown any more, or shown again since and asked for afresh.
-        if (std::ranges::find(shownSignals, changes.signalIndex) == shownSignals.end()) continue;
+        if (!completeTo.contains(changes.signalIndex)) continue;
         if (changes.width == 0) {
             completeTo[changes.signalIndex] = changes.completeTo;
             continue;
@@ -371,11 +371,7 @@ void KernelSession::onChanges(const ipc::Frame& frame) {
         // A value at a width the database was not told about would violate what the database is
         // allowed to assume. It means the two ends disagree, so the signal is left as it is, and
         // counted complete rather than holding every other trace back with it.
-        const auto agrees = [&changes](const ipc::ChangeEntry& entry) {
-            return entry.value.width() == changes.width;
-        };
-        if (database->signal(record).width != changes.width
-            || !std::ranges::all_of(changes.entries, agrees)) {
+        if (database->signal(record).width != changes.width) {
             completeTo[changes.signalIndex] = changes.completeTo;
             continue;
         }
@@ -388,8 +384,8 @@ void KernelSession::onChanges(const ipc::Frame& frame) {
             behind = true;
             continue;
         }
-        for (const ipc::ChangeEntry& entry : changes.entries)
-            database->append(record, entry.time, entry.value);
+        for (std::size_t index = 0; index < changes.times.size(); ++index)
+            database->append(record, changes.times[index], changes.valueOf(index));
         completeTo[changes.signalIndex] = changes.completeTo;
         if (database->changeCount(record) < changes.recorded) behind = true;
         wavesPending = true;
@@ -443,10 +439,7 @@ void KernelSession::advanceExtent() {
 runtime::SimTime KernelSession::heldTime() const noexcept {
     if (shownSignals.empty()) return recordedTime;
     runtime::SimTime held = recordedTime;
-    for (const std::uint32_t signalIndex : shownSignals) {
-        const auto found = completeTo.find(signalIndex);
-        held = std::min(held, found == completeTo.end() ? 0 : found->second);
-    }
+    for (const auto& [signalIndex, time] : completeTo) held = std::min(held, time);
     return held;
 }
 
@@ -454,7 +447,7 @@ void KernelSession::resetDatabase() {
     // Rebuilt rather than cleared: the database is append-only by design, which is what makes
     // it cheap, and a restart is the one event that invalidates everything in it.
     database = std::make_unique<wavedb::WaveformDatabase>();
-    completeTo.clear();
+    for (auto& [signalIndex, time] : completeTo) time = 0;
     extent = 0;
 }
 
@@ -507,8 +500,7 @@ void KernelSession::subscribe(const QVector<std::uint32_t>& signalIndices) {
     send(ipc::MessageType::Subscribe, message);
 
     for (const std::uint32_t signalIndex : signalIndices) {
-        if (std::ranges::find(shownSignals, signalIndex) == shownSignals.end())
-            shownSignals.push_back(signalIndex);
+        if (completeTo.try_emplace(signalIndex, 0).second) shownSignals.push_back(signalIndex);
     }
     // After the subscription, which the kernel answers first: by then it records them all.
     fetchChanges();
@@ -521,10 +513,9 @@ void KernelSession::unsubscribe(const QVector<std::uint32_t>& signalIndices) {
     message.signalIndices.assign(signalIndices.begin(), signalIndices.end());
     send(ipc::MessageType::Unsubscribe, message);
 
-    for (const std::uint32_t signalIndex : signalIndices) {
-        std::erase(shownSignals, signalIndex);
-        completeTo.erase(signalIndex);
-    }
+    for (const std::uint32_t signalIndex : signalIndices) completeTo.erase(signalIndex);
+    std::erase_if(shownSignals,
+                  [this](std::uint32_t signalIndex) { return !completeTo.contains(signalIndex); });
     // The one holding the others back may have gone.
     advanceExtent();
 }

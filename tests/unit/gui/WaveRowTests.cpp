@@ -210,6 +210,25 @@ TEST_F(WaveRowTest, AGroupOfDifferingWidthsReadsAsAList) {
     EXPECT_EQ(model->displayedWidth(group), 9U);
 }
 
+TEST_F(WaveRowTest, AValueIsCutToWhatThereIsRoomFor) {
+    const int group = model->addGroup(QStringLiteral("many"));
+    for (int copy = 0; copy < 600; ++copy) {
+        model->addSignal(clock, group);
+        model->addSignal(counter, group);
+    }
+
+    // Whole unless a limit is given, and whole when it fits one.
+    const QString whole = model->renderValue(group, 400);
+    ASSERT_EQ(whole.size(), 600 * 7);
+    EXPECT_EQ(model->renderValue(group, 400, whole.size()), whole);
+    EXPECT_EQ(model->renderValue(group, 400, 6), QStringLiteral("{0}{28…"));
+
+    // The list beside the traces has a limit of its own, however long the group is.
+    const QModelIndex cell = model->indexOfRow(group).siblingAtColumn(WaveformModel::ValueColumn);
+    EXPECT_EQ(model->data(cell, Qt::DisplayRole).toString().size(),
+              enzan::gui::MaximumCellText + 1);
+}
+
 TEST_F(WaveRowTest, AnEmptyGroupShowsNothing) {
     const int group = model->addGroup(QStringLiteral("empty"));
     EXPECT_TRUE(model->renderValue(group, 400).isEmpty());

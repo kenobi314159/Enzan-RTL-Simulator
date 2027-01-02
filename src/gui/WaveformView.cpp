@@ -53,6 +53,23 @@ constexpr int ScrollResolution = 10'000;
 
 } // namespace
 
+qsizetype fittingCharacters(const QFontMetrics& metrics, int width) {
+    // No character a value is written in is narrower than a quarter of the average one.
+    return 1 + (4 * std::max(width, 0) / std::max(metrics.averageCharWidth(), 1));
+}
+
+void ValueItemDelegate::initStyleOption(QStyleOptionViewItem* option,
+                                        const QModelIndex& index) const {
+    QStyledItemDelegate::initStyleOption(option, index);
+
+    // A size hint is asked for with no cell to fit, and is of all there is.
+    if (!option->rect.isValid()) return;
+    const qsizetype fitting = fittingCharacters(option->fontMetrics, option->rect.width());
+    if (option->text.size() <= fitting) return;
+    option->text.truncate(fitting);
+    option->text += u'…';
+}
+
 WaveformView::WaveformView(const KernelSession& session, const WaveformModel& model,
                            const Theme& themeToUse, QWidget* parent)
     : QWidget(parent), kernelSession(&session), waveModel(&model), theme(&themeToUse) {
@@ -806,43 +823,39 @@ bool WaveformView::sampleInto(int rowId, int columns, std::vector<wavedb::Sample
         return true;
     }
 
-    if (waveRow->children.isEmpty()) return false;
+    wavedb::MergedColumns columnsOfAll(timeAxis.start(), timeAxis.end(),
+                                       static_cast<std::size_t>(columns));
+    if (!std::ranges::all_of(waveRow->children,
+                             [&](int child) { return mergeInto(child, columnsOfAll); }))
+        return false;
 
-    // Allocated per level rather than shared, because this recurses for a group of groups. The rule
-    // against allocating is about the simulation's hot path; a repaint is not one, and a buffer
-    // shared between levels would be overwritten by the level below.
-    std::vector<wavedb::Sample> child;
-    std::vector<std::uint8_t> boundary(static_cast<std::size_t>(columns), 0);
-    std::vector<std::uint8_t> missing(static_cast<std::size_t>(columns), 0);
+    out.resize(static_cast<std::size_t>(columns));
+    columnsOfAll.finish(out);
+    return true;
+}
 
-    out.assign(static_cast<std::size_t>(columns), wavedb::Sample{});
-    bool started = false;
+bool WaveformView::mergeInto(int rowId, wavedb::MergedColumns& into) const {
+    const WaveRow* waveRow = waveModel->row(rowId);
+    if (waveRow == nullptr) return false;
 
-    for (const int childRow : waveRow->children) {
-        if (!sampleInto(childRow, columns, child)) return false;
-
-        for (std::size_t column = 0; column < out.size(); ++column) {
-            if (!started) out[column].startTime = child[column].startTime;
-
-            out[column].transitions += child[column].transitions;
-            out[column].anyUnknown = out[column].anyUnknown || child[column].anyUnknown;
-
-            if (child[column].valueRun == wavedb::NoChange) missing[column] = 1;
-            if (column > 0 && child[column].valueRun != child[column - 1].valueRun) {
-                boundary[column] = 1;
-            }
-        }
-        started = true;
+    if (!waveRow->children.isEmpty() && !waveModel->childrenReconstituteParent(rowId)) {
+        return std::ranges::all_of(waveRow->children,
+                                   [&](int child) { return mergeInto(child, into); });
     }
 
-    // A merged row has no source change index. Its run only has to differ between columns that
-    // show different values, which is what the painter uses it for.
-    std::uint64_t run = 0;
-    for (std::size_t column = 0; column < out.size(); ++column) {
-        if (column > 0 && boundary[column] != 0) ++run;
-        out[column].valueRun = missing[column] != 0 ? wavedb::NoChange : run;
+    if (waveRow->kind == WaveRow::Kind::Parameter) {
+        if (!waveRow->constantValue.has_value()) return false;
+        into.addConstant(waveRow->constantValue->ref().hasUnknown());
+        return true;
     }
+    if (waveRow->kind != WaveRow::Kind::Signal) return false;
 
+    const wavedb::WaveformDatabase& database = kernelSession->waveforms();
+    const std::uint32_t record = database.recordIndexOf(waveRow->signalIndex);
+    if (record == wavedb::WaveformDatabase::NotRecorded) return false;
+
+    const auto [high, low] = WaveformModel::bitRange(*waveRow);
+    database.merge(record, high, low, into);
     return true;
 }
 
@@ -1114,14 +1127,10 @@ void WaveformView::paintBusTrace(QPainter& painter, const QRect& area, int rowId
         }
 
         const int runWidth = static_cast<int>(run - column);
-        const std::optional<eir::BitVector> value = waveModel->valueAt(rowId, sample.startTime);
-        if (!value.has_value()) {
-            column = run;
-            continue;
-        }
 
-        const QColor pen =
-            value.value().ref().hasUnknown() ? theme->color(ThemeColor::WaveUnknown) : normal;
+        // Nothing changes within the run, so what its first column says of the value is so of all
+        // of it. The value itself is not read: a group's is every value below it joined.
+        const QColor pen = sample.anyUnknown ? theme->color(ThemeColor::WaveUnknown) : normal;
         painter.setPen(pen);
 
         // A bus segment: two horizontal rails with slanted shoulders where the value changes,
@@ -1150,9 +1159,10 @@ void WaveformView::paintBusTrace(QPainter& painter, const QRect& area, int rowId
             // The model renders it, not this code: a row whose children are vectors reads as
             // the list of them, and a trace that printed the joined number while the value
             // column beside it printed the list would be two answers to one question.
-            const QString text = waveModel->renderValue(rowId, sample.startTime);
             const QRect textRect(left + shoulder + 2, top, runWidth - (2 * shoulder) - 4,
                                  bottom - top + 1);
+            const QString text = waveModel->renderValue(
+                rowId, sample.startTime, fittingCharacters(metrics, textRect.width()));
             painter.setPen(theme->color(ThemeColor::WaveText));
             painter.drawText(textRect, Qt::AlignVCenter | Qt::AlignLeft,
                              metrics.elidedText(text, Qt::ElideRight, textRect.width()));

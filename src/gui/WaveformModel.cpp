@@ -14,6 +14,7 @@
 #include <QDataStream>
 #include <QIODevice>
 #include <QMimeData>
+#include <QSet>
 
 #include <algorithm>
 #include <cstdint>
@@ -32,26 +33,38 @@ namespace {
 /// window, and a format another application could parse would be a promise to keep it stable.
 constexpr const char* RowMimeType = "application/x-enzan-wave-rows";
 
-/// `renderArray`, over what is left of the dimensions as it recurses.
-QString renderShaped(const eir::BitVector& value, std::span<const eir::ArrayDimension> dimensions,
-                     eir::Radix radix) {
+/// `renderArray`, over what is left of the dimensions as it recurses, appended to `text` until it
+/// is longer than `limit`.
+void appendShaped(QString& text, const eir::BitVector& value,
+                  std::span<const eir::ArrayDimension> dimensions, eir::Radix radix,
+                  qsizetype limit) {
     if (!dimensions.empty() && value.width() % dimensions.front().size() == 0) {
         const std::uint32_t count = dimensions.front().size();
         const std::uint32_t width = value.width() / count;
         if (width > 1) {
-            QString rendered;
             eir::BitVector element = eir::BitVector::filled(width, eir::Logic::Zero);
-            for (std::uint32_t position = 0; position < count; ++position) {
+            for (std::uint32_t position = 0; position < count && text.size() <= limit; ++position) {
                 // The left element is the highest.
                 const std::uint32_t low = (count - 1 - position) * width;
                 for (std::uint32_t bit = 0; bit < width; ++bit)
                     element.set(bit, value.get(low + bit));
-                rendered += u'{' + renderShaped(element, dimensions.subspan(1), radix) + u'}';
+                text += u'{';
+                appendShaped(text, element, dimensions.subspan(1), radix, limit);
+                text += u'}';
             }
-            return rendered;
+            return;
         }
     }
-    return QString::fromStdString(eir::toString(value.ref(), radix));
+    text += QString::fromStdString(eir::toString(value.ref(), radix));
+}
+
+/// Cuts `text` to `limit` characters, the ellipsis that says so after them.
+QString cutTo(QString text, qsizetype limit) {
+    if (text.size() > limit) {
+        text.truncate(limit);
+        text += u'…';
+    }
+    return text;
 }
 
 /// Where `index` falls along `dimension`, counted from its left end, or nothing outside it.
@@ -72,8 +85,10 @@ std::int64_t indexAt(eir::ArrayDimension dimension, std::uint32_t position) {
 } // namespace
 
 QString renderArray(const eir::BitVector& value, const std::vector<eir::ArrayDimension>& dimensions,
-                    eir::Radix radix) {
-    return renderShaped(value, dimensions, radix);
+                    eir::Radix radix, qsizetype limit) {
+    QString text;
+    appendShaped(text, value, dimensions, radix, limit);
+    return cutTo(std::move(text), limit);
 }
 
 WaveformModel::WaveformModel(const KernelSession& session, QObject* parent)
@@ -88,7 +103,12 @@ int WaveformModel::rowOf(int rowId) const {
 
     const QVector<int>& siblings =
         rows[rowId].parent < 0 ? roots : rows[rows[rowId].parent].children;
-    return static_cast<int>(siblings.indexOf(rowId));
+    const int last = rows[rowId].lastPosition;
+    if (last < siblings.size() && siblings[last] == rowId) return last;
+
+    const int position = static_cast<int>(siblings.indexOf(rowId));
+    if (position >= 0) rows[rowId].lastPosition = position;
+    return position;
 }
 
 QVector<int>& WaveformModel::siblingsOf(int rowId) {
@@ -1009,20 +1029,29 @@ bool WaveformModel::childrenAreBits(int rowId) const {
                                [this](int child) { return displayedWidth(child) == 1; });
 }
 
-QString WaveformModel::renderValue(int rowId, runtime::SimTime time) const {
+QString WaveformModel::renderValue(int rowId, runtime::SimTime time, qsizetype limit) const {
+    QString text;
+    appendValue(text, rowId, time, limit);
+    return cutTo(std::move(text), limit);
+}
+
+void WaveformModel::appendValue(QString& text, int rowId, runtime::SimTime time,
+                                qsizetype limit) const {
     const WaveRow* waveRow = row(rowId);
-    if (waveRow == nullptr) return {};
+    if (waveRow == nullptr) return;
 
     // A row whose children are wider than a bit reads as the list of them. Joining a vector of
     // vectors into one number files off the boundaries that are the whole reason it has that
     // shape; a list keeps them, and nests when the children are lists themselves.
     if (showsChildren(rowId) && !childrenReconstituteParent(rowId) && !childrenAreBits(rowId)
         && !waveRow->children.isEmpty()) {
-        QString rendered;
         for (const int child : waveRow->children) {
-            rendered += u'{' + renderValue(child, time) + u'}';
+            if (text.size() > limit) return;
+            text += u'{';
+            appendValue(text, child, time, limit);
+            text += u'}';
         }
-        return rendered;
+        return;
     }
 
     const std::optional<eir::BitVector> value = valueAt(rowId, time);
@@ -1030,7 +1059,8 @@ QString WaveformModel::renderValue(int rowId, runtime::SimTime time) const {
         // A group with nothing joinable in it shows nothing at all, rather than the dash that
         // means "this signal has no value yet": they are different situations. A parameter
         // always has a value, so it reaches neither.
-        return waveRow->kind == WaveRow::Kind::Group ? QString() : QStringLiteral("—");
+        if (waveRow->kind != WaveRow::Kind::Group) text += u'—';
+        return;
     }
 
     if (const EnumInfo* enumeration = enumerationOf(rowId); enumeration != nullptr) {
@@ -1038,13 +1068,16 @@ QString WaveformModel::renderValue(int rowId, runtime::SimTime time) const {
         // nothing. That is what an X is, and what an encoding outside the declared set is, and
         // both are things the reader needs to see rather than be shielded from.
         const QString named = enumeration->nameOf(*value);
-        if (!named.isEmpty()) return named;
+        if (!named.isEmpty()) {
+            text += named;
+            return;
+        }
     }
 
     // An array reads as the list of its elements whether it is unpacked or not, as its unpacked
     // rows read joined: one number for an array of vectors would file off exactly the
     // boundaries that are the reason it has that shape.
-    return renderArray(*value, waveRow->dimensions, waveRow->radix);
+    appendShaped(text, *value, waveRow->dimensions, waveRow->radix, limit);
 }
 
 ValueReading WaveformModel::readValue(int rowId, QStringView text) const {
@@ -1396,10 +1429,12 @@ void WaveformModel::refreshValuesUnder(const QModelIndex& parent) {
 
 QVector<std::uint32_t> WaveformModel::displayedSignals() const {
     QVector<std::uint32_t> signalIndices;
+    QSet<std::uint32_t> seen;
     for (const WaveRow& waveRow : rows) {
         if (!waveRow.alive || waveRow.kind != WaveRow::Kind::Signal) continue;
-        if (!signalIndices.contains(waveRow.signalIndex))
-            signalIndices.push_back(waveRow.signalIndex);
+        if (seen.contains(waveRow.signalIndex)) continue;
+        seen.insert(waveRow.signalIndex);
+        signalIndices.push_back(waveRow.signalIndex);
     }
     return signalIndices;
 }
@@ -1475,7 +1510,7 @@ QVariant WaveformModel::data(const QModelIndex& index, int role) const {
 
     switch (index.column()) {
     case NameColumn: return waveRow.label;
-    case ValueColumn: return renderValue(rowId, cursorTime);
+    case ValueColumn: return renderValue(rowId, cursorTime, MaximumCellText);
     default: return {};
     }
 }

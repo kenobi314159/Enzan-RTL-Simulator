@@ -271,6 +271,8 @@ MainWindow::MainWindow(KernelSession& kernelSession, const Theme& initialTheme,
     connect(session, &KernelSession::objectsReceived, this, &MainWindow::onObjectsReceived);
     connect(session, &KernelSession::runStateChanged, this, &MainWindow::onRunStateChanged);
     connect(session, &KernelSession::wavesChanged, this, &MainWindow::onWavesChanged);
+    wavesPause.setSingleShot(true);
+    connect(&wavesPause, &QTimer::timeout, this, &MainWindow::onWavesPauseOver);
     connect(session, &KernelSession::wavesCleared, this, &MainWindow::onWavesCleared);
     connect(session, &KernelSession::detached, this, &MainWindow::onDetached);
     connect(session, &KernelSession::requestFailed, this, &MainWindow::onRequestFailed);
@@ -342,6 +344,7 @@ void MainWindow::buildDocks() {
 
     objectsView = new QTableView(this);
     objectsView->setModel(objectsModel);
+    objectsView->setItemDelegate(new ValueItemDelegate(objectsView));
     objectsView->setSelectionBehavior(QAbstractItemView::SelectRows);
     objectsView->setSelectionMode(QAbstractItemView::ExtendedSelection);
     objectsView->verticalHeader()->setVisible(false);
@@ -1014,6 +1017,11 @@ void MainWindow::onObjectsReceived(const QString& instancePath,
     objectsModel->setObjects(instancePath, objects);
     objectsModel->setCursorTime(waveView->activeCursorTime());
     objectsView->resizeColumnsToContents();
+
+    // A wide signal's value would push the column after it out of the window.
+    objectsView->setColumnWidth(ObjectsModel::ValueColumn,
+                                std::min(objectsView->columnWidth(ObjectsModel::ValueColumn),
+                                         std::max(objectsView->viewport()->width() / 2, 100)));
 }
 
 void MainWindow::onRunStateChanged() {
@@ -1032,9 +1040,32 @@ void MainWindow::onRunStateChanged() {
 }
 
 void MainWindow::onWavesChanged() {
+    if (wavesPause.isActive()) {
+        wavesWaiting = true;
+    } else {
+        showWaves();
+    }
+}
+
+void MainWindow::showWaves() {
+    wavesWaiting = false;
+    wavesShown.start();
     waveView->extentChanged();
     waveModel->refreshValues();
     objectsModel->refreshValues();
+
+    // Goes off once the painting this asked for is done, which says what showing them took.
+    wavesBeingShown = true;
+    wavesPause.start(0);
+}
+
+void MainWindow::onWavesPauseOver() {
+    if (std::exchange(wavesBeingShown, false)) {
+        const qint64 pause = std::min(WavesPauseShare * wavesShown.elapsed(), WavesPauseMost);
+        wavesPause.start(static_cast<int>(pause));
+    } else if (wavesWaiting) {
+        showWaves();
+    }
 }
 
 void MainWindow::onWavesCleared() {
@@ -1104,12 +1135,15 @@ void MainWindow::addSelectedObjectsToWave() {
     if (selected.isEmpty()) return;
 
     QStringList paths;
+    editingRows = true;
     for (const QModelIndex& index : selected) {
         const SignalInfo* info = objectsModel->objectAt(index.row());
         if (info == nullptr) continue;
         waveModel->addSignal(*info);
         paths << quoteTclWord(info->path);
     }
+    editingRows = false;
+    updateSubscription();
     if (!paths.isEmpty()) echo(QStringLiteral("add wave ") + paths.join(u' '));
 
     // Deliberately nothing else. Expanding everything here — which is what this used to do —
@@ -1400,7 +1434,10 @@ void MainWindow::removeSelectedWaves() {
     // selected, and working forwards through a shrinking selection drops every other row.
     QVector<int> selected = selectedWaveRows();
     std::ranges::sort(selected, std::greater<>());
+    editingRows = true;
     for (const int rowId : selected) waveModel->removeRow(rowId);
+    editingRows = false;
+    updateSubscription();
 }
 
 void MainWindow::setSelectedWaveRadix(eir::Radix radix) {
@@ -1459,16 +1496,20 @@ void MainWindow::setSelectedHighlight(int slot) {
 }
 
 void MainWindow::updateSubscription() {
+    if (editingRows) return;
+
     const QVector<std::uint32_t> wanted = waveModel->displayedSignals();
+    const QSet<std::uint32_t> before(subscribed.cbegin(), subscribed.cend());
+    const QSet<std::uint32_t> after(wanted.cbegin(), wanted.cend());
 
     QVector<std::uint32_t> added;
     for (const std::uint32_t signalIndex : wanted) {
-        if (!subscribed.contains(signalIndex)) added.push_back(signalIndex);
+        if (!before.contains(signalIndex)) added.push_back(signalIndex);
     }
 
     QVector<std::uint32_t> removed;
     for (const std::uint32_t signalIndex : subscribed) {
-        if (!wanted.contains(signalIndex)) removed.push_back(signalIndex);
+        if (!after.contains(signalIndex)) removed.push_back(signalIndex);
     }
 
     // Only the difference is sent. Resubscribing to everything whenever a row is added would

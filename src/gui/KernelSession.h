@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 class QSocketNotifier;
@@ -299,9 +300,10 @@ private:
     /// The signals shown, in the order first asked for, which is the order they are fetched in.
     std::vector<std::uint32_t> shownSignals;
 
-    /// For each shown signal fetched at least once, the time before which the session holds every
-    /// change of it (ipc::SignalChanges::completeTo).
-    std::map<std::uint32_t, runtime::SimTime> completeTo;
+    /// For each shown signal, the time before which the session holds every change of it
+    /// (ipc::SignalChanges::completeTo), zero until it is first fetched. It holds the signals of
+    /// `shownSignals` and no others, so it also answers whether a signal is shown.
+    std::unordered_map<std::uint32_t, runtime::SimTime> completeTo;
 
     /// Whether a FetchChanges is unanswered, and whether to send another once it is: the kernel
     /// has recorded more since it was sent.

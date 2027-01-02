@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <bit>
 #include <format>
+#include <optional>
 #include <vector>
 
 namespace enzan::runtime {
@@ -61,6 +62,7 @@ void Image::buildInstanceTables() {
 
 void Image::buildProcesses() {
     processList.reserve(elaborated->processes().size());
+    partCopyList.reserve(elaborated->processes().size());
     processWriteRoutes.resize(elaborated->processes().size());
 
     // Drivers are ordered by process, then object, so one pass hands each process its runs.
@@ -142,8 +144,61 @@ void Image::buildProcesses() {
                     signalList[state.objectSignals[entry.objectIndex]].windowed = true;
         }
 
+        partCopyList.push_back(partCopyOf(body, state));
         processList.push_back(std::move(state));
     }
+}
+
+PartCopy Image::partCopyOf(const codegen::CompiledBody& body, const ProcessState& state) const {
+    // A read, a store of what it read, and the return. What only falls through its end to run
+    // again is no copy, since the kernel has more to do for it.
+    constexpr PartCopy None;
+    if (body.code.size() != 3 || body.code[2].opcode != eir::Opcode::Return) return None;
+    if (body.kind == eir::ProcessKind::Always && body.sensitivity.empty()) return None;
+    const codegen::Instruction& read = body.code[0];
+    const codegen::Instruction& store = body.code[1];
+
+    // The bit a read or a store begins at, from a register nothing in the body writes, which holds
+    // what the frame starts with.
+    const auto constantAt = [&](std::uint32_t offset, std::uint32_t width,
+                                std::uint32_t limit) -> std::optional<std::uint32_t> {
+        if (width == 0 || width > eir::BitsPerWord) return std::nullopt;
+        if (offset < read.dst + eir::storageWordsFor(read.dstWidth) && read.dst < offset + 2)
+            return std::nullopt;
+        if (body.frameImage[offset + 1] != 0 || body.frameImage[offset] >= limit)
+            return std::nullopt;
+        return static_cast<std::uint32_t>(body.frameImage[offset]);
+    };
+
+    if (read.opcode != eir::Opcode::ReadObject && read.opcode != eir::Opcode::ReadObjectPart)
+        return None;
+    if (store.opcode != eir::Opcode::Store && store.opcode != eir::Opcode::StorePart) return None;
+    const std::uint32_t width = read.dstWidth;
+    if (width == 0 || width > eir::BitsPerWord || store.b != read.dst || store.bWidth != width
+        || !state.writeRoutes[store.dst].direct())
+        return None;
+
+    const Signal& source = signalList[state.objectSignals[read.a]];
+    const std::uint32_t targetIndex = state.writeSignals[store.a];
+    const Signal& target = signalList[targetIndex];
+    const std::optional<std::uint32_t> sourceBit =
+        read.opcode == eir::Opcode::ReadObject ? std::optional<std::uint32_t>(0)
+                                               : constantAt(read.b, read.bWidth, source.bitWidth);
+    const std::optional<std::uint32_t> targetBit =
+        store.opcode == eir::Opcode::Store ? std::optional<std::uint32_t>(0)
+                                           : constantAt(store.c, store.cWidth, target.bitWidth);
+    if (!sourceBit || !targetBit) return None;
+    if (read.opcode == eir::Opcode::ReadObject && source.bitWidth != width) return None;
+    if (store.opcode == eir::Opcode::Store && target.bitWidth != width) return None;
+    if (width > source.bitWidth - *sourceBit || width > target.bitWidth - *targetBit) return None;
+
+    return {.sourceOffset = source.wordOffset,
+            .sourceWidth = source.bitWidth,
+            .sourceBit = *sourceBit,
+            .target = targetIndex,
+            .targetBit = *targetBit,
+            .width = width,
+            .instructions = static_cast<std::uint32_t>(body.code.size())};
 }
 
 void Image::buildSubprograms() {

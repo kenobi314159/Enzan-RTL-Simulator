@@ -47,6 +47,9 @@ keyword, such as `logic`, `bit`, `int` or `final`, which then has to be renamed.
 - An event control whose expression reads a variable local to the process or subprogram, or has a
   side effect.
 - A net declaration delay on an `inout` port, or combined with a module path delay.
+- A part-select that starts below its vector's lowest bit. With a constant position it is refused;
+  with a variable one, as `v[i -: 8]` has where `i` is under 7, it reads X and writes nothing,
+  where the bits that are in range should be kept.
 - `trireg`, `interconnect`, user-defined nettypes, `highz` strengths, and the resistive and
   bidirectional switches.
 - Most system functions beyond those above; any slang computes while analysing works too.
@@ -86,6 +89,8 @@ Enzan reads VHDL of IEEE 1076-1993, 2000, 2002, 2008 and 2019, as `--std` says, 
   and OSVVM are built on.
 - Values whose length only the run knows, beyond the strings of a subprogram and slices assigned,
   concatenated for it, written or shown as digits, or given to a reduction operator.
+- `/`, `rem` and `mod` of a `numeric_std` vector and an integer that only the run knows; by a
+  constant, and of two vectors, they work.
 - `'path_name` and `'instance_name` anywhere but a message or a `write`, or of what a package or a
   subprogram declares.
 

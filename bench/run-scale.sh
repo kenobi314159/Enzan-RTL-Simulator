@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Run the fixed, synthetic active-cell benchmark after checking Icarus's smaller reference.
-# Usage: run-scale.sh <enzan> <iverilog> <width> <work-directory>
+# Usage: run-scale.sh <enzan> <iverilog> <width> <work-directory> [cycles]
 set -euo pipefail
 
-if [[ $# -ne 4 ]]; then
-    printf 'usage: %s <enzan> <iverilog> <width> <work-directory>\n' "$0" >&2
+if [[ $# -ne 4 && $# -ne 5 ]]; then
+    printf 'usage: %s <enzan> <iverilog> <width> <work-directory> [cycles]\n' "$0" >&2
     exit 2
 fi
 if [[ ! -x "$1" || ! -x "$2" ]] || ! command -v vvp >/dev/null || ! command -v python3 >/dev/null; then
@@ -14,6 +14,12 @@ if [[ ! -x "$1" || ! -x "$2" ]] || ! command -v vvp >/dev/null || ! command -v p
 fi
 if [[ ! "$3" =~ ^[1-9][0-9]{0,6}$ ]] || (( $3 < 32 || $3 > 1000000 || $3 % 32 != 0 )); then
     printf 'width must be a multiple of 32 between 32 and 1000000\n' >&2
+    exit 2
+fi
+# Long enough by default that running the design, rather than preparing it, is most of the time.
+readonly cycles=${5:-2000}
+if [[ ! "$cycles" =~ ^[1-9][0-9]{0,6}$ ]]; then
+    printf 'cycles must be a number between 1 and 9999999\n' >&2
     exit 2
 fi
 readonly enzan=$(realpath "$1")
@@ -46,17 +52,28 @@ grep '^state=' "$work/icarus.out" >"$work/icarus.states"
 grep '^state=' "$work/enzan-reference.out" >"$work/enzan-reference.states"
 diff -u "$work/icarus.states" "$work/enzan-reference.states"
 
-python3 - "$enzan" "$width" "$source" "$work" <<'PY'
+# The run measured is held to as many cycles of one 32-cell tile under Icarus, which has every tile's
+# state; the network checks that they all do.
+"$iverilog" -g2012 -s bench -Pbench.WIDTH=32 "-Pbench.CYCLES=$cycles" -o "$work/tile.vvp" \
+    "$source" >"$work/icarus-tile-build.log" 2>&1
+vvp "$work/tile.vvp" >"$work/icarus-tile.out" 2>"$work/icarus-tile.err"
+ones=$(sed -n "s/^cells=32 cycles=$cycles ones=\([0-9]*\)\$/\1/p" "$work/icarus-tile.out")
+if [[ ! "$ones" =~ ^[0-9]+$ ]]; then
+    printf 'Icarus produced no result for one tile; see %s\n' "$work/icarus-tile.out" >&2
+    exit 1
+fi
+
+python3 - "$enzan" "$width" "$cycles" "$source" "$work" <<'PY'
 import os
 from pathlib import Path
 import subprocess
 import sys
 import time
 
-enzan, width, source, work_arg = sys.argv[1:]
+enzan, width, cycles, source, work_arg = sys.argv[1:]
 work = Path(work_arg)
 command = [enzan, "--top", "bench", "--timescale", "ns", f"-GWIDTH={width}",
-           "--phase-timings", source]
+           f"-GCYCLES={cycles}", "--phase-timings", source]
 with (work / "enzan.out").open("w") as output, (work / "enzan.err").open("w") as errors:
     start = time.monotonic_ns()
     process = subprocess.Popen(command, stdout=output, stderr=errors)
@@ -69,7 +86,7 @@ with (work / "enzan.out").open("w") as output, (work / "enzan.err").open("w") as
         print(f"Enzan exited with status {process.returncode}; see {work / 'enzan.err'}", file=sys.stderr)
         sys.exit(1)
 PY
-expected="cells=$width cycles=20 ones=$((width / 32 * 17))"
+expected="cells=$width cycles=$cycles ones=$((width / 32 * ones))"
 if [[ $(grep -c '^cells=' "$work/enzan.out" || true) -ne 1 ]] || ! grep -Fxq "$expected" "$work/enzan.out"; then
     printf 'Enzan produced an unexpected result; see %s\n' "$work/enzan.out" >&2
     exit 1

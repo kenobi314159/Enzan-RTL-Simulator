@@ -195,6 +195,7 @@ TEST_F(WaveformRecorderTest, ChangesBelongToTheSlotThatEnded) {
     set("/tb/count", "8'h2b");
 
     recorder->onTimeAdvance(30);
+    recorder->handOver();
 
     const std::uint32_t count = recordOf("/tb/count");
     EXPECT_EQ(database.valueAt(count, 9), std::optional(literal("8'bxxxxxxxx")));
@@ -214,10 +215,38 @@ TEST_F(WaveformRecorderTest, SeveralChangesInOneSlotCollapseToTheSettledValue) {
     set("/tb/count", "8'h02");
     set("/tb/count", "8'h03");
     recorder->onTimeAdvance(20);
+    recorder->handOver();
 
     const std::uint32_t count = recordOf("/tb/count");
     EXPECT_EQ(database.changeCount(count), 2U) << "time zero, then one settled value at 10";
     EXPECT_EQ(database.valueAt(count, 10), std::optional(literal("8'h03")));
+}
+
+TEST_F(WaveformRecorderTest, EveryChangeReachesTheDatabaseWheneverItIsHandedOver) {
+    // Far more changes than are held back of a signal, some further apart than the time held with
+    // one can say, and the database read at uneven points between them.
+    build(twoScopeDesign(), "tb");
+    recorder->start();
+
+    std::vector<std::pair<std::uint64_t, std::string>> recorded;
+    std::uint64_t time = 0;
+    for (std::uint32_t change = 1; change < 100; ++change) {
+        time += change % 13 == 0 ? std::uint64_t{5} << 32U : 10;
+        recorder->onTimeAdvance(time);
+        const std::string value = change % 7 == 0 ? "8'bxz01xz01" : "8'd" + std::to_string(change);
+        set("/tb/count", value);
+        recorded.emplace_back(time, value);
+
+        if (change % 17 != 0 && change != 99) continue;
+        recorder->onTimeAdvance(time + 1);
+        recorder->handOver();
+        const std::uint32_t count = recordOf("/tb/count");
+        ASSERT_EQ(database.changeCount(count), 1 + recorded.size()) << "time zero and each change";
+        for (std::size_t index = 0; index < recorded.size(); ++index) {
+            EXPECT_EQ(database.timeOfChange(count, index + 1), recorded[index].first);
+            EXPECT_EQ(database.valueOfChange(count, index + 1), literal(recorded[index].second));
+        }
+    }
 }
 
 TEST_F(WaveformRecorderTest, TheScopeFilterReachesTheDatabase) {
@@ -252,6 +281,7 @@ TEST_F(WaveformRecorderTest, ASignalOutsideTheScopeIsRecordedFromWhenItIsAsked) 
     recorder->onTimeAdvance(30);
     set("/tb/count", "8'h03");
     recorder->onTimeAdvance(40);
+    recorder->handOver();
 
     const std::uint32_t count = recordOf("/tb/count");
     ASSERT_NE(count, WaveformDatabase::NotRecorded);

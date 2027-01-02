@@ -136,7 +136,7 @@ public:
     [[nodiscard]] const std::string& error() const noexcept { return lastError; }
 
 private:
-    /// Drops the bytes handed out by the previous `next`.
+    /// Drops the bytes `next` has handed out, before more are read after them.
     void dropConsumed();
 
     Descriptor handle;
@@ -146,8 +146,10 @@ private:
 
     std::vector<std::byte> incoming;
 
-    /// Bytes the previous `next` returned, to be dropped before the next one is looked for.
-    std::size_t pendingConsume = 0;
+    /// Where the first frame `next` has not returned starts. The bytes before it are dropped when
+    /// more are read rather than at each frame, since that moves everything buffered: a thousand
+    /// small frames read at once would move the last of them a thousand times.
+    std::size_t inOffset = 0;
 
     std::string lastError;
 };

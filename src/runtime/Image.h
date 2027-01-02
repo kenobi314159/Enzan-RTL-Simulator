@@ -110,9 +110,6 @@ struct ProcessState {
     /// does not touch.
     std::span<const WriteRoute> writeRoutes;
 
-    /// Instruction index to resume at. Zero means "start from the beginning".
-    std::uint32_t resumePc = 0;
-
     /// Counts the process's waits on edges. A wait on an event list arms one subscription per
     /// entry under the current count, and the first to fire advances it, which is what makes
     /// the others stale rather than able to resume the process a second time.
@@ -123,12 +120,28 @@ struct ProcessState {
     /// (IEEE 1800 section 18.14). Set when the kernel starts.
     std::uint64_t randomState = 0;
 
-    /// True while the process sits in one of the scheduler's queues, so that a signal
-    /// changing twice in one region does not enqueue it twice.
-    bool queued = false;
-
     /// A readable identifier such as `/tb/u_dut always_ff@counter.sv:14`.
     std::string name;
+};
+
+/// What a process does that only copies a part of one signal into a part of another, each at a
+/// place known beforehand: the connection of a port to an element or a slice, of which a netlist
+/// has one for each pin. The kernel runs it from this, without the process's body and frame.
+struct PartCopy {
+    /// The signal read: where its value is in the arena, its width, and the first bit read.
+    std::uint32_t sourceOffset = 0;
+    std::uint32_t sourceWidth = 0;
+    std::uint32_t sourceBit = 0;
+
+    /// The signal written, and the first bit written.
+    std::uint32_t target = 0;
+    std::uint32_t targetBit = 0;
+
+    /// The bits copied, at most a word of them, or zero for a process that does anything else.
+    std::uint32_t width = 0;
+
+    /// The instructions of the body this stands for.
+    std::uint32_t instructions = 0;
 };
 
 /// A subprogram's compiled body bound to the instance whose objects it reaches
@@ -184,6 +197,9 @@ public:
 
     [[nodiscard]] std::vector<ProcessState>& mutableProcesses() noexcept { return processList; }
 
+    /// What each process copies, by process index; see PartCopy.
+    [[nodiscard]] std::span<const PartCopy> partCopies() const noexcept { return partCopyList; }
+
     [[nodiscard]] std::span<const BoundSubprogram> subprograms() const noexcept {
         return subprogramList;
     }
@@ -236,6 +252,10 @@ private:
 
     void buildProcesses();
 
+    /// What `state`, running `body`, copies, when it does nothing else.
+    [[nodiscard]] PartCopy partCopyOf(const codegen::CompiledBody& body,
+                                      const ProcessState& state) const;
+
     void buildSubprograms();
 
     /// Works out the deepest chain of calls, and whether any call can reach itself.
@@ -247,6 +267,7 @@ private:
 
     std::vector<Signal> signalList;
     std::vector<ProcessState> processList;
+    std::vector<PartCopy> partCopyList;
 
     /// Per-instance tables, indexed by instance then by object index. Owned here so
     /// that the spans in ProcessState stay valid for the image's lifetime.

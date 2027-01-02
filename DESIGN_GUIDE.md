@@ -880,6 +880,9 @@ The scheduler implements section 3:
 - **Activity-based** signal update: a process is scheduled only when a signal it is sensitive to
   actually changes value, not merely when it is assigned. This is one of the largest single
   performance wins available and MUST be present.
+- **A process that only copies a part of a signal is not interpreted.** A port connection of a slice
+  is such a process, and a structural design has more of them than of anything else, so the kernel
+  recognises its bytecode when the image is built and makes the copy itself.
 
 ### 6.3 JIT (deferred to M8; then dropped)
 
@@ -945,6 +948,11 @@ not to justify threading the kernel now.
 Per-signal append-only chunks of value changes, plus a time index for random access. Values are read
 from the state arena (4.3) at capture time, so the changes within a time slot collapse into the
 value it settles on.
+
+**What one change costs is what bounds a run.** A clocked design of a few thousand cells makes tens
+of millions of changes in a few thousand cycles, and both the kernel and the window hold them. So
+times and narrow values are stored packed, a few bytes a change, and a change is copied between the
+two ends in bulk rather than as an object of its own.
 
 ### 7.3 Export formats
 
@@ -1348,6 +1356,10 @@ drawn from one summary per column, answered from the change index, rather than b
 transitions. Getting this wrong makes the viewer unusable on exactly the large designs Enzan
 targets, and it is difficult to retrofit.
 
+**A group's cost MUST NOT be that of everything below it, times the window.** A group shows its rows
+joined, and a whole scope's is thousands of them. So its trace is merged from its rows' changes, at
+most one a column each, and no more of a value is rendered than there is room for.
+
 **One exception is a defect to be paid off, not a design**: a row showing a bit range of a signal is
 summarised from the values, because the index counts changes of the whole signal and would draw a
 bit that never moved as busy wherever its bus moved. A wrong picture is worse than a slow one (1.2).
@@ -1357,6 +1369,9 @@ The way back to the pixel bound is a per-bit change index.
 between repaints, and the canvas moves the pixels it has by a distance measured from the list
 itself. Anything the geometry cannot account for repaints instead: traces beside the wrong names
 would be a window that looks plausible and lies.
+
+**Drawing MUST NOT take the time the run needs.** While a run goes on, the window redraws the waves
+no more often than keeps drawing to a fraction of its time, and at least about once a second.
 
 Required features: multiple named cursors, cursor locking, zoom and pan, grouping, extracting a bit
 range into its own row, and a radix per row — hexadecimal for multi-bit values by default, a line
@@ -2067,6 +2082,9 @@ mistranslated:
   `fork`, `highz` strengths, resistive and bidirectional switches, the module paths 5.1 refuses, net
   aliases, a procedural `assign` or `force` of part of an object, and the concurrent assertions
   5.1 refuses.
+- A part-select from a variable position below its vector's lowest bit. It is the exception to being
+  refused: it reads X and writes nothing at all, where IEEE 1800 section 11.5.1 keeps the bits that
+  are in range.
 - VHDL access types beyond what `std.textio` needs, protected types and configuration declarations.
 - VHDL's `'path_name` and `'instance_name` other than in a message or a `write`, and of what a
   package or a subprogram declares or of an instance's label.

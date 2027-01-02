@@ -736,6 +736,7 @@ void KernelServer::onFetchChanges(const Frame& frame) {
         std::uint64_t granted = 0;
     };
 
+    recorder->handOver();
     std::vector<Wanted> wanted(request.signals.size());
     for (std::size_t index = 0; index < request.signals.size(); ++index) {
         const ChangeCursor& cursor = request.signals[index];
@@ -787,12 +788,7 @@ void KernelServer::onFetchChanges(const Frame& frame) {
         if (signal.record == wavedb::WaveformDatabase::NotRecorded) continue;
 
         const std::uint64_t end = signal.first + signal.granted;
-        changes.entries.reserve(static_cast<std::size_t>(signal.granted));
-        for (std::uint64_t change = signal.first; change < end; ++change) {
-            changes.entries.push_back(
-                ChangeEntry{.time = database->timeOfChange(signal.record, change),
-                            .value = database->valueOfChange(signal.record, change)});
-        }
+        database->copyChanges(signal.record, signal.first, end, changes.times, changes.values);
         // Short of the last, the client's copy is complete only before the first change left out.
         if (end < changes.recorded) changes.completeTo = database->timeOfChange(signal.record, end);
     }
@@ -905,8 +901,12 @@ bool KernelServer::shouldInterrupt() {
     const auto now = std::chrono::steady_clock::now();
     if (now - lastPump >= PumpInterval) {
         lastPump = now;
+        lastFlush = now;
         readRequests();
         pump();
+    } else if (now - lastFlush >= FlushInterval && connection.hasPendingOutput()) {
+        lastFlush = now;
+        if (!connection.flush()) closeClient(connection.error());
     }
 
     return stopRequested || exitRequested;
@@ -984,9 +984,8 @@ void KernelServer::sendFailure(std::string reason) {
 }
 
 std::size_t KernelServer::changeBytes(std::uint32_t width) noexcept {
-    // A time, and a value as the codec writes one: its width, then both planes of its words.
-    return sizeof(std::uint64_t) + sizeof(std::uint32_t)
-           + (eir::storageWordsFor(width) * sizeof(eir::Word));
+    // A time, and a value as the codec writes one: both planes of its words.
+    return sizeof(std::uint64_t) + (eir::storageWordsFor(width) * sizeof(eir::Word));
 }
 
 runtime::SimTime KernelServer::latestRecordedTime() const noexcept {

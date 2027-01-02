@@ -332,6 +332,12 @@ private:
     std::chrono::steady_clock::time_point lastPump;
 
     static constexpr std::chrono::milliseconds PumpInterval{10};
+
+    /// How often what the socket had no room for is offered to it again during a run. The socket
+    /// holds a fraction of an answer of changes, so at the pump's pace a client showing much of a
+    /// busy design would be sent its changes more slowly than they are recorded.
+    std::chrono::steady_clock::time_point lastFlush;
+    static constexpr std::chrono::milliseconds FlushInterval{1};
 };
 
 } // namespace enzan::ipc

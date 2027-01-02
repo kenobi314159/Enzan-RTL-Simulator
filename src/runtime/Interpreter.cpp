@@ -214,6 +214,38 @@ public:
         return true;
     }
 
+    /// A value of a word or less put into a destination of any width, at a known offset that keeps
+    /// it inside: one step of a concatenation.
+    [[nodiscard]] bool splicePart() const noexcept {
+        const std::uint32_t width = instruction.aWidth;
+        if (width == 0 || width > eir::BitsPerWord || !known(instruction.b, instruction.bWidth))
+            return false;
+        const Word low = frame[instruction.b];
+        if (low >= instruction.dstWidth || width > instruction.dstWidth - low) return false;
+        const auto index = static_cast<std::uint32_t>(low / eir::BitsPerWord);
+        const auto shift = static_cast<unsigned>(low % eir::BitsPerWord);
+        const Word mask = widthMask(width);
+        const auto write = [&](Word* plane, Word value) {
+            plane[index] = (plane[index] & ~(mask << shift)) | (value << shift);
+            if (shift + width > eir::BitsPerWord) {
+                const unsigned spill = eir::BitsPerWord - shift;
+                plane[index + 1] = (plane[index + 1] & ~(mask >> spill)) | (value >> spill);
+            }
+        };
+        write(frame + instruction.dst, frame[instruction.a]);
+        write(frame + instruction.dst + eir::wordsFor(instruction.dstWidth),
+              frame[instruction.a + 1]);
+        return true;
+    }
+
+    /// An object's whole value, known or not.
+    [[nodiscard]] bool read(eir::ConstBitRef object) const noexcept {
+        if (!fits() || object.width() != instruction.dstWidth) return false;
+        frame[instruction.dst] = object.aval()[0];
+        frame[instruction.dst + 1] = object.bval()[0];
+        return true;
+    }
+
 private:
     [[nodiscard]] bool fits() const noexcept {
         return instruction.dstWidth != 0 && instruction.dstWidth <= eir::BitsPerWord;
@@ -238,7 +270,7 @@ private:
 Interpreter::Interpreter(Kernel& owner) noexcept : kernel(owner) {}
 
 ExecutionResult Interpreter::run(std::uint32_t processIndex) {
-    ProcessState& state = kernel.processes[processIndex];
+    const ProcessState& state = kernel.processes[processIndex];
 
     // The body running and what it is bound to: the process's own, until it calls a subprogram
     // and while it is in one. Everything below reaches registers, objects and routes through
@@ -249,8 +281,7 @@ ExecutionResult Interpreter::run(std::uint32_t processIndex) {
                          .writeSignals = state.writeSignals,
                          .writeRoutes = state.writeRoutes,
                          .calls = state.calls};
-    const std::uint32_t pc = state.resumePc;
-    state.resumePc = 0;
+    const std::uint32_t pc = std::exchange(kernel.dispatch[processIndex].resumePc, 0);
     const ExecutionResult result = execute(processIndex, own, pc, 0);
     // Whatever strings of run-time length it made are gone once it has suspended.
     kernel.releaseScratch(0);
@@ -395,6 +426,7 @@ ExecutionResult Interpreter::execute(std::uint32_t processIndex, Activation curr
         }
 
         case eir::Opcode::ReadObject:
+            if (oneWord.read(objectValue(instruction.a))) break;
             bitops::copy(reg(instruction.dst, instruction.dstWidth), objectValue(instruction.a));
             break;
 
@@ -775,6 +807,7 @@ ExecutionResult Interpreter::execute(std::uint32_t processIndex, Activation curr
         case eir::Opcode::SplicePart:
             // The destination is read as well as written: this is how the compiler
             // builds a concatenation and how it writes through a part select.
+            if (oneWord.splicePart()) break;
             bitops::assignPart(reg(instruction.dst, instruction.dstWidth),
                                reg(instruction.a, instruction.aWidth),
                                reg(instruction.b, instruction.bWidth));

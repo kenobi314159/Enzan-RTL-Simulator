@@ -220,7 +220,8 @@ Kernel::Kernel(const Image& designImageToRun, DiagnosticEngine& engine, KernelOp
       weakScratch(resolvedScratch.size(), 0),
       classScratch(resolvedScratch.size(), 0),
       windowScratch(windowScratchWords(designImageToRun), 0),
-      edgeWaiters(designImageToRun.signals().size()) {
+      signalStates(designImageToRun.signals().size()),
+      waiterSweepAt(designImageToRun.signals().size(), MinimumWaiterSweep) {
     callsInProgress.reserve(callDepthCapacity);
 
     // One projected waveform per object each process writes, which is one per driver a VHDL
@@ -233,19 +234,38 @@ Kernel::Kernel(const Image& designImageToRun, DiagnosticEngine& engine, KernelOp
     }
     projectedWaveforms.resize(drivers);
 
-    // A shadow of each signal whose 'last_value a body reads, found where it is read.
     const std::span<const Signal> signals = designImageToRun.signals();
-    lastChange.assign(signals.size(), NeverChanged);
-    lastActive.assign(signals.size(), NeverChanged);
-    lastValueOffset.assign(signals.size(), NoLastValue);
+    for (std::size_t signalIndex = 0; signalIndex < signals.size(); ++signalIndex) {
+        const Signal& signal = signals[signalIndex];
+        SignalState& state = signalStates[signalIndex];
+        state.wordOffset = signal.wordOffset;
+        state.bitWidth = signal.bitWidth;
+        state.firstSubscriber = static_cast<std::uint32_t>(subscribers.size());
+        state.subscriberCount = static_cast<std::uint32_t>(signal.subscribers.size());
+        state.windowed = signal.windowed;
+        subscribers.insert(subscribers.end(), signal.subscribers.begin(), signal.subscribers.end());
+    }
+
+    dispatch.resize(processes.size());
+    for (std::size_t processIndex = 0; processIndex < processes.size(); ++processIndex) {
+        const codegen::CompiledBody& body =
+            designImageToRun.compiledDesign().body(processes[processIndex].bodyIndex);
+        Dispatch& entry = dispatch[processIndex];
+        entry.connectsPort = body.connectsPort;
+        if (body.reactive) entry.region = Region::Reactive;
+        if (body.postponed) entry.region = Region::Postponed;
+    }
+
+    // A shadow of each signal whose 'last_value a body reads, found where it is read.
     const auto keepLastValues = [&](std::uint32_t bodyIndex,
                                     std::span<const std::uint32_t> objectSignals) {
         for (const codegen::Instruction& instruction :
              designImageToRun.compiledDesign().body(bodyIndex).code) {
             if (instruction.opcode != eir::Opcode::ReadLastValue) continue;
             const std::uint32_t signalIndex = objectSignals[instruction.a];
-            if (lastValueOffset[signalIndex] != NoLastValue) continue;
-            lastValueOffset[signalIndex] = static_cast<std::uint32_t>(lastValues.size());
+            std::uint32_t& offset = signalStates[signalIndex].lastValueOffset;
+            if (offset != NoLastValue) continue;
+            offset = static_cast<std::uint32_t>(lastValues.size());
             const std::size_t words = eir::storageWordsFor(signals[signalIndex].bitWidth);
             lastValues.resize(lastValues.size() + (2 * words));
         }
@@ -296,9 +316,11 @@ void Kernel::initialize() {
     heap.clear();
     freedHandles.clear();
     scratch.clear();
-    for (EdgeWaiterList& list : edgeWaiters) {
-        list.waiters.clear();
-        list.sweepAt = MinimumWaiterSweep;
+    for (SignalState& state : signalStates) state.waiters.clear();
+    std::ranges::fill(waiterSweepAt, MinimumWaiterSweep);
+    for (Dispatch& entry : dispatch) {
+        entry.resumePc = 0;
+        entry.queued = false;
     }
     std::ranges::fill(frameStorage, eir::Word{});
     for (const ProcessState& state : processes)
@@ -326,8 +348,7 @@ void Kernel::initialize() {
         designImage->initializeBoundaries(stateArena, diagnostics, boundaryChanged, false));
     for (std::uint64_t pass = 0; !stopping(); ++pass) {
         for (std::uint32_t processIndex = 0; processIndex < processes.size(); ++processIndex) {
-            if (designImage->compiledDesign().body(processes[processIndex].bodyIndex).connectsPort)
-                wake(processIndex);
+            if (dispatch[processIndex].connectsPort) wake(processIndex);
         }
         runConnections();
         if (stopping()) break;
@@ -347,17 +368,16 @@ void Kernel::initialize() {
         finishRequested = true;
     }
     scheduler.clear();
-    for (ProcessState& state : processes) state.queued = false;
+    for (Dispatch& entry : dispatch) entry.queued = false;
     initialEvents = designImage->initialEvents();
 
     // Before its first change, a signal's 'last_value is its value.
-    std::ranges::fill(lastChange, NeverChanged);
-    std::ranges::fill(lastActive, NeverChanged);
-    for (std::uint32_t signalIndex = 0; signalIndex < lastValueOffset.size(); ++signalIndex) {
-        if (lastValueOffset[signalIndex] == NoLastValue) continue;
-        const Signal& signal = designImage->signals()[signalIndex];
-        bitops::copy(eir::BitRef(lastValues.data() + lastValueOffset[signalIndex], signal.bitWidth),
-                     stateArena.at(signal.wordOffset, signal.bitWidth));
+    for (SignalState& state : signalStates) {
+        state.lastChange = NeverChanged;
+        state.lastActive = NeverChanged;
+        if (state.lastValueOffset == NoLastValue) continue;
+        bitops::copy(eir::BitRef(lastValues.data() + state.lastValueOffset, state.bitWidth),
+                     stateArena.at(state.wordOffset, state.bitWidth));
     }
 
     for (std::uint32_t processIndex = 0; processIndex < processes.size(); ++processIndex) {
@@ -372,7 +392,7 @@ void Kernel::initialize() {
         if (body.postponed
             && designImage->analysedDesign().module(instance.definitionIndex).language
                    == eir::Language::Vhdl) {
-            processes[processIndex].queued = true;
+            dispatch[processIndex].queued = true;
             scheduler.schedule(Region::Inactive, processIndex);
             continue;
         }
@@ -548,10 +568,16 @@ void Kernel::drain(Region region) {
 
     while (!scheduler.empty(region)) {
         const std::uint32_t processIndex = scheduler.take(region);
-        processes[processIndex].queued = false;
+        dispatch[processIndex].queued = false;
 
         runningProcess = processIndex;
         if (options.collectActivity) ++activity.processRuns;
+        if (const PartCopy& copy = designImage->partCopies()[processIndex]; copy.width != 0) {
+            runPartCopy(copy);
+            runningProcess = NoProcess;
+            if (stopping()) return;
+            continue;
+        }
         const ExecutionResult result = interpreter.run(processIndex);
         runningProcess = NoProcess;
 
@@ -650,8 +676,8 @@ void Kernel::runFinalProcesses() {
             designImage->compiledDesign().body(processes[processIndex].bodyIndex);
         if (body.kind != eir::ProcessKind::Final) continue;
 
-        processes[processIndex].resumePc = 0;
-        processes[processIndex].queued = true;
+        dispatch[processIndex].resumePc = 0;
+        dispatch[processIndex].queued = true;
         scheduler.schedule(Region::Active, processIndex);
         any = true;
     }
@@ -668,7 +694,7 @@ void Kernel::runFinalProcesses() {
 }
 
 void Kernel::wake(std::uint32_t processIndex) {
-    ProcessState& state = processes[processIndex];
+    Dispatch& state = dispatch[processIndex];
     if (state.queued) return;
 
     // A process is not waiting on its event control while it runs, so what it writes then
@@ -683,7 +709,7 @@ void Kernel::wake(std::uint32_t processIndex) {
 }
 
 void Kernel::resume(std::uint32_t processIndex, std::uint32_t resumePc) {
-    ProcessState& state = processes[processIndex];
+    Dispatch& state = dispatch[processIndex];
     state.resumePc = resumePc;
 
     if (state.queued) return;
@@ -694,7 +720,7 @@ void Kernel::resume(std::uint32_t processIndex, std::uint32_t resumePc) {
 
 void Kernel::enqueue(std::uint32_t processIndex) {
     if (options.collectActivity) ++activity.enqueues;
-    if (designImage->compiledDesign().body(processes[processIndex].bodyIndex).connectsPort) {
+    if (dispatch[processIndex].connectsPort) {
         connectionsDue.push_back(processIndex);
         return;
     }
@@ -708,7 +734,7 @@ void Kernel::runConnections() {
         // assigned so far stays for the next cycle.
         const std::size_t first = deltaTransactions.size();
         for (const std::uint32_t processIndex : std::exchange(connectionsDue, {})) {
-            processes[processIndex].queued = false;
+            dispatch[processIndex].queued = false;
             runningProcess = processIndex;
             if (options.collectActivity) {
                 ++activity.processRuns;
@@ -723,20 +749,13 @@ void Kernel::runConnections() {
     }
 }
 
-Region Kernel::resumeRegion(std::uint32_t processIndex) const {
-    const codegen::CompiledBody& body =
-        designImage->compiledDesign().body(processes[processIndex].bodyIndex);
-    if (body.postponed) return Region::Postponed;
-    return body.reactive ? Region::Reactive : Region::Active;
-}
-
 void Kernel::writeSignal(std::uint32_t signalIndex, eir::ConstBitRef value) {
     if (isOverridden(signalIndex)) return;
     changeSignal(signalIndex, value);
 }
 
 void Kernel::changeSignal(std::uint32_t signalIndex, eir::ConstBitRef value) {
-    const Signal& signal = designImage->signals()[signalIndex];
+    const SignalState& signal = signalStates[signalIndex];
     const eir::BitRef target = stateArena.at(signal.wordOffset, signal.bitWidth);
 
     // Value-change filtering before scheduling, one of the largest single performance
@@ -744,10 +763,15 @@ void Kernel::changeSignal(std::uint32_t signalIndex, eir::ConstBitRef value) {
     // merely when it is assigned.
     if (value.width() == target.width() && eir::ConstBitRef(target).identicalTo(value)) return;
 
+    applyChange(signalIndex, target, [&] { bitops::extend(target, value, false); });
+}
+
+template<typename Write>
+void Kernel::applyChange(std::uint32_t signalIndex, eir::BitRef target, Write write) {
     recordEvent(signalIndex, target);
-    const eir::ConstBitRef previous = keepPrevious(signal, target);
+    const eir::ConstBitRef previous = keepPrevious(signalIndex, target);
     const eir::Logic before = lowestBit(target);
-    bitops::extend(target, value, false);
+    write();
     const eir::Logic after = lowestBit(target);
 
     for (ValueChangeListener* listener : listeners) listener->onValueChange(signalIndex, target);
@@ -759,6 +783,46 @@ void Kernel::changeSignal(std::uint32_t signalIndex, eir::ConstBitRef value) {
     // before that can happen, so a second write is a second change rather than one that
     // rewrites the first behind its back.
     if (pliHooks != nullptr) pliHooks->valueChanged(signalIndex);
+}
+
+void Kernel::runPartCopy(const PartCopy& copy) {
+    instructionCount += copy.instructions;
+    if (isOverridden(copy.target)) return;
+
+    const SignalState& signal = signalStates[copy.target];
+    const eir::BitRef target = stateArena.at(signal.wordOffset, signal.bitWidth);
+    const eir::ConstBitRef source = stateArena.at(copy.sourceOffset, copy.sourceWidth);
+
+    // Each plane's part, which may lie across two words.
+    const eir::Word mask =
+        copy.width == eir::BitsPerWord ? ~eir::Word{0} : (eir::Word{1} << copy.width) - 1;
+    const auto partOf = [&](const eir::Word* plane, std::uint32_t lowBit) {
+        const std::uint32_t word = lowBit / eir::BitsPerWord;
+        const std::uint32_t shift = lowBit % eir::BitsPerWord;
+        eir::Word part = plane[word] >> shift;
+        if (shift + copy.width > eir::BitsPerWord)
+            part |= plane[word + 1] << (eir::BitsPerWord - shift);
+        return part & mask;
+    };
+    const std::array<eir::Word, 2> part{partOf(source.aval(), copy.sourceBit),
+                                        partOf(source.bval(), copy.sourceBit)};
+    if (partOf(target.aval(), copy.targetBit) == part[0]
+        && partOf(target.bval(), copy.targetBit) == part[1])
+        return;
+
+    applyChange(copy.target, target, [&] {
+        const auto put = [&](eir::Word* plane, eir::Word value) {
+            const std::uint32_t word = copy.targetBit / eir::BitsPerWord;
+            const std::uint32_t shift = copy.targetBit % eir::BitsPerWord;
+            plane[word] = (plane[word] & ~(mask << shift)) | (value << shift);
+            if (shift + copy.width > eir::BitsPerWord) {
+                const std::uint32_t spill = eir::BitsPerWord - shift;
+                plane[word + 1] = (plane[word + 1] & ~(mask >> spill)) | (value >> spill);
+            }
+        };
+        put(target.aval(), part[0]);
+        put(target.bval(), part[1]);
+    });
 }
 
 void Kernel::announceInitialEvents() {
@@ -778,16 +842,19 @@ void Kernel::announceInitialEvents() {
 }
 
 void Kernel::recordEvent(std::uint32_t signalIndex, eir::ConstBitRef current) {
-    if (lastChange[signalIndex] == cycle) return;
-    lastChange[signalIndex] = cycle;
-    lastActive[signalIndex] = cycle;
-    if (const std::uint32_t offset = lastValueOffset[signalIndex]; offset != NoLastValue)
-        bitops::copy(eir::BitRef(lastValues.data() + offset, current.width()), current);
+    SignalState& state = signalStates[signalIndex];
+    if (state.lastChange == cycle) return;
+    state.lastChange = cycle;
+    state.lastActive = cycle;
+    if (state.lastValueOffset != NoLastValue) {
+        bitops::copy(eir::BitRef(lastValues.data() + state.lastValueOffset, current.width()),
+                     current);
+    }
 }
 
 eir::ConstBitRef Kernel::lastValue(std::uint32_t signalIndex) const {
     const Signal& signal = designImage->signals()[signalIndex];
-    const std::uint32_t offset = lastValueOffset[signalIndex];
+    const std::uint32_t offset = signalStates[signalIndex].lastValueOffset;
     if (offset == NoLastValue) return stateArena.at(signal.wordOffset, signal.bitWidth);
     return {lastValues.data() + offset, signal.bitWidth};
 }
@@ -796,24 +863,14 @@ void Kernel::writeSignalPart(std::uint32_t signalIndex, eir::ConstBitRef value,
                              std::uint64_t lowBit) {
     if (isOverridden(signalIndex)) return;
 
-    const Signal& signal = designImage->signals()[signalIndex];
+    const SignalState& signal = signalStates[signalIndex];
     const eir::BitRef target = stateArena.at(signal.wordOffset, signal.bitWidth);
 
     // Change detection over the written window only, compared against the incoming value in
     // place so that no temporary copy of the old value is needed on the hot path.
     if (bitops::holdsPartAt(target, value, lowBit)) return;
 
-    recordEvent(signalIndex, target);
-    const eir::ConstBitRef previous = keepPrevious(signal, target);
-    const eir::Logic before = lowestBit(target);
-    bitops::assignPartAt(target, value, lowBit);
-    const eir::Logic after = lowestBit(target);
-
-    for (ValueChangeListener* listener : listeners) listener->onValueChange(signalIndex, target);
-
-    notifyChange(signalIndex, before, after, previous, target);
-
-    if (pliHooks != nullptr) pliHooks->valueChanged(signalIndex);
+    applyChange(signalIndex, target, [&] { bitops::assignPartAt(target, value, lowBit); });
 }
 
 void Kernel::writeThroughDrivers(const WriteRoute& route, eir::ConstBitRef value,
@@ -1125,9 +1182,9 @@ void Kernel::removeListener(ValueChangeListener& listener) {
     if (position != listeners.end()) listeners.erase(position);
 }
 
-eir::ConstBitRef Kernel::keepPrevious(const Signal& signal, eir::ConstBitRef target) {
-    if (!signal.windowed) return {};
-    const eir::BitRef kept(windowScratch.data(), signal.bitWidth);
+eir::ConstBitRef Kernel::keepPrevious(std::uint32_t signalIndex, eir::ConstBitRef target) {
+    if (!signalStates[signalIndex].windowed) return {};
+    const eir::BitRef kept(windowScratch.data(), target.width());
     bitops::copy(kept, target);
     return kept;
 }
@@ -1144,7 +1201,9 @@ void Kernel::notifyChange(std::uint32_t signalIndex, eir::Logic before, eir::Log
         return !bitops::samePartAt(previous, current, lowBit, width);
     };
 
-    for (const Signal::Subscriber& subscriber : designImage->signals()[signalIndex].subscribers) {
+    SignalState& signal = signalStates[signalIndex];
+    for (const Signal::Subscriber& subscriber :
+         std::span(subscribers).subspan(signal.firstSubscriber, signal.subscriberCount)) {
         if (matches(subscriber.edge, subscriber.lowBit, subscriber.width))
             wake(subscriber.processIndex);
     }
@@ -1153,7 +1212,8 @@ void Kernel::notifyChange(std::uint32_t signalIndex, eir::Logic before, eir::Log
     // edge is not waiting for the next until it asks again. Rewritten in place rather
     // than erased one by one, so that the common case of nothing matching costs one pass. One
     // armed by a wait another entry of which has already fired is stale, and goes.
-    std::vector<EdgeWaiter>& waiters = edgeWaiters[signalIndex].waiters;
+    std::vector<EdgeWaiter>& waiters = signal.waiters;
+    if (waiters.empty()) return;
     std::size_t kept = 0;
     for (std::size_t index = 0; index < waiters.size(); ++index) {
         const EdgeWaiter waiter = waiters[index];
@@ -1171,8 +1231,8 @@ void Kernel::notifyChange(std::uint32_t signalIndex, eir::Logic before, eir::Log
 }
 
 void Kernel::suspendForTime(std::uint32_t processIndex, SimTime delay, std::uint32_t resumePc) {
-    ProcessState& state = processes[processIndex];
-    state.resumePc = resumePc;
+    const ProcessState& state = processes[processIndex];
+    dispatch[processIndex].resumePc = resumePc;
 
     if (delay == 0) {
         // VHDL's resumes in the next delta cycle, after its transactions are applied.
@@ -1184,7 +1244,7 @@ void Kernel::suspendForTime(std::uint32_t processIndex, SimTime delay, std::uint
         }
         // `#0` resumes in this timestamp but after everything currently Active, which is
         // exactly what the Inactive region is for.
-        state.queued = true;
+        dispatch[processIndex].queued = true;
         scheduler.schedule(Region::Inactive, processIndex);
         return;
     }
@@ -1196,7 +1256,7 @@ void Kernel::suspendForTime(std::uint32_t processIndex, SimTime delay, std::uint
         return;
     }
 
-    state.queued = true;
+    dispatch[processIndex].queued = true;
     scheduler.scheduleAt(currentTime + delay, processIndex, resumeRegion(processIndex));
 }
 
@@ -1405,7 +1465,7 @@ void Kernel::applyTransaction(std::uint32_t processIndex, std::uint32_t position
     if (options.collectActivity) ++activity.transactions;
     // A transaction makes its signal active, whether or not it changes it (IEEE 1076 section
     // 14.7.3.1).
-    lastActive[signalIndex] = cycle;
+    signalStates[signalIndex].lastActive = cycle;
     const WriteRoute& route = processes[processIndex].writeRoutes[position];
     if (!route.direct()) {
         writeThroughDrivers(route, transaction.value.ref(), transaction.lowBit);
@@ -1448,8 +1508,8 @@ void Kernel::writeRouted(std::uint32_t processIndex, std::uint32_t position,
 
 void Kernel::suspendForEdge(std::uint32_t processIndex, std::uint32_t signalIndex,
                             eir::EdgeKind edge, std::uint32_t resumePc) {
-    ProcessState& state = processes[processIndex];
-    state.resumePc = resumePc;
+    const ProcessState& state = processes[processIndex];
+    dispatch[processIndex].resumePc = resumePc;
     armWaiter(signalIndex, EdgeWaiter{.processIndex = processIndex,
                                       .edge = edge,
                                       .resumePc = resumePc,
@@ -1458,8 +1518,8 @@ void Kernel::suspendForEdge(std::uint32_t processIndex, std::uint32_t signalInde
 
 void Kernel::suspendForEvents(std::uint32_t processIndex, std::uint32_t listIndex,
                               std::uint32_t resumePc) {
-    ProcessState& state = processes[processIndex];
-    state.resumePc = resumePc;
+    const ProcessState& state = processes[processIndex];
+    dispatch[processIndex].resumePc = resumePc;
     const codegen::CompiledBody& body = designImage->compiledDesign().body(state.bodyIndex);
     for (const eir::SensitivityEntry& entry : body.eventLists[listIndex]) {
         armWaiter(state.objectSignals[entry.objectIndex],
@@ -1512,14 +1572,15 @@ void Kernel::cancelTimeout(std::uint32_t processIndex) {
 }
 
 void Kernel::armWaiter(std::uint32_t signalIndex, const EdgeWaiter& waiter) {
-    EdgeWaiterList& list = edgeWaiters[signalIndex];
-    if (list.waiters.size() >= list.sweepAt) {
-        std::erase_if(list.waiters, [this](const EdgeWaiter& armed) {
+    std::vector<EdgeWaiter>& waiters = signalStates[signalIndex].waiters;
+    std::size_t& sweepAt = waiterSweepAt[signalIndex];
+    if (waiters.size() >= sweepAt) {
+        std::erase_if(waiters, [this](const EdgeWaiter& armed) {
             return armed.generation != processes[armed.processIndex].waitGeneration;
         });
-        list.sweepAt = std::max(MinimumWaiterSweep, 2 * list.waiters.size());
+        sweepAt = std::max(MinimumWaiterSweep, 2 * waiters.size());
     }
-    list.waiters.push_back(waiter);
+    waiters.push_back(waiter);
 }
 
 std::optional<Activation> Kernel::enterCall(std::uint32_t processIndex, const Activation& caller,
@@ -2493,14 +2554,14 @@ void Kernel::reportDeltaLimit() {
     // are the only way to find the loop.
     std::string active;
     unsigned listed = 0;
-    for (const ProcessState& state : processes) {
-        if (!state.queued) continue;
+    for (std::uint32_t processIndex = 0; processIndex < processes.size(); ++processIndex) {
+        if (!dispatch[processIndex].queued) continue;
         if (listed == MaxProcessesInDeltaReport) {
             active += ", ...";
             break;
         }
         if (!active.empty()) active += ", ";
-        active += state.name;
+        active += processes[processIndex].name;
         ++listed;
     }
 
