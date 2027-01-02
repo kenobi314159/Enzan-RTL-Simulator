@@ -91,11 +91,13 @@ ratio compares Enzan's analysis and run against the already-built Verilator exec
 separate build time when comparing a fresh build and one run. Its work directory retains compiler
 logs, outputs and generated code for inspection.
 
-`./bench/run-scale.sh <enzan> <iverilog> <width> <work-directory>` runs a synthetic network of
-explicit `LUT6` instances for 20 active clock cycles. The width must be a multiple of 32; each
+`./bench/run-scale.sh <enzan> <iverilog> <width> <work-directory> [cycles]` runs a synthetic network
+of explicit `LUT6` instances for 2000 active clock cycles, or as many as are given. The design takes
+the number as its parameter `CYCLES`, 20 by default, so `-GCYCLES=20000` sets it in any other run of
+`scale/cells.sv`. The width must be a multiple of 32; each
 bit is one retained cell fed by five neighbouring state bits and a shared phase bit. The script
-compares the low 32 bits at 20 settled states in a 1,024-cell case with Icarus and checks every
-bit of Enzan's final state against the repeated 32-bit state, then reports elapsed time, phase
+compares the low 32 bits at every settled state of a 32-cell case with Icarus, and the design checks
+every bit of its final state against that 32-bit state, repeated. The script then reports elapsed time, phase
 times and peak RSS for one run. It retains the logs in a fresh work directory. This is a
 structural stress test, not a representative FPGA design or a post-place device-utilisation
 figure. It needs Python 3 as well as Icarus and its `vvp` runner.
@@ -110,8 +112,8 @@ yosys -p "read_verilog -sv -D SYNTHESIS bench/scale/cells.sv; \
 
 The LUTs are black boxes for this count, so it measures retained structural cells and does not
 predict the LUT utilisation of a synthesised RTL design. The timing includes `$countones` once
-at the end, and the short run is intended to expose preparation and memory costs as well as
-simulation cost; it is not a sustained-throughput measurement.
+at the end. A run of 20 cycles exposes what preparation costs, and one of thousands what a cycle
+does.
 
 It is a target rather than a test. CI runs it as a job of its own, and a measurement taken on a
 loaded machine alongside three hundred other tests is not comparable with anything.
@@ -180,15 +182,24 @@ cmake --build --preset gcc-release --target enzan-bench-gui
 At width 4096, startup runs from analysis through waveform setup, window construction, attachment,
 and receipt of the top scope's objects. At width 256, the second measurement starts after that
 point and loads a list containing `add wave -r /bench`, ending when the window has inserted the
-rows. At width 2048, the third runs the design to its end with that list loaded, until the window
+rows. At width 2048, the third runs the design for 2000 cycles with that list loaded, until the window
 holds every change, and then draws the window with the cursor at each of twenty times, which is what
-a reader clicking about waits for. It checks the hierarchy and signal-row counts, so a missing design or incomplete load cannot
+a reader clicking about waits for. That is some thirty million changes, so what one change costs in
+time and memory decides the result. It checks the hierarchy and signal-row counts, so a missing design or incomplete load cannot
 look like a speedup. The benchmark drives the real window and protocol, but takes turns running the
 kernel and Qt event loop in one process; it excludes process-launch and display-server costs.
 
-Each case runs three times, recording the fastest in `gui-results.tsv` with the revision and the
-counts. The optional second argument chooses another results file. `--check` holds each time to the
-generous limit and each count to the exact value in `gui-reference.tsv`; missing or malformed
+A longer run is measured by giving the program the number of cycles itself. Values past the
+database's memory budget spill to the temporary directory, so point `TMPDIR` at a disk with room:
+
+```sh
+TMPDIR=$HOME/tmp ./build/gcc-release/bin/enzan-bench-gui bench/scale/cells.sv 2048 run 20000
+```
+
+Each case runs three times, recording the fastest in `gui-results.tsv` with the revision, the
+counts and the least peak memory of the three, which is the kernel's and the window's together. The
+optional second argument chooses another results file. `--check` holds each time and each peak to the
+generous limits and each count to the exact value in `gui-reference.tsv`; missing or malformed
 results, timeouts, and changed counts fail. The limits leave room for differences between CI
 machines while catching large latency regressions. The benchmark runs in CI's separate benchmark
 job, after the simulation benchmarks, and prints its results in the job summary.

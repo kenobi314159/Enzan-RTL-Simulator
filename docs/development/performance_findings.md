@@ -44,3 +44,35 @@ On that pipeline, three interleaved runs with activity counters enabled took
 runs recorded 22 million process activations, 20 million enqueues, about 20
 million signal changes and 10 million nonblocking updates. The overlap in
 samples prevents a precise overhead estimate.
+
+## Long runs with every signal shown
+
+These were measured on 2 January 2027 on the same machine, with the scale
+benchmark at 2,048 cells and every signal in the wave window. The kernel and
+the window ran in one process, as `enzan-bench-gui` runs them, and each figure
+is a single run.
+
+| Cycles | Version | Time s | Peak RSS MiB |
+|---:|---|---:|---:|
+| 1,600 | Before | 19.4 | 971 |
+| 1,600 | After | 5.7 | 255 |
+| 2,000 | After | 6.3 | 268 |
+| 20,000 | After | 65.6 | 1,036 |
+
+20,000 cycles were not run before the change: at the rate above they would
+have taken about four minutes and ten gigabytes, more than the machine has.
+
+No single cause explained it. Each change of each signal paid, several times
+over, for being an object of its own:
+
+- The time index took twelve bytes a change and a value sixteen, in the kernel
+  and again in the window. Both are packed now.
+- An answer to the window was a list of changes, each with its own value. It is
+  two arrays a signal now.
+- The window redrew on every answer, and drawing a whole run merged every
+  change of a row joined from many. Showing all of a 1,600-cycle run took
+  935 ms and takes about 20 ms.
+- In the kernel, most process runs were port connections copying one bit of a
+  vector through the interpreter. They are copied natively now, which with a
+  more compact layout of what a wake-up reads took a cycle from 3.5 ms to
+  1.2 ms on the command line.

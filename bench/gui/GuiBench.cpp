@@ -23,6 +23,8 @@
 #include <string>
 #include <string_view>
 
+#include <sys/resource.h>
+
 namespace {
 
 class Collector final : public enzan::DiagnosticConsumer {
@@ -32,11 +34,25 @@ public:
     }
 };
 
+/// The clock cycles of a run, when the command line names no other number: enough for what is held
+/// and drawn of them to grow past what a short run shows.
+constexpr int RunCycles = 2000;
+
+/// Long enough for a run of ten times as many, which bench/README.md describes.
+constexpr qint64 PumpLimitMs = 600'000;
+
+/// The most memory the process has held at once, in MiB: the kernel's recording and the window's
+/// copy of it, and everything else.
+long peakMemoryMb() {
+    rusage usage{};
+    return getrusage(RUSAGE_SELF, &usage) == 0 ? usage.ru_maxrss / 1024 : 0;
+}
+
 template<typename Predicate>
 bool pumpUntil(enzan::ipc::KernelServer& server, Predicate done) {
     QElapsedTimer timer;
     timer.start();
-    while (!done() && timer.elapsed() < 60'000) {
+    while (!done() && timer.elapsed() < PumpLimitMs) {
         if (!server.step(0)) return false;
         QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
     }
@@ -83,7 +99,7 @@ qint64 timeRun(enzan::ipc::KernelServer& server, enzan::gui::KernelSession& sess
     return timer.elapsed();
 }
 
-int run(const char* source, int width, bool waves, bool simulate) {
+int run(const char* source, int width, int cycles, bool waves, bool simulate) {
     const QTemporaryDir directory;
     if (!directory.isValid()) return 1;
 
@@ -95,6 +111,7 @@ int run(const char* source, int width, bool waves, bool simulate) {
     enzan::session::Session::AnalysisRequest request;
     request.files.emplace_back(source);
     request.parameters.push_back("WIDTH=" + std::to_string(width));
+    request.parameters.push_back("CYCLES=" + std::to_string(cycles));
 
     QElapsedTimer startup;
     startup.start();
@@ -173,16 +190,18 @@ int run(const char* source, int width, bool waves, bool simulate) {
         waveMs = timeRun(server, session, window);
         if (waveMs < 0) return 1;
     }
-    std::printf("result\t%lld\t%lld\t%lld\t%d\n", static_cast<long long>(startupMs),
-                static_cast<long long>(waveMs), static_cast<long long>(scopes), signals);
+    std::printf("result\t%lld\t%lld\t%ld\t%lld\t%d\n", static_cast<long long>(startupMs),
+                static_cast<long long>(waveMs), peakMemoryMb(), static_cast<long long>(scopes),
+                signals);
     return 0;
 }
 
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 4) {
-        std::fprintf(stderr, "usage: %s <cells.sv> <width> <startup|waves|run>\n", argv[0]);
+    if (argc != 4 && argc != 5) {
+        std::fprintf(stderr, "usage: %s <cells.sv> <width> <startup|waves|run> [cycles]\n",
+                     argv[0]);
         return 2;
     }
     const std::string_view mode(argv[3]);
@@ -190,7 +209,9 @@ int main(int argc, char** argv) {
     bool valid = false;
     const int width = QString::fromLocal8Bit(argv[2]).toInt(&valid);
     if (!valid || width <= 0 || width > 100'000 || width % 32 != 0) return 2;
+    const int cycles = argc == 5 ? QString::fromLocal8Bit(argv[4]).toInt(&valid) : RunCycles;
+    if (!valid || cycles <= 0) return 2;
     qputenv("QT_QPA_PLATFORM", "offscreen");
     const QApplication application(argc, argv);
-    return run(argv[1], width, mode != "startup", mode == "run");
+    return run(argv[1], width, cycles, mode != "startup", mode == "run");
 }

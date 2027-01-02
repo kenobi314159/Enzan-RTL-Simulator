@@ -26,18 +26,35 @@ module network #(parameter integer WIDTH = 1024)
 endmodule
 
 `ifndef SYNTHESIS
-module bench #(parameter integer WIDTH = 1024, parameter integer TRACE = 0);
+module bench #(parameter integer WIDTH = 1024, parameter integer CYCLES = 20,
+               parameter integer TRACE = 0);
     logic clk = 0;
     wire [WIDTH-1:0] state;
     network #(.WIDTH(WIDTH)) dut(.clk(clk), .state(state));
     always #5 clk = ~clk;
+
+    // Every 32 cells start alike and so stay alike: the state of one such tile after CYCLES, worked
+    // out on its own, is what every tile of the network must hold.
+    function automatic [31:0] tile_after(input integer cycles);
+        reg [63:0] lut;
+        reg [31:0] previous;
+        lut = 64'h6c93936c96696996;
+        tile_after = 32'hd3a5819b;
+        for (integer cycle = 0; cycle < cycles; cycle = cycle + 1) begin
+            previous = tile_after;
+            for (integer i = 0; i < 32; i = i + 1)
+                tile_after[i] = lut[{cycle[0], previous[(i+4)%32], previous[(i+3)%32],
+                                      previous[(i+2)%32], previous[(i+1)%32], previous[i]}];
+        end
+    endfunction
+
     initial begin
-        repeat (20) begin
+        repeat (CYCLES) begin
             @(negedge clk);
             if (TRACE != 0) $display("state=%08x", state[31:0]);
         end
-        if (state !== {WIDTH/32{32'h12baddb8}}) $fatal(1, "unexpected final state");
-        $display("cells=%0d cycles=20 ones=%0d", WIDTH, $countones(state));
+        if (state !== {WIDTH/32{tile_after(CYCLES)}}) $fatal(1, "unexpected final state");
+        $display("cells=%0d cycles=%0d ones=%0d", WIDTH, CYCLES, $countones(state));
         $finish;
     end
 endmodule
